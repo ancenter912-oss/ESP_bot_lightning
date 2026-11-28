@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.5";
+static const char* FW_VERSION = "1.0.6";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -164,6 +164,7 @@ struct UserConfig {
   char sensor_label[64] = "";
   char tg_bot_token[80] = "";
   char tg_chat_id[32] = "";
+  char village_token[96] = "";
 };
 
 UserConfig g_cfg;
@@ -366,10 +367,20 @@ bool isTelegramConfigured() {
   return strlen(g_cfg.tg_bot_token) >= 20 && strlen(g_cfg.tg_chat_id) >= 3;
 }
 
+const char* activeVillageToken() {
+  if (strlen(g_cfg.village_token) > 0) {
+    return g_cfg.village_token;
+  }
+  if (VILLAGE_TOKEN != nullptr &&
+      VILLAGE_TOKEN[0] != '\0' &&
+      strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0) {
+    return VILLAGE_TOKEN;
+  }
+  return "";
+}
+
 bool isVillageConfigured() {
-  return VILLAGE_TOKEN != nullptr &&
-         VILLAGE_TOKEN[0] != '\0' &&
-         strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0;
+  return activeVillageToken()[0] != '\0';
 }
 
 bool isNewerVersion(const char* remote, const char* current) {
@@ -646,10 +657,12 @@ bool loadConfig() {
   strlcpy(g_cfg.sensor_label, doc["sensor_label"] | "", sizeof(g_cfg.sensor_label));
   strlcpy(g_cfg.tg_bot_token, doc["tg_bot_token"] | "", sizeof(g_cfg.tg_bot_token));
   strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
+  strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
 
-  Serial.printf("[FS] Loaded config: label='%s', tg=%s\n",
+  Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
-                isTelegramConfigured() ? "enabled" : "disabled");
+                isTelegramConfigured() ? "enabled" : "disabled",
+                isVillageConfigured() ? "enabled" : "disabled");
   return true;
 }
 
@@ -660,6 +673,7 @@ bool saveConfig() {
   doc["sensor_label"] = g_cfg.sensor_label;
   doc["tg_bot_token"] = g_cfg.tg_bot_token;
   doc["tg_chat_id"] = g_cfg.tg_chat_id;
+  doc["village_token"] = g_cfg.village_token;
 
   File file = LittleFS.open(CONFIG_PATH, "w");
   if (!file) {
@@ -731,12 +745,23 @@ void runConfigPortal(bool forcePortal) {
       g_cfg.tg_chat_id,
       sizeof(g_cfg.tg_chat_id) - 1);
 
+  WiFiManagerParameter pSec3(
+      "<div class='sec-title'>3. Общий бот посёлка (по желанию)</div>"
+      "<div class='hint'>Токен X-Meter-Token (хранится только в плате, не в прошивке).</div>");
+  WiFiManagerParameter pVillageToken(
+      "village_token",
+      "Токен посёлка (X-Meter-Token)",
+      g_cfg.village_token,
+      sizeof(g_cfg.village_token) - 1);
+
   wm.addParameter(&pHeader);
   wm.addParameter(&pSec1);
   wm.addParameter(&pLabel);
   wm.addParameter(&pSec2);
   wm.addParameter(&pTgToken);
   wm.addParameter(&pTgChat);
+  wm.addParameter(&pSec3);
+  wm.addParameter(&pVillageToken);
 
   blinkLed(3, 120, 120);
 
@@ -753,6 +778,7 @@ void runConfigPortal(bool forcePortal) {
     strlcpy(g_cfg.sensor_label, pLabel.getValue(), sizeof(g_cfg.sensor_label));
     strlcpy(g_cfg.tg_bot_token, pTgToken.getValue(), sizeof(g_cfg.tg_bot_token));
     strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
+    strlcpy(g_cfg.village_token, pVillageToken.getValue(), sizeof(g_cfg.village_token));
     saveConfig();
   }
 
@@ -805,7 +831,7 @@ bool sendToVillageBot(bool online) {
   }
 
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Meter-Token", VILLAGE_TOKEN);
+  http.addHeader("X-Meter-Token", activeVillageToken());
 
   JsonDocument doc;
   doc["online"] = online;
