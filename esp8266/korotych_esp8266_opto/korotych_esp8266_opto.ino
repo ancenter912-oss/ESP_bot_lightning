@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.6";
+static const char* FW_VERSION = "1.0.7";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -711,6 +711,8 @@ void runConfigPortal(bool forcePortal) {
   g_shouldSaveConfig = false;
 
   wm.setSaveConfigCallback(onSaveConfigCallback);
+  wm.setSaveParamsCallback(onSaveConfigCallback);
+  wm.setBreakAfterConfig(true);
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
   wm.setConnectTimeout(25);
   wm.setTitle("⚡ Пеленгатор света · Коротич");
