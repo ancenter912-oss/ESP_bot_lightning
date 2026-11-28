@@ -226,6 +226,12 @@ def upload_report_to_telegram(report_path: str, caption: str, token: str, chat_i
                 return True
             print(f"[WARN] Telegram API вернул HTTP {resp.status}")
             return False
+    except urllib.error.HTTPError as exc:
+        body_err = exc.read().decode("utf-8", errors="replace").replace(token, "***")
+        print(f"[WARN] Не удалось отправить отчёт в {bot_name}: HTTP {exc.code} — {body_err}")
+        if "chat not found" in body_err.lower():
+            print(f"       Откройте {bot_name} в Telegram и нажмите кнопку Start!")
+        return False
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         safe_err = str(exc).replace(token, "***")
         print(f"[WARN] Не удалось отправить отчёт в {bot_name}: {safe_err}")
@@ -275,8 +281,14 @@ class EspTester:
         self.last_status = {}
 
     def open(self):
-        self.ser = serial.Serial(self.port, self.baud, timeout=0.25)
-        time.sleep(1.0)
+        self.ser = serial.Serial()
+        self.ser.port = self.port
+        self.ser.baudrate = self.baud
+        self.ser.timeout = 0.25
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.ser.open()
+        time.sleep(0.4)
         self.ser.reset_input_buffer()
 
     def close(self):
@@ -301,14 +313,16 @@ class EspTester:
                 self.heap_samples.append((parsed["heap"], parsed["block"], parsed["frag"]))
         return line
 
-    def query_status(self, timeout_sec: float = 5.0) -> dict:
-        self.ser.reset_input_buffer()
-        self.ser.write(b"\nSTATUS\n")
-        self.ser.flush()
+    def query_status(self, timeout_sec: float = 9.0) -> dict:
         lines = []
-        deadline = time.time() + timeout_sec
         started = False
+        deadline = time.time() + timeout_sec
+        next_ping = 0.0
         while time.time() < deadline:
+            if not started and time.time() >= next_ping:
+                self.ser.write(b"\r\nSTATUS\r\n")
+                self.ser.flush()
+                next_ping = time.time() + 2.5
             line = self.read_line()
             if line is None:
                 continue
@@ -318,6 +332,8 @@ class EspTester:
                 lines.append(line)
                 if line.startswith("endpoints:"):
                     break
+            else:
+                print(f"    [serial] {line}")
         parsed = parse_status_block("\n".join(lines))
         if parsed:
             self.last_status = parsed

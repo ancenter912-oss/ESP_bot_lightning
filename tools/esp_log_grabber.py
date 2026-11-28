@@ -104,6 +104,9 @@ def upload_to_telegram(file_path: str, token: str, chat_id: str, bot_name: str):
         with urllib.request.urlopen(req, timeout=20) as resp:
             if 200 <= resp.status < 300:
                 print(f"[TG] Дамп {filename} отправлен в {bot_name}.")
+    except urllib.error.HTTPError as exc:
+        body_err = exc.read().decode("utf-8", errors="replace").replace(token, "***")
+        print(f"[WARN] Ошибка отправки в {bot_name}: HTTP {exc.code} — {body_err}")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"[WARN] Ошибка отправки в {bot_name}: {str(exc).replace(token, '***')}")
 
@@ -129,8 +132,15 @@ def main():
     out_path = args.out or os.path.join("logs", f"esp_diag_{ts}.txt")
 
     print(f"[INFO] Opening {port} @ {args.baud} baud...")
-    with serial.Serial(port, args.baud, timeout=0.5) as ser, open(out_path, "w", encoding="utf-8") as out:
-        time.sleep(1.0)
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = args.baud
+    ser.timeout = 0.5
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    with ser, open(out_path, "w", encoding="utf-8") as out:
+        time.sleep(0.4)
         ser.reset_input_buffer()
 
         print("[INFO] Requesting DUMP from ESP8266 LittleFS...")
