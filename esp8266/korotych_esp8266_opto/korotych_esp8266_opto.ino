@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.3";
+static const char* FW_VERSION = "1.0.4";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -364,6 +364,26 @@ void trimInPlace(char* s) {
 
 bool isTelegramConfigured() {
   return strlen(g_cfg.tg_bot_token) >= 20 && strlen(g_cfg.tg_chat_id) >= 3;
+}
+
+bool isVillageConfigured() {
+  return VILLAGE_TOKEN != nullptr &&
+         VILLAGE_TOKEN[0] != '\0' &&
+         strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0;
+}
+
+bool isNewerVersion(const char* remote, const char* current) {
+  int rMaj = 0, rMin = 0, rPat = 0;
+  int cMaj = 0, cMin = 0, cPat = 0;
+  if (sscanf(remote, "%d.%d.%d", &rMaj, &rMin, &rPat) < 2) {
+    return false;
+  }
+  if (sscanf(current, "%d.%d.%d", &cMaj, &cMin, &cPat) < 2) {
+    return false;
+  }
+  if (rMaj != cMaj) return rMaj > cMaj;
+  if (rMin != cMin) return rMin > cMin;
+  return rPat > cPat;
 }
 
 const char* activeSensorLabel() {
@@ -757,6 +777,10 @@ void runConfigPortal(bool forcePortal) {
 // Channel 1: Village Bot API (POST /api/meter)
 // ============================================================================
 bool sendToVillageBot(bool online) {
+  if (!isVillageConfigured()) {
+    g_lastVillageSuccessMs = millis();
+    return true;
+  }
   if (WiFi.status() != WL_CONNECTED) {
     g_villageFailCount++;
     g_lastVillageHttpCode = -100;
@@ -1013,8 +1037,8 @@ void checkAndApplyOta() {
     return;
   }
 
-  if (strcmp(remoteVer, FW_VERSION) == 0) {
-    diagLog("OTA", "Up to date (v%s)", FW_VERSION);
+  if (!isNewerVersion(remoteVer, FW_VERSION)) {
+    diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
     startDiagServer();
     return;
   }
@@ -1093,7 +1117,7 @@ void checkSystemHealth() {
     ESP.restart();
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (isVillageConfigured() && WiFi.status() == WL_CONNECTED) {
     uint32_t sinceOk = (uint32_t)(millis() - g_lastVillageSuccessMs);
     if (sinceOk >= VILLAGE_STALE_RESTART_MS) {
       diagLog("WDT", "No village OK for %lu ms -> restart", static_cast<unsigned long>(sinceOk));
@@ -1219,14 +1243,19 @@ void loop() {
     notifyPersonalStatusChange(g_mainsState);
   }
 
-  // 2. Village bot immediate send / retry (15s) / heartbeat (90s)
-  now = millis();
-  uint32_t interval = g_villageLastFailed ? RETRY_SEND_MS : HEARTBEAT_MS;
-  if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
-    bool ok = sendToVillageBot(g_mainsState);
-    g_villageLastFailed = !ok;
+  // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
+  if (isVillageConfigured()) {
+    now = millis();
+    bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
+    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
+    if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+      bool ok = sendToVillageBot(g_mainsState);
+      g_villageLastFailed = !ok;
+      g_villagePendingSend = false;
+      g_lastVillageAttemptMs = millis();
+    }
+  } else {
     g_villagePendingSend = false;
-    g_lastVillageAttemptMs = millis();
   }
 
   // 3. Pull-OTA check (60s after boot, then every 6 hours)
