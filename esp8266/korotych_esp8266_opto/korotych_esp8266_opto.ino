@@ -17,9 +17,10 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.7";
+static const char* FW_VERSION = "1.0.8";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
+static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
 
 // ============================================================================
@@ -867,6 +868,52 @@ bool sendToVillageBot(bool online) {
   return ok;
 }
 
+bool requestVillagePairing() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (ESP.getFreeHeap() < MIN_HTTPS_HEAP_BYTES) return false;
+
+  prepareTlsClient(1024, 512);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+
+  if (!http.begin(g_tlsClient, VILLAGE_PAIR_URL)) {
+    releaseTlsClient();
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  StaticJsonDocument<256> doc;
+  doc["sensor_id"] = g_sensorId;
+  doc["sensor_label"] = activeSensorLabel();
+  doc["fw_version"] = FW_VERSION;
+
+  char body[256];
+  size_t len = serializeJson(doc, body, sizeof(body));
+  int code = http.POST(reinterpret_cast<uint8_t*>(body), len);
+
+  bool paired = false;
+  if (code == HTTP_CODE_OK) {
+    String resp = http.getString();
+    StaticJsonDocument<256> respDoc;
+    if (!deserializeJson(respDoc, resp)) {
+      const char* tok = respDoc["village_token"] | "";
+      if (tok[0] != '\0' && strlen(tok) < sizeof(g_cfg.village_token)) {
+        strlcpy(g_cfg.village_token, tok, sizeof(g_cfg.village_token));
+        saveConfig();
+        paired = true;
+        diagLog("PAIR", "Token received and saved to /config.json");
+      }
+    }
+  } else {
+    diagLog("PAIR", "HTTP %d", code);
+  }
+
+  http.end();
+  releaseTlsClient();
+  return paired;
+}
+
 // ============================================================================
 // Channel 2: Personal Telegram Bot (optional, one-shot sendMessage only)
 // ============================================================================
@@ -1099,22 +1146,96 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  prepareTlsClient(4096, 512);
-  g_tlsClient.setTimeout(25000);
+  size_t rxBuf = (ESP.getMaxFreeBlockSize() >= 20480) ? 16384 : 4096;
+  prepareTlsClient(rxBuf, 512);
+  g_tlsClient.setTimeout(30000);
+  g_tlsClient.setNoDelay(true);
 
-  ESPhttpUpdate.setLedPin(PIN_LED, LED_ACTIVE_LEVEL);
-  ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  ESPhttpUpdate.onProgress(onOtaProgress);
-  ESPhttpUpdate.rebootOnUpdate(true);
+  int errCode = 0;
+  char errMsg[96] = "";
+  bool otaOk = false;
 
-  t_httpUpdate_return ret = ESPhttpUpdate.update(g_tlsClient, OTA_BIN_URL);
+  HTTPClient otaHttp;
+  otaHttp.setTimeout(30000);
+  otaHttp.useHTTP10(true);
+  otaHttp.setReuse(false);
+  otaHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  if (!otaHttp.begin(g_tlsClient, OTA_BIN_URL)) {
+    errCode = -1;
+    strlcpy(errMsg, "http.begin failed", sizeof(errMsg));
+  } else {
+    int code = otaHttp.GET();
+    if (code != HTTP_CODE_OK) {
+      errCode = code;
+      snprintf(errMsg, sizeof(errMsg), "HTTP %d", code);
+    } else {
+      int total = otaHttp.getSize();
+      if (total <= 0 || !Update.begin(static_cast<size_t>(total), U_FLASH)) {
+        errCode = -2;
+        snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
+      } else {
+        WiFiClient* binStream = otaHttp.getStreamPtr();
+        uint8_t buf[1024];
+        int written = 0;
+        uint32_t lastByteMs = millis();
+
+        while (written < total) {
+          ESP.wdtFeed();
+          int avail = binStream->available();
+          if (avail > 0) {
+            int toRead = (avail > static_cast<int>(sizeof(buf))) ? static_cast<int>(sizeof(buf)) : avail;
+            int n = binStream->read(buf, toRead);
+            if (n > 0) {
+              if (Update.write(buf, n) != static_cast<size_t>(n)) {
+                errCode = -3;
+                strlcpy(errMsg, "Flash write error", sizeof(errMsg));
+                break;
+              }
+              written += n;
+              lastByteMs = millis();
+              onOtaProgress(written, total);
+              continue;
+            }
+          }
+          if (!otaHttp.connected() && binStream->available() == 0) {
+            errCode = -5;
+            strlcpy(errMsg, "Connection lost mid-stream", sizeof(errMsg));
+            break;
+          }
+          if ((uint32_t)(millis() - lastByteMs) >= 30000) {
+            errCode = 6;
+            strlcpy(errMsg, "Stream Read Timeout (30s)", sizeof(errMsg));
+            break;
+          }
+          delay(2);
+        }
+
+        if (errCode == 0 && written == total && Update.end(true)) {
+          otaOk = true;
+        } else if (errCode == 0) {
+          errCode = -4;
+          snprintf(errMsg, sizeof(errMsg), "Update.end failed (%d/%d)", written, total);
+        }
+      }
+    }
+    otaHttp.end();
+  }
+
   releaseTlsClient();
   WiFi.setSleepMode(WIFI_MODEM_SLEEP);
 
-  if (ret == HTTP_UPDATE_FAILED) {
-    int errCode = ESPhttpUpdate.getLastError();
+  if (otaOk) {
+    diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
+    Serial.flush();
+    delay(500);
+    ESP.restart();
+    return;
+  }
+
+  if (errCode != 0) {
     char escapedErr[128];
-    escapeHtmlToBuf(ESPhttpUpdate.getLastErrorString().c_str(), escapedErr, sizeof(escapedErr));
+    escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
     setLed(g_mainsState);
@@ -1127,9 +1248,6 @@ void checkAndApplyOta() {
                errCode, escapedErr);
       sendTelegramMessage(msg);
     }
-  } else if (ret == HTTP_UPDATE_NO_UPDATES) {
-    diagLog("OTA", "No updates");
-    setLed(g_mainsState);
   }
 
   startDiagServer();
@@ -1288,6 +1406,13 @@ void loop() {
     }
   } else {
     g_villagePendingSend = false;
+    now = millis();
+    if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS) {
+      g_lastVillageAttemptMs = now;
+      if (requestVillagePairing()) {
+        g_villagePendingSend = true;
+      }
+    }
   }
 
   // 3. Pull-OTA check (60s after boot, then every 6 hours)
