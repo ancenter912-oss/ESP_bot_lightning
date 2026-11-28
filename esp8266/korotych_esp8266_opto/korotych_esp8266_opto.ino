@@ -17,20 +17,22 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.2";
+static const char* FW_VERSION = "1.0.3";
+static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
 
 // ============================================================================
-// Hardware Pins & Polarity
+// Hardware Pins & Polarity (LoLin NodeMCU v3 / Wemos D1 Mini compatible)
 // ============================================================================
-static const uint8_t PIN_OPTO = 14;          // D5 / GPIO14 (INPUT_PULLUP)
+static const uint8_t PIN_OPTO = 14;          // D5 / GPIO14 (INPUT_PULLUP, adjacent to G on NodeMCU v3)
 static const uint8_t OPTO_ACTIVE_LEVEL = LOW;
 
-static const uint8_t PIN_RESET_CFG = 12;     // D6 / GPIO12 (INPUT_PULLUP)
+static const uint8_t PIN_RESET_CFG = 12;     // D6 / GPIO12 (INPUT_PULLUP, 5s hold -> portal)
+static const uint8_t PIN_FLASH_BTN = 0;      // D3 / GPIO0  (built-in FLASH button on NodeMCU v3, 5s hold in loop -> portal)
 static const uint8_t RESET_ACTIVE_LEVEL = LOW;
 
-static const uint8_t PIN_LED = LED_BUILTIN;  // D4 / GPIO2 on D1 Mini / NodeMCU
+static const uint8_t PIN_LED = 2;            // D4 / GPIO2  (blue LED on ESP-12E module, active LOW)
 static const uint8_t LED_ACTIVE_LEVEL = LOW;
 
 // ============================================================================
@@ -381,6 +383,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
   snprintf(buf, bufSize,
            "=== Korotych ESP8266 Diagnostics ===\n"
            "fw_version: %s\n"
+           "board: %s\n"
            "sensor_id: %s\n"
            "sensor_label: %s\n"
            "uptime_sec: %lu\n"
@@ -395,6 +398,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            "telegram: configured=%s ok=%lu fail=%lu last_http=%d ssl_err='%s'\n"
            "endpoints: /status | /diag (download full log) | /clear\n",
            FW_VERSION,
+           BOARD_NAME,
            g_sensorId,
            activeSensorLabel(),
            static_cast<unsigned long>(millis() / 1000UL),
@@ -1101,17 +1105,18 @@ void checkSystemHealth() {
 }
 
 // ============================================================================
-// Reset Config Button Check (5 sec hold on GND)
+// Reset Config Button Check (5 sec hold on D6->GND or built-in FLASH button)
 // ============================================================================
 void handleResetButton() {
-  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
+  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                 (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
   uint32_t now = millis();
 
   if (pressed) {
     if (!g_resetHolding) {
       g_resetHolding = true;
       g_resetHoldStartMs = now;
-      Serial.println(F("[CFG] Reset button pressed..."));
+      Serial.println(F("[CFG] Reset/FLASH button pressed..."));
     } else if ((uint32_t)(now - g_resetHoldStartMs) >= RESET_HOLD_MS) {
       g_resetHolding = false;
       diagLog("CFG", "5s hold -> opening config portal");
@@ -1130,10 +1135,11 @@ void setup() {
   Serial.begin(115200);
   delay(100);
   Serial.println();
-  Serial.printf("\n=== Korotych ESP8266 Opto Sensor v%s ===\n", FW_VERSION);
+  Serial.printf("\n=== Korotych ESP8266 Opto Sensor v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
 
   pinMode(PIN_OPTO, INPUT_PULLUP);
   pinMode(PIN_RESET_CFG, INPUT_PULLUP);
+  pinMode(PIN_FLASH_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
   setLed(false);
 
