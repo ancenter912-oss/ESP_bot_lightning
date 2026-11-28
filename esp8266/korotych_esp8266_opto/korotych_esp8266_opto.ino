@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.4";
+static const char* FW_VERSION = "1.0.5";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -956,6 +956,7 @@ void notifyPersonalStatusChange(bool online) {
 // Pull-OTA Update from GitHub (ESP8266httpUpdate)
 // ============================================================================
 void onOtaProgress(int cur, int total) {
+  ESP.wdtFeed();
   static uint32_t lastToggle = 0;
   static bool ledState = false;
   uint32_t now = millis();
@@ -1069,7 +1070,9 @@ void checkAndApplyOta() {
     return;
   }
 
-  prepareTlsClient(2048, 512);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  prepareTlsClient(4096, 512);
+  g_tlsClient.setTimeout(25000);
 
   ESPhttpUpdate.setLedPin(PIN_LED, LED_ACTIVE_LEVEL);
   ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -1078,6 +1081,7 @@ void checkAndApplyOta() {
 
   t_httpUpdate_return ret = ESPhttpUpdate.update(g_tlsClient, OTA_BIN_URL);
   releaseTlsClient();
+  WiFi.setSleepMode(WIFI_MODEM_SLEEP);
 
   if (ret == HTTP_UPDATE_FAILED) {
     int errCode = ESPhttpUpdate.getLastError();
