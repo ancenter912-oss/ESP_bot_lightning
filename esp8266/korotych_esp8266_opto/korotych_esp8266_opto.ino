@@ -870,7 +870,7 @@ bool sendToVillageBot(bool online) {
 
 bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
-  if (ESP.getFreeHeap() < MIN_HTTPS_HEAP_BYTES) return false;
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
   prepareTlsClient(1024, 512);
   HTTPClient http;
@@ -883,7 +883,7 @@ bool requestVillagePairing() {
   }
 
   http.addHeader("Content-Type", "application/json");
-  StaticJsonDocument<256> doc;
+  JsonDocument doc;
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
   doc["fw_version"] = FW_VERSION;
@@ -895,7 +895,7 @@ bool requestVillagePairing() {
   bool paired = false;
   if (code == HTTP_CODE_OK) {
     String resp = http.getString();
-    StaticJsonDocument<256> respDoc;
+    JsonDocument respDoc;
     if (!deserializeJson(respDoc, resp)) {
       const char* tok = respDoc["village_token"] | "";
       if (tok[0] != '\0' && strlen(tok) < sizeof(g_cfg.village_token)) {
