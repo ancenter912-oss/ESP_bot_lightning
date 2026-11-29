@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.9";
+static const char* FW_VERSION = "1.0.10";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -1120,21 +1120,6 @@ void checkAndApplyOta() {
   }
 
   diagLog("OTA", "New version v%s -> v%s", FW_VERSION, remoteVer);
-
-  if (isTelegramConfigured()) {
-    char escapedLabel[128];
-    char escapedVer[48];
-    escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
-    escapeHtmlToBuf(remoteVer, escapedVer, sizeof(escapedVer));
-
-    char msg[320];
-    snprintf(msg, sizeof(msg),
-             "🔄 <b>Обновление прошивки (OTA)</b>\n"
-             "📍 Точка: <b>%s</b>\n"
-             "📦 Версия: <code>v%s</code> → <code>v%s</code>",
-             escapedLabel, FW_VERSION, escapedVer);
-    sendTelegramMessage(msg);
-  }
 
   releaseTlsClient();
 
