@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.14";
+static const char* FW_VERSION = "1.0.15";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -708,6 +708,44 @@ void onSaveConfigCallback() {
 void runConfigPortal(bool forcePortal) {
   stopDiagServer();
   releaseTlsClient();
+
+  if (!forcePortal && WiFi.SSID().length() > 0) {
+    diagLog("WIFI", "Connecting to saved SSID=%s", WiFi.SSID().c_str());
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin();
+    uint32_t startMs = millis();
+    uint32_t holdStartMs = 0;
+    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) {
+      bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                     (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
+      if (pressed) {
+        if (holdStartMs == 0) holdStartMs = millis();
+        else if ((uint32_t)(millis() - holdStartMs) >= RESET_HOLD_MS) {
+          forcePortal = true;
+          diagLog("CFG", "5s hold during boot connect -> opening config portal");
+          break;
+        }
+      } else {
+        holdStartMs = 0;
+      }
+      delay(100);
+      yield();
+    }
+    if (!forcePortal) {
+      uint32_t now = millis();
+      g_lastVillageSuccessMs = now;
+      if (WiFi.status() == WL_CONNECTED) {
+        g_wifiDisconnectedSinceMs = 0;
+        diagLog("WIFI", "Connected IP=%s", WiFi.localIP().toString().c_str());
+      } else {
+        g_wifiDisconnectedSinceMs = now ? now : 1;
+        diagLog("WIFI", "Router unreachable at boot -> AutoReconnect active");
+      }
+      startDiagServer();
+      return;
+    }
+  }
 
   // Temporarily allow SDK to persist newly entered Wi-Fi credentials to Flash
   WiFi.persistent(true);
