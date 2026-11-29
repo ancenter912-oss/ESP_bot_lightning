@@ -1149,7 +1149,6 @@ void checkAndApplyOta() {
   size_t rxBuf = (ESP.getMaxFreeBlockSize() >= 20480) ? 16384 : 4096;
   prepareTlsClient(rxBuf, 512);
   g_tlsClient.setTimeout(30000);
-  g_tlsClient.setNoDelay(true);
 
   int errCode = 0;
   char errMsg[96] = "";
