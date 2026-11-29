@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.12";
+static const char* FW_VERSION = "1.0.13";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -56,6 +56,7 @@ static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without Wi
 
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
+static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
 
 static const char* CONFIG_PATH = "/config.json";
 static const char* DIAG_LOG_PATH = "/diag.log";
@@ -199,6 +200,8 @@ uint32_t g_wifiDisconnectedSinceMs = 0;
 uint32_t g_bootMs = 0;
 bool g_otaInitialDone = false;
 uint32_t g_lastOtaCheckMs = 0;
+bool g_otaForceRequested = false;
+uint32_t g_lastForcedOtaAttemptMs = 0;
 
 bool g_resetHolding = false;
 uint32_t g_resetHoldStartMs = 0;
@@ -844,15 +847,20 @@ bool sendToVillageBot(bool online) {
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
   doc["source"] = SENSOR_SOURCE;
+  doc["fw_version"] = FW_VERSION;
 
-  char payload[256];
+  char payload[320];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+  String respBody;
   if (code <= 0) {
     captureTlsError(g_lastVillageSslErr, sizeof(g_lastVillageSslErr));
   } else {
     g_lastVillageSslErr[0] = '\0';
+    if (code >= 200 && code < 300) {
+      respBody = http.getString();
+    }
   }
   http.end();
   releaseTlsClient();
@@ -863,6 +871,18 @@ bool sendToVillageBot(bool online) {
     g_villageOkCount++;
     g_lastVillageSuccessMs = millis();
     diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+
+    if (respBody.length() > 0 && respBody.length() < 1024) {
+      JsonDocument respDoc;
+      if (!deserializeJson(respDoc, respBody)) {
+        const char* otaVer = respDoc["ota_version"] | "";
+        bool otaForce = respDoc["ota_force"] | false;
+        if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
+          g_otaForceRequested = true;
+          diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
+        }
+      }
+    }
   } else {
     g_villageFailCount++;
     diagLog("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
@@ -1417,9 +1437,17 @@ void loop() {
     }
   }
 
-  // 3. Pull-OTA check (60s after boot, then every 6 hours)
+  // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
-  if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
+  if (g_otaForceRequested) {
+    g_otaForceRequested = false;
+    if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
+      g_otaInitialDone = true;
+      g_lastOtaCheckMs = now;
+      g_lastForcedOtaAttemptMs = now;
+      checkAndApplyOta();
+    }
+  } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
