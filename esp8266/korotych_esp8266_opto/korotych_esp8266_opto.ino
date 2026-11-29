@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.11";
+static const char* FW_VERSION = "1.0.12";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -52,6 +52,7 @@ static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeou
 static const uint32_t MIN_FREE_HEAP_BYTES = 12000;         // Software WDT heap floor (12 KB)
 static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 20000;     // Minimum heap before starting OTA TLS
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
+static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
@@ -193,6 +194,7 @@ bool g_villagePendingSend = true;
 bool g_villageLastFailed = false;
 uint32_t g_lastVillageAttemptMs = 0;
 uint32_t g_lastVillageSuccessMs = 0;
+uint32_t g_wifiDisconnectedSinceMs = 0;
 
 uint32_t g_bootMs = 0;
 bool g_otaInitialDone = false;
@@ -797,6 +799,7 @@ void runConfigPortal(bool forcePortal) {
   }
 
   g_lastVillageSuccessMs = millis();
+  g_wifiDisconnectedSinceMs = 0;
   startDiagServer();
 
   diagLog("WIFI", "Connected IP=%s", WiFi.localIP().toString().c_str());
@@ -1249,6 +1252,21 @@ void checkSystemHealth() {
     Serial.flush();
     delay(200);
     ESP.restart();
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    g_wifiDisconnectedSinceMs = 0;
+  } else {
+    uint32_t now = millis();
+    if (g_wifiDisconnectedSinceMs == 0) {
+      g_wifiDisconnectedSinceMs = now ? now : 1;
+    } else if ((uint32_t)(now - g_wifiDisconnectedSinceMs) >= WIFI_DISCONNECT_RESTART_MS) {
+      diagLog("WDT", "WiFi disconnected for %lu ms -> restart",
+              static_cast<unsigned long>((uint32_t)(now - g_wifiDisconnectedSinceMs)));
+      Serial.flush();
+      delay(200);
+      ESP.restart();
+    }
   }
 
   if (isVillageConfigured() && WiFi.status() == WL_CONNECTED) {
