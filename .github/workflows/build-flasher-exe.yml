@@ -1,0 +1,68 @@
+name: Build Windows ESP Flasher EXE
+
+on:
+  push:
+    branches: [ main, "feature/**" ]
+    paths:
+      - "tools/esp_flasher.py"
+      - ".github/workflows/build-flasher-exe.yml"
+  workflow_dispatch:
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyserial esptool pyinstaller
+
+      - name: Run flasher self-test
+        run: |
+          python -m py_compile tools/esp_flasher.py
+          python tools/esp_flasher.py --self-test
+
+      - name: Build standalone EXE
+        shell: pwsh
+        run: |
+          $espDir = python -c "import pathlib, esptool; print(pathlib.Path(esptool.__file__).parent)"
+          pyinstaller --noconfirm --onefile --noconsole --name Korotych-ESP-Flasher `
+            --hidden-import serial.tools.list_ports `
+            --hidden-import esptool.targets.esp32 `
+            --hidden-import esptool.targets.esp8266 `
+            --add-data "$espDir\targets\stub_flasher\1\esp32.json;esptool\targets\stub_flasher\1" `
+            --add-data "$espDir\targets\stub_flasher\2\esp32.json;esptool\targets\stub_flasher\2" `
+            --add-data "$espDir\targets\stub_flasher\1\esp8266.json;esptool\targets\stub_flasher\1" `
+            --add-data "$espDir\targets\stub_flasher\2\esp8266.json;esptool\targets\stub_flasher\2" `
+            --exclude-module PIL --exclude-module pydoc --exclude-module doctest `
+            --exclude-module sqlite3 --exclude-module xmlrpc --exclude-module ensurepip `
+            --exclude-module venv --exclude-module distutils --exclude-module setuptools `
+            --exclude-module pkg_resources --exclude-module test --exclude-module tkinter.test `
+            tools/esp_flasher.py
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Korotych-ESP-Flasher-exe
+          path: dist/Korotych-ESP-Flasher.exe
+
+      - name: Publish EXE to flasher-latest release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (gh release view flasher-latest 2>$null) {
+            gh release upload flasher-latest dist/Korotych-ESP-Flasher.exe --clobber
+          } else {
+            gh release create flasher-latest dist/Korotych-ESP-Flasher.exe --title "Korotych ESP Flasher (Windows)" --notes "Standalone Windows auto-flasher for Korotych ESP32 and ESP8266 Opto Sensors. Always downloads the latest firmware from main."
+          }

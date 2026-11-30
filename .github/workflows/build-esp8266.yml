@@ -60,12 +60,16 @@ jobs:
           fi
           cp build/korotych_esp8266_opto.ino.bin esp8266/firmware.bin
           printf '%s\n' "$FW_VER" > esp8266/version.txt
-          if git diff --quiet esp8266/firmware.bin esp8266/version.txt && [ -z "$(git ls-files --others --exclude-standard esp8266/firmware.bin esp8266/version.txt)" ]; then
+          if [ -f docs/manifest-esp8266.json ]; then
+            python3 -c 'import json, sys; p="docs/manifest-esp8266.json"; d=json.load(open(p, encoding="utf-8")); d["version"]=sys.argv[1]; json.dump(d, open(p, "w", encoding="utf-8"), indent=2); open(p, "a", encoding="utf-8").write("\n")' "$FW_VER"
+          fi
+          if git diff --quiet esp8266/firmware.bin esp8266/version.txt docs/manifest-esp8266.json && [ -z "$(git ls-files --others --exclude-standard esp8266/firmware.bin esp8266/version.txt docs/manifest-esp8266.json)" ]; then
             echo "OTA files already up to date (v${FW_VER}), skipping commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add esp8266/firmware.bin esp8266/version.txt
+          git add esp8266/firmware.bin esp8266/version.txt docs/manifest-esp8266.json
           git commit -m "chore(ota): auto-publish v${FW_VER} firmware.bin and version.txt [skip ci]"
+          git pull --rebase origin main
           git push origin HEAD:main

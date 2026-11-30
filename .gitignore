@@ -1,11 +1,13 @@
 # Local secrets & environment
 secrets.h
 esp8266/korotych_esp8266_opto/secrets.h
+esp32/korotych_esp32_opto/secrets.h
 tools/tester_secrets.json
 .env
 .env.*
 .agents/
 logs/
+PLAN.md
 
 # Build artifacts (keep release OTA firmware.bin tracked when published)
 build/
@@ -14,6 +16,12 @@ build/
 *.map
 *.bin
 !esp8266/firmware.bin
+!esp32/firmware.bin
+!esp32/firmware.merged.bin
+
+# Python
+__pycache__/
+*.pyc
 
 # IDE & OS
 .vscode/

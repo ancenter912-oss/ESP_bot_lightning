@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-ESP8266 Diagnostic Log Grabber (USB Serial -> .txt file + optional Telegram upload to @korotych_dev_bot)
+ESP32 / ESP8266 Diagnostic Log Grabber (USB Serial -> .txt file + optional Telegram upload to @korotych_dev_bot)
 
 Usage:
   pip install pyserial
   python tools/esp_log_grabber.py --port COM3
   python tools/esp_log_grabber.py --port COM3 --live
+  python tools/esp_log_grabber.py --self-test
 """
 
 import argparse
@@ -26,15 +27,48 @@ except ImportError:
     sys.exit(1)
 
 
-def detect_port():
-    ports = list(serial.tools.list_ports.comports())
+PORT_HINTS = ("ch340", "ch9102", "cp210", "esp32", "usb-serial", "silicon labs", "wch")
+END_MARKERS = ("----- END ESP32 DIAG DUMP -----", "----- END ESP8266 DIAG DUMP -----")
+BOARD_MARKERS = {
+    "ESP32": ("ESP32 DIAG DUMP", "Korotych ESP32 Diagnostics"),
+    "ESP8266": ("ESP8266 DIAG DUMP", "Korotych ESP8266 Diagnostics"),
+}
+DEFAULT_BOARD_LABEL = "ESP32"
+
+
+def pick_port(ports):
     if not ports:
         return None
     for p in ports:
         desc = f"{p.description} {p.manufacturer or ''}".lower()
-        if any(k in desc for k in ("ch340", "cp210", "usb-serial", "silicon labs", "wch")):
+        if any(k in desc for k in PORT_HINTS):
             return p.device
     return ports[0].device
+
+
+def detect_port():
+    return pick_port(list(serial.tools.list_ports.comports()))
+
+
+def has_end_marker(line: str) -> bool:
+    return any(marker in line for marker in END_MARKERS)
+
+
+def detect_board_label(text: str) -> str:
+    for label, markers in BOARD_MARKERS.items():
+        if any(marker in text for marker in markers):
+            return label
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("board:"):
+            for label in ("ESP8266", "ESP32"):
+                if label in line:
+                    return label
+    return DEFAULT_BOARD_LABEL
+
+
+def build_caption(filename: str, board_label: str) -> str:
+    return f"🩺 <b>USB-дамп логов {board_label}</b> (<code>{filename}</code>)"
 
 
 def load_telegram_config(cli_token=None, cli_chat_id=None):
@@ -74,10 +108,11 @@ def upload_to_telegram(file_path: str, token: str, chat_id: str, bot_name: str):
     with open(file_path, "rb") as f:
         file_bytes = f.read()
     filename = os.path.basename(file_path)
+    board_label = detect_board_label(file_bytes.decode("utf-8", errors="replace"))
     boundary = f"----EspGrabBoundary{uuid.uuid4().hex}"
     fields = {
         "chat_id": chat_id,
-        "caption": f"🩺 <b>USB-дамп логов ESP8266</b> (<code>{filename}</code>)",
+        "caption": build_caption(filename, board_label),
         "parse_mode": "HTML",
     }
     chunks = []
@@ -111,8 +146,36 @@ def upload_to_telegram(file_path: str, token: str, chat_id: str, bot_name: str):
         print(f"[WARN] Ошибка отправки в {bot_name}: {str(exc).replace(token, '***')}")
 
 
+def run_self_test():
+    from types import SimpleNamespace
+
+    def port(device, description, manufacturer=None):
+        return SimpleNamespace(device=device, description=description, manufacturer=manufacturer)
+
+    bluetooth = port("COM1", "Standard Serial over Bluetooth link")
+    assert pick_port([]) is None
+    assert pick_port([bluetooth]) == "COM1"
+    for description in ("USB-SERIAL CH340", "CP2102 USB to UART Bridge", "USB-Enhanced-SERIAL CH9102", "ESP32 USB JTAG"):
+        assert pick_port([bluetooth, port("COM5", description)]) == "COM5", description
+    assert pick_port([bluetooth, port("COM6", "Serial Device", "wch.cn")]) == "COM6"
+
+    for marker in END_MARKERS:
+        assert has_end_marker(marker + "\r\n"), marker
+    assert not has_end_marker("----- BEGIN ESP32 DIAG DUMP -----")
+
+    for label in ("ESP32", "ESP8266"):
+        dump = f"----- BEGIN {label} DIAG DUMP -----\n----- END {label} DIAG DUMP -----\n"
+        assert detect_board_label(dump) == label
+        assert detect_board_label(f"=== Korotych {label} Diagnostics ===\n") == label
+        assert detect_board_label(f"board: Test {label} Board\n") == label
+        assert label in build_caption("dump.txt", label)
+    assert detect_board_label("") == DEFAULT_BOARD_LABEL
+
+    print("[SELF-TEST] PASS: port detection, end markers, and board detection verified.")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Grab ESP8266 persisted LittleFS diagnostics over USB Serial.")
+    parser = argparse.ArgumentParser(description="Grab ESP32 / ESP8266 persisted LittleFS diagnostics over USB Serial.")
     parser.add_argument("--port", help="Serial port (e.g. COM3 or /dev/ttyUSB0). Auto-detected if omitted.")
     parser.add_argument("--baud", type=int, default=115200, help="Baud rate (default: 115200)")
     parser.add_argument("--out", help="Output file path (default: logs/esp_diag_<timestamp>.txt)")
@@ -120,11 +183,16 @@ def main():
     parser.add_argument("--tg-token", help="Telegram bot token for @korotych_dev_bot")
     parser.add_argument("--tg-chat-id", help="Target Telegram chat_id")
     parser.add_argument("--no-upload", action="store_true", help="Skip Telegram upload")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test without hardware")
     args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return
 
     port = args.port or detect_port()
     if not port:
-        print("ERROR: No serial ports found. Connect ESP8266 via USB and specify --port COMx.", file=sys.stderr)
+        print("ERROR: No serial ports found. Connect ESP32/ESP8266 via USB and specify --port COMx.", file=sys.stderr)
         sys.exit(1)
 
     os.makedirs("logs", exist_ok=True)
@@ -143,11 +211,10 @@ def main():
         time.sleep(0.4)
         ser.reset_input_buffer()
 
-        print("[INFO] Requesting DUMP from ESP8266 LittleFS...")
+        print("[INFO] Requesting DUMP from ESP LittleFS...")
         ser.write(b"\nDUMP\n")
         ser.flush()
 
-        end_marker = "----- END ESP8266 DIAG DUMP -----"
         deadline = time.time() + 12.0
         got_end = False
 
@@ -159,7 +226,7 @@ def main():
             out.write(line)
             out.flush()
             sys.stdout.write(line)
-            if end_marker in line:
+            if has_end_marker(line):
                 got_end = True
                 break
 

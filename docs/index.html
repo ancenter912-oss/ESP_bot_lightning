@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Korotych ESP32 / ESP8266 — Веб-прошивальщик</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      padding: 24px 16px;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.6rem; }
+    h2 { margin: 0 0 12px; font-size: 1.15rem; color: var(--accent); }
+    p { margin: 0 0 12px; color: var(--muted); }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .tab {
+      flex: 1 1 240px;
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tab small { display: block; font-weight: 500; font-size: 0.82rem; }
+    .tab:hover { border-color: var(--accent); }
+    .tab[aria-pressed="true"] {
+      background: #0c4a6e;
+      color: #bae6fd;
+      border-color: var(--accent);
+    }
+    .badge {
+      display: inline-block;
+      background: #0c4a6e;
+      color: #bae6fd;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    .btn-primary {
+      display: inline-block;
+      background: var(--ok);
+      color: #052e16;
+      border: none;
+      border-radius: 10px;
+      padding: 14px 24px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-secondary {
+      display: inline-block;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      text-decoration: none;
+      font-weight: 600;
+      margin-right: 10px;
+      margin-top: 8px;
+    }
+    .btn-secondary:hover { border-color: var(--accent); }
+    ol { margin: 0; padding-left: 20px; }
+    li { margin-bottom: 8px; }
+    code {
+      background: #0f172a;
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #e2e8f0;
+    }
+    .hint {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-top: 16px;
+    }
+    .hint p:last-child { margin-bottom: 0; }
+    [hidden] { display: none !important; }
+    .warn {
+      background: #451a03;
+      border: 1px solid #b45309;
+      color: #fde68a;
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="tabs" role="group" aria-label="Выбор платы">
+        <button type="button" class="tab" data-board="esp32" aria-pressed="true">
+          ESP32 <small>DOIT DevKit V1, 30-pin</small>
+        </button>
+        <button type="button" class="tab" data-board="esp8266" aria-pressed="false">
+          ESP8266 <small>LoLin NodeMCU v3 / D1 Mini</small>
+        </button>
+      </div>
+
+      <h1>Korotych — Прошивка датчика 220 В</h1>
+      <div class="badge" id="ver-badge">Актуальная версия: загрузка...</div>
+      <p>Подключите плату к компьютеру по USB (кабель с передачей данных), нажмите кнопку ниже и выберите COM-порт.</p>
+
+      <esp-web-install-button id="install" manifest="manifest-esp32.json">
+        <button slot="activate" class="btn-primary" id="install-btn">Прошить ESP32 из браузера</button>
+        <div slot="unsupported" class="warn">
+          Ваш браузер не поддерживает Web Serial. Откройте эту страницу в <b>Google Chrome</b> или <b>Microsoft Edge</b> на ПК, либо скачайте Windows-программу ниже.
+        </div>
+        <div slot="not-allowed" class="warn">
+          Web Serial работает только по HTTPS (или на localhost).
+        </div>
+      </esp-web-install-button>
+
+      <div class="hint" id="hint-esp32">
+        <p>COM-порт обычно называется <code>CP2102</code>, <code>CH340</code> или <code>CH9102</code>.</p>
+        <p>Если подключение зависло на <code>Connecting...</code>, зажмите кнопку <b><code>BOOT</code></b> на 2 секунды и отпустите, когда начнётся прошивка.</p>
+        <p>Проверка без пайки: замкните <b><code>D13</code> + <code>GND</code></b> (соседние пины слева внизу).</p>
+      </div>
+      <div class="hint" id="hint-esp8266" hidden>
+        <p>COM-порт обычно называется <code>USB-SERIAL CH340</code>.</p>
+        <p>Проверка без пайки: замкните <b><code>D5</code> + <code>G</code></b>.</p>
+      </div>
+
+      <div style="margin-top: 16px;">
+        <a class="btn-secondary" href="https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/Korotych-ESP-Flasher.exe">
+          Скачать автопрошивальщик для Windows (.exe)
+        </a>
+        <a class="btn-secondary" href="https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers" target="_blank" rel="noopener">
+          Драйвер CP210x (Silicon Labs)
+        </a>
+        <a class="btn-secondary" href="https://www.wch-ic.com/downloads/CH341SER_EXE.html" target="_blank" rel="noopener">
+          Драйвер CH340 / CH9102 (WCH)
+        </a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Что делать после прошивки</h2>
+      <ol>
+        <li>Для <b>новой платы</b> оставьте галочку очистки памяти (Erase device) — прошивка сама откроет точку доступа <code>Korotych-Light-Setup</code>.</li>
+        <li>Подключитесь к Wi-Fi <code>Korotych-Light-Setup</code> с телефона, выберите свой домашний Wi-Fi и введите название точки (например, <code>Мира</code>).</li>
+        <li>Датчик сам запросит подключение к общему боту <code>@KorotychLightbot</code> — администратору придёт уведомление с кнопкой одобрения. Дальше прошивка обновляется по воздуху (OTA) автоматически.</li>
+      </ol>
+    </div>
+  </div>
+  <script>
+    const BOARDS = {
+      esp32: { label: "ESP32", manifest: "manifest-esp32.json" },
+      esp8266: { label: "ESP8266", manifest: "manifest-esp8266.json" }
+    };
+    const tabs = document.querySelectorAll(".tab");
+    const badge = document.getElementById("ver-badge");
+    let current = "esp32";
+
+    function selectBoard(id) {
+      current = id;
+      const board = BOARDS[id];
+      tabs.forEach(t => t.setAttribute("aria-pressed", String(t.dataset.board === id)));
+      document.getElementById("install").setAttribute("manifest", board.manifest);
+      document.getElementById("install-btn").textContent = "Прошить " + board.label + " из браузера";
+      Object.keys(BOARDS).forEach(key => {
+        document.getElementById("hint-" + key).hidden = key !== id;
+      });
+      badge.textContent = "Актуальная версия: загрузка...";
+      fetch(board.manifest + "?t=" + Date.now())
+        .then(r => {
+          if (!r.ok) throw new Error(r.status);
+          return r.json();
+        })
+        .then(m => {
+          if (current === id) badge.textContent = "Актуальная версия: v" + (m.version || "?");
+        })
+        .catch(() => {
+          if (current === id) badge.textContent = "Актуальная версия: GitHub main";
+        });
+    }
+
+    tabs.forEach(t => t.addEventListener("click", () => selectBoard(t.dataset.board)));
+    selectBoard(current);
+  </script>
+</body>
+</html>

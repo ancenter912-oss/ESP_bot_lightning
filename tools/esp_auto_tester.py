@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive Step-by-Step Automated Tester for Korotych ESP8266 Opto Sensor (v1.0.2+)
+Interactive Step-by-Step Automated Tester for Korotych ESP32 / ESP8266 Opto Sensor (v1.0.2+)
 Supports automatic report upload to @korotych_dev_bot via Telegram Bot API.
 
 Usage:
@@ -28,12 +28,37 @@ except ImportError:
     serial = None
 
 
-HEAP_MIN_OK = 28000
-HEAP_MIN_WARN = 15000
-MAX_BLOCK_MIN_OK = 20000
-MAX_BLOCK_MIN_CRIT = 16500
-FRAG_MAX_OK = 20
-FRAG_MAX_WARN = 35
+DEFAULT_FAMILY = "ESP32"
+BOARD_FAMILIES = {
+    "ESP32": {
+        "heap_ok": 100000,
+        "heap_warn": 50000,
+        "block_ok": 60000,
+        "block_crit": 32000,
+        "frag_ok": 25,
+        "frag_warn": 45,
+        "soak_drop_warn": 12000,
+        "tls_name": "mbedTLS",
+        "signal_pin": "D13",
+        "gpio": "GPIO13",
+        "pins": "D13 (GPIO13) и GND — соседние 2-й и 3-й пины снизу слева на 30-pin ESP32 DevKit V1 (над VIN)",
+    },
+    "ESP8266": {
+        "heap_ok": 28000,
+        "heap_warn": 15000,
+        "block_ok": 20000,
+        "block_crit": 16500,
+        "frag_ok": 20,
+        "frag_warn": 35,
+        "soak_drop_warn": 4000,
+        "tls_name": "BearSSL 16KB",
+        "signal_pin": "D5",
+        "gpio": "GPIO14",
+        "pins": "G (7-й справа) и D5 (8-й справа)",
+    },
+}
+STATUS_HEADERS = tuple(f"=== Korotych {family} Diagnostics ===" for family in BOARD_FAMILIES)
+DUMP_END_MARKERS = tuple(f"----- END {family} DIAG DUMP -----" for family in BOARD_FAMILIES)
 
 RE_WIFI = re.compile(
     r"wifi_status:\s*(-?\d+)\s*\(ip=([^,]+),\s*rssi=(-?\d+)\s*dBm,\s*disc=(\d+),\s*last_disc_reason=(\d+)\)"
@@ -54,7 +79,14 @@ def parse_status_block(text: str) -> dict:
     info = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if line.startswith("fw_version:"):
+        if line in STATUS_HEADERS:
+            info["chip_family"] = "ESP8266" if "ESP8266" in line else "ESP32"
+        elif line.startswith("board:"):
+            info["board"] = line.split(":", 1)[1].strip()
+            for family in BOARD_FAMILIES:
+                if family in info["board"].upper():
+                    info.setdefault("chip_family", family)
+        elif line.startswith("fw_version:"):
             info["fw_version"] = line.split(":", 1)[1].strip()
         elif line.startswith("sensor_id:"):
             info["sensor_id"] = line.split(":", 1)[1].strip()
@@ -124,20 +156,21 @@ def parse_diag_line(line: str):
     }
 
 
-def evaluate_memory(heap: int, block: int, frag: int):
+def evaluate_memory(heap: int, block: int, frag: int, board: str = DEFAULT_FAMILY):
+    limits = BOARD_FAMILIES[board.upper()]
     issues = []
     status = "PASS"
-    if heap < HEAP_MIN_WARN or block < MAX_BLOCK_MIN_CRIT or frag > FRAG_MAX_WARN:
+    if heap < limits["heap_warn"] or block < limits["block_crit"] or frag > limits["frag_warn"]:
         status = "FAIL"
-    elif heap < HEAP_MIN_OK or block < MAX_BLOCK_MIN_OK or frag > FRAG_MAX_OK:
+    elif heap < limits["heap_ok"] or block < limits["block_ok"] or frag > limits["frag_ok"]:
         status = "WARN"
 
-    if heap < HEAP_MIN_OK:
-        issues.append(f"FreeHeap={heap} B (норма >= {HEAP_MIN_OK} B)")
-    if block < MAX_BLOCK_MIN_OK:
-        issues.append(f"MaxFreeBlock={block} B (норма >= {MAX_BLOCK_MIN_OK} B для BearSSL 16KB)")
-    if frag > FRAG_MAX_OK:
-        issues.append(f"Fragmentation={frag}% (норма <= {FRAG_MAX_OK}%)")
+    if heap < limits["heap_ok"]:
+        issues.append(f"FreeHeap={heap} B (норма >= {limits['heap_ok']} B)")
+    if block < limits["block_ok"]:
+        issues.append(f"MaxFreeBlock={block} B (норма >= {limits['block_ok']} B для {limits['tls_name']})")
+    if frag > limits["frag_ok"]:
+        issues.append(f"Fragmentation={frag}% (норма <= {limits['frag_ok']}%)")
     return status, issues
 
 
@@ -248,7 +281,7 @@ def select_serial_port(preferred_port=None):
 
     ports = list(serial.tools.list_ports.comports())
     if not ports:
-        print("ОШИБКА: COM-порты не найдены. Подключите ESP8266 дата-кабелем USB (проверьте драйвер CH340/CP210x).")
+        print("ОШИБКА: COM-порты не найдены. Подключите ESP32/ESP8266 дата-кабелем USB (проверьте драйвер CH340/CP210x/CH9102).")
         sys.exit(1)
 
     if len(ports) == 1:
@@ -257,8 +290,8 @@ def select_serial_port(preferred_port=None):
 
     for p in ports:
         desc = f"{p.description} {p.manufacturer or ''}".lower()
-        if any(k in desc for k in ("ch340", "cp210", "usb-serial", "silicon labs", "wch")):
-            print(f"[AUTO] Выбран порт ESP8266: {p.device} ({p.description})")
+        if any(k in desc for k in ("ch340", "ch9102", "cp210", "usb-serial", "silicon labs", "wch")):
+            print(f"[AUTO] Выбран порт ESP: {p.device} ({p.description})")
             return p.device
 
     print("\nДоступные COM-порты:")
@@ -271,14 +304,21 @@ def select_serial_port(preferred_port=None):
 
 
 class EspTester:
-    def __init__(self, port: str, baud: int = 115200):
+    def __init__(self, port: str, baud: int = 115200, board: str = "auto"):
         self.port = port
         self.baud = baud
+        self.board = board
         self.ser = None
         self.results = []
         self.raw_transcript = []
         self.heap_samples = []
         self.last_status = {}
+
+    @property
+    def family(self) -> str:
+        if self.board != "auto":
+            return self.board.upper()
+        return self.last_status.get("chip_family", DEFAULT_FAMILY)
 
     def open(self):
         self.ser = serial.Serial()
@@ -326,8 +366,10 @@ class EspTester:
             line = self.read_line()
             if line is None:
                 continue
-            if "=== Korotych ESP8266 Diagnostics ===" in line:
+            header = next((h for h in STATUS_HEADERS if h in line), None)
+            if header:
                 started = True
+                line = header
             if started:
                 lines.append(line)
                 if line.startswith("endpoints:"):
@@ -350,7 +392,7 @@ class EspTester:
             if line is None:
                 continue
             lines.append(line)
-            if "----- END ESP8266 DIAG DUMP -----" in line:
+            if any(marker in line for marker in DUMP_END_MARKERS):
                 break
         return "\n".join(lines)
 
@@ -401,7 +443,7 @@ class EspTester:
 
     def run_all(self, stress_cycles: int = 3):
         print("\n============================================================")
-        print("  АВТОМАТИЧЕСКИЙ ТЕСТЕР ПЛАТЫ ESP8266 (Korotych v1.0.2+)")
+        print("  АВТОМАТИЧЕСКИЙ ТЕСТЕР ПЛАТЫ ESP32 / ESP8266 (Korotych v1.0.2+)")
         print("============================================================")
 
         # STEP 1: Handshake & STATUS
@@ -415,6 +457,15 @@ class EspTester:
             )
             return status, ""
 
+        family = self.family
+        limits = BOARD_FAMILIES[family]
+        pins = limits["pins"]
+        signal_pin = limits["signal_pin"]
+        detected = status.get("chip_family")
+        if detected and detected != family:
+            print(f"    [WARN] Задано --board {self.board}, но плата отвечает как {detected}. Используются нормы {family}.")
+        print(f"    Платформа: {family} | board: {status.get('board', 'н/д')}")
+
         print(
             f"    Прошивка: v{status.get('fw_version')} | ID: {status.get('sensor_id')} | "
             f"Точка: {status.get('sensor_label')} | 220В: {status.get('mains_220v')}"
@@ -424,7 +475,7 @@ class EspTester:
             f"RSSI={status.get('rssi')} dBm | Рестарт: {status.get('reset_reason')}"
         )
         mem_status, mem_issues = evaluate_memory(
-            status.get("heap_now", 0), status.get("block_now", 0), status.get("frag_now", 100)
+            status.get("heap_now", 0), status.get("block_now", 0), status.get("frag_now", 100), board=family
         )
         if status.get("wifi_status") != 3:
             self.record("Шаг 1 — Связь и Wi-Fi", "FAIL", f"Wi-Fi не подключён (status={status.get('wifi_status')})")
@@ -450,7 +501,7 @@ class EspTester:
                     body1 = r1.read().decode("utf-8", errors="replace")
                 with urllib.request.urlopen(f"http://{ip}/diag", timeout=8) as r2:
                     body2 = r2.read().decode("utf-8", errors="replace")
-                if "Korotych ESP8266 Diagnostics" in body1 and "PERSISTED LOGS" in body2:
+                if any(f"Korotych {name} Diagnostics" in body1 for name in BOARD_FAMILIES) and "PERSISTED LOGS" in body2:
                     self.record("Шаг 2 — HTTP /status и /diag", "PASS", f"http://{ip}/diag доступен ({len(body2)} байт)")
                 else:
                     self.record("Шаг 2 — HTTP /status и /diag", "WARN", "Ответ получен, но формат неполный")
@@ -463,18 +514,19 @@ class EspTester:
         else:
             self.record("Шаг 2 — HTTP /status и /diag", "SKIP", "Нет IP-адреса")
 
-        # STEP 3 & 4: D5 -> ON and OFF
         current_mains = status.get("mains_220v", "OFF")
+        close_prompt = f"ЗАМКНИТЕ пины {pins} на 4+ сек"
+        open_prompt = f"РАЗОМКНИТЕ пины {pins} на 4+ сек"
         if current_mains == "ON":
-            print("\n[Шаг 3/7] Сейчас пин D5 замкнут (220V = ON). Сначала проверим ПРОПАДАНИЕ света.")
+            print(f"\n[Шаг 3/7] Сейчас пин {signal_pin} замкнут (220V = ON). Сначала проверим ПРОПАДАНИЕ света.")
             steps_seq = [
-                ("Шаг 3 — Пропадание 220 В", "220V_OFF", "РАЗОМКНИТЕ пины G (7-й справа) и D5 (8-й справа) на 4+ сек"),
-                ("Шаг 4 — Появление 220 В", "220V_ON", "ЗАМКНИТЕ соседние пины G (7-й справа) и D5 (8-й справа) на 4+ сек"),
+                ("Шаг 3 — Пропадание 220 В", "220V_OFF", open_prompt),
+                ("Шаг 4 — Появление 220 В", "220V_ON", close_prompt),
             ]
         else:
             steps_seq = [
-                ("Шаг 3 — Появление 220 В", "220V_ON", "ЗАМКНИТЕ соседние пины G (7-й справа) и D5 (8-й справа) на 4+ сек"),
-                ("Шаг 4 — Пропадание 220 В", "220V_OFF", "РАЗОМКНИТЕ пины G (7-й справа) и D5 (8-й справа) на 4+ сек"),
+                ("Шаг 3 — Появление 220 В", "220V_ON", close_prompt),
+                ("Шаг 4 — Пропадание 220 В", "220V_OFF", open_prompt),
             ]
 
         for label, target, prompt in steps_seq:
@@ -486,7 +538,11 @@ class EspTester:
             print("  Ожидаю событие от платы (антидребезг 3 сек + HTTPS отправка)...")
             seen, vlg, tg = self.wait_for_mains_change(target, timeout_sec=30.0)
             if not seen:
-                self.record(label, "FAIL", f"Не получено событие {target} за 30 сек. Проверьте контакт D5 (GPIO14) и GND.")
+                self.record(
+                    label,
+                    "FAIL",
+                    f"Не получено событие {target} за 30 сек. Проверьте контакт {signal_pin} ({limits['gpio']}) и GND.",
+                )
             else:
                 detail = f"220В переключено в {target}; VLG=[{vlg or 'нет ответа'}]; TG=[{tg or 'не настроен/нет'}]"
                 if status.get("tg_configured") and (not tg or "FAIL" in tg):
@@ -496,7 +552,10 @@ class EspTester:
 
         # STEP 5: Debounce noise immunity (< 2s)
         print("\n[Шаг 5/7] Проверка фильтра помех (антидребезг 3 сек).")
-        ans = input("  Коротко коснитесь D5 <-> GND на 1 сек, уберите и сразу нажмите Enter ('s' — пропуск): ").strip().lower()
+        print(f"  Пины: {pins}")
+        ans = input(
+            f"  Коротко замкните {signal_pin} <-> GND на 1 сек, уберите и сразу нажмите Enter ('s' — пропуск): "
+        ).strip().lower()
         if ans == "s":
             self.record("Шаг 5 — Фильтр помех (< 2 сек)", "SKIP", "Пропущено пользователем")
         else:
@@ -508,10 +567,12 @@ class EspTester:
                 self.record("Шаг 5 — Фильтр помех (< 2 сек)", "PASS", "0 ложных срабатываний за 6 сек")
 
         # STEP 6: Memory soak / repeated HTTPS sends
-        print(f"\n[Шаг 6/7] Проверка утечки памяти и фрагментации ({stress_cycles} переключений D5)...")
+        print(f"\n[Шаг 6/7] Проверка утечки памяти и фрагментации ({stress_cycles} переключений {signal_pin})...")
+        print(f"  Пины: {pins}")
+        soak_label = f"Шаг 6 — Стабильность RAM/{limits['tls_name'].split()[0]}"
         ans = input("  Нажмите Enter для старта серии переключений (или 's' + Enter для пропуска): ").strip().lower()
         if ans == "s" or stress_cycles <= 0:
-            self.record("Шаг 6 — Стабильность RAM/BearSSL", "SKIP", "Пропущено пользователем")
+            self.record(soak_label, "SKIP", "Пропущено пользователем")
         else:
             start_status = self.query_status()
             start_heap = start_status.get("heap_now", 0)
@@ -519,7 +580,9 @@ class EspTester:
             completed = 0
             for i in range(1, stress_cycles + 1):
                 next_target = "220V_OFF" if cur_state == "ON" else "220V_ON"
-                action = "РАЗОМКНИТЕ D5 от GND" if next_target == "220V_OFF" else "ЗАМКНИТЕ D5 на GND"
+                action = (
+                    f"РАЗОМКНИТЕ {signal_pin} от GND" if next_target == "220V_OFF" else f"ЗАМКНИТЕ {signal_pin} на GND"
+                )
                 print(f"  Цикл {i}/{stress_cycles}: {action} и ждите 4 сек...")
                 seen, _, _ = self.wait_for_mains_change(next_target, timeout_sec=30.0)
                 if seen:
@@ -533,12 +596,12 @@ class EspTester:
             end_block = end_status.get("block_now", 0)
             end_frag = end_status.get("frag_now", 100)
             drop = start_heap - end_heap
-            m_stat, m_issues = evaluate_memory(end_heap, end_block, end_frag)
-            if drop > 4000 and m_stat == "PASS":
+            m_stat, m_issues = evaluate_memory(end_heap, end_block, end_frag, board=family)
+            if drop > limits["soak_drop_warn"] and m_stat == "PASS":
                 m_stat = "WARN"
                 m_issues.append(f"просадка кучи на {drop} B")
             self.record(
-                "Шаг 6 — Стабильность RAM/BearSSL",
+                soak_label,
                 m_stat,
                 f"циклов {completed}/{stress_cycles}; heap {start_heap}->{end_heap} B (delta={-drop:+d}), "
                 f"maxBlk={end_block} B, frag={end_frag}%" + (f" ({'; '.join(m_issues)})" if m_issues else ""),
@@ -547,7 +610,7 @@ class EspTester:
         # STEP 7: Full DUMP
         print("\n[Шаг 7/7] Снятие полного дампа LittleFS (команда DUMP)...")
         dump_text = self.query_dump()
-        if "----- END ESP8266 DIAG DUMP -----" in dump_text:
+        if any(marker in dump_text for marker in DUMP_END_MARKERS):
             self.record("Шаг 7 — Дамп LittleFS", "PASS", f"Получено {len(dump_text)} байт истории")
         else:
             self.record("Шаг 7 — Дамп LittleFS", "WARN", f"Дамп неполный ({len(dump_text)} байт)")
@@ -559,7 +622,7 @@ class EspTester:
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join("logs", f"esp_test_report_{ts}.txt")
         with open(path, "w", encoding="utf-8") as f:
-            f.write("=== ESP8266 AUTOMATED TEST REPORT ===\n")
+            f.write(f"=== {self.family} AUTOMATED TEST REPORT ===\n")
             f.write(f"timestamp: {datetime.datetime.now().isoformat(timespec='seconds')}\n")
             f.write(f"port: {self.port} @ {self.baud}\n\n")
             f.write("--- SUMMARY ---\n")
@@ -590,7 +653,7 @@ class EspTester:
         frag = st.get("frag_now", "?")
         reason = st.get("reset_reason", "?")
         return (
-            f"🧪 <b>Отчёт автотеста ESP8266</b>\n"
+            f"🧪 <b>Отчёт автотеста {self.family}</b>\n"
             f"Итог: {verdict}\n"
             f"Плата: <code>{sensor_id}</code> · <code>v{fw}</code>\n"
             f"Память: <code>h={heap} b={blk} f={frag}%</code>\n"
@@ -622,11 +685,46 @@ endpoints: /status | /diag (download full log) | /clear
     assert parsed["heap_now"] == 35800 and parsed["block_now"] == 31200 and parsed["frag_now"] == 7, parsed
     assert parsed["tg_configured"] is True and parsed["vlg_http"] == 200, parsed
 
-    st_ok, iss_ok = evaluate_memory(35800, 31200, 7)
+    assert parsed["chip_family"] == "ESP8266", parsed
+
+    st_ok, iss_ok = evaluate_memory(35800, 31200, 7, board="ESP8266")
     assert st_ok == "PASS" and not iss_ok, (st_ok, iss_ok)
 
-    st_fail, iss_fail = evaluate_memory(11500, 14000, 42)
+    st_fail, iss_fail = evaluate_memory(11500, 14000, 42, board="ESP8266")
     assert st_fail == "FAIL" and len(iss_fail) == 3, (st_fail, iss_fail)
+
+    sample_esp32 = sample_status.replace("Korotych ESP8266 Diagnostics", "Korotych ESP32 Diagnostics").replace(
+        "sensor_id:", "board: ESP32 DevKit V1\nsensor_id:"
+    )
+    sample_esp32 = (
+        sample_esp32.replace("heap_now: 35800 B", "heap_now: 215000 B")
+        .replace("max_block_now: 31200 B", "max_block_now: 180000 B")
+        .replace("frag_now: 7%", "frag_now: 16%")
+    )
+    parsed32 = parse_status_block(sample_esp32)
+    assert parsed32["chip_family"] == "ESP32" and parsed32["board"] == "ESP32 DevKit V1", parsed32
+    assert parsed32["heap_now"] == 215000 and parsed32["block_now"] == 180000, parsed32
+    assert parse_status_block("board: ESP32 DevKit V1")["chip_family"] == "ESP32"
+    assert parse_status_block("board: NodeMCU ESP8266")["chip_family"] == "ESP8266"
+
+    st32_ok, iss32_ok = evaluate_memory(
+        parsed32["heap_now"], parsed32["block_now"], parsed32["frag_now"], board="ESP32"
+    )
+    assert st32_ok == "PASS" and not iss32_ok, (st32_ok, iss32_ok)
+    st32_warn, _ = evaluate_memory(80000, 50000, 30, board="ESP32")
+    assert st32_warn == "WARN", st32_warn
+    st32_fail, iss32_fail = evaluate_memory(35800, 31200, 50, board="ESP32")
+    assert st32_fail == "FAIL" and len(iss32_fail) == 3, (st32_fail, iss32_fail)
+
+    tester = EspTester("COM0")
+    assert tester.family == "ESP32"
+    tester.last_status = parsed
+    assert tester.family == "ESP8266" and "Отчёт автотеста ESP8266" in tester.build_telegram_caption()
+    tester.last_status = parsed32
+    assert tester.family == "ESP32" and "Отчёт автотеста ESP32" in tester.build_telegram_caption()
+    assert EspTester("COM0", board="esp8266").family == "ESP8266"
+    assert "----- END ESP32 DIAG DUMP -----" in DUMP_END_MARKERS
+    assert "----- END ESP8266 DIAG DUMP -----" in DUMP_END_MARKERS
 
     log_parsed = parse_diag_line("[145][MAINS] Change -> 220V_ON | h=35120 b=30400 f=8% rssi=-55")
     assert log_parsed and log_parsed["tag"] == "MAINS" and log_parsed["heap"] == 35120, log_parsed
@@ -635,14 +733,17 @@ endpoints: /status | /diag (download full log) | /clear
     assert ct.startswith("multipart/form-data; boundary="), ct
     assert b'filename="report.txt"' in body and b"hello-log" in body, body
 
-    print("[SELF-TEST] PASS: parsers, memory evaluator, and Telegram multipart uploader verified.")
+    print("[SELF-TEST] PASS: ESP32/ESP8266 parsers, memory evaluator, and Telegram multipart uploader verified.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Interactive automated tester for ESP8266 light sensor.")
+    parser = argparse.ArgumentParser(description="Interactive automated tester for ESP32 / ESP8266 light sensor.")
+    parser.add_argument(
+        "--board", choices=["auto", "esp32", "esp8266"], default="auto", help="Board family (default: auto-detect)"
+    )
     parser.add_argument("--port", help="Serial port (e.g. COM3). Auto-detected if omitted.")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
-    parser.add_argument("--cycles", type=int, default=3, help="Number of D5 toggles for Step 6 stress test (default: 3)")
+    parser.add_argument("--cycles", type=int, default=3, help="Number of input toggles for Step 6 stress test (default: 3)")
     parser.add_argument("--tg-token", help="Telegram bot token for @korotych_dev_bot (overrides tester_secrets.json)")
     parser.add_argument("--tg-chat-id", help="Target Telegram chat_id for report delivery")
     parser.add_argument("--no-upload", action="store_true", help="Skip automatic Telegram report upload")
@@ -654,7 +755,7 @@ def main():
         return
 
     port = select_serial_port(args.port)
-    tester = EspTester(port, args.baud)
+    tester = EspTester(port, args.baud, board=args.board)
     dump_text = ""
     try:
         tester.open()

@@ -1,0 +1,1535 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <WiFiManager.h>
+#include <esp_system.h>
+#include <rom/rtc.h>
+#if __has_include(<esp_mac.h>)
+#include <esp_mac.h>
+#endif
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Missing secrets.h! Copy secrets.h.example to secrets.h and set VILLAGE_TOKEN and OTA URLs."
+#endif
+
+// ============================================================================
+// Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
+// ============================================================================
+static const char* FW_VERSION = "2.0.0";
+static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
+static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
+static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
+static const char* SENSOR_SOURCE = "ESP32-Opto";
+
+// ============================================================================
+// Hardware Pins & Polarity (30-pin ESP32 DOIT DevKit V1)
+// ============================================================================
+static const uint8_t PIN_OPTO = 13;          // D13 / GPIO13 (INPUT_PULLUP, adjacent to GND on bottom-left)
+static const uint8_t OPTO_ACTIVE_LEVEL = LOW;
+
+static const uint8_t PIN_RESET_CFG = 4;      // D4 / GPIO4 (INPUT_PULLUP, 5s hold -> portal)
+static const uint8_t PIN_BOOT_BTN = 0;       // GPIO0 (built-in BOOT button, 5s hold -> portal)
+static const uint8_t RESET_ACTIVE_LEVEL = LOW;
+
+static const uint8_t PIN_LED = 2;            // D2 / GPIO2 (built-in blue LED, active HIGH)
+static const uint8_t LED_ACTIVE_LEVEL = HIGH;
+
+// ============================================================================
+// Timing, Watchdog & Diagnostics Constants
+// ============================================================================
+static const uint32_t SAMPLE_WINDOW_MS = 60;               // 3 periods of 50 Hz
+static const uint16_t OPTO_MIN_ACTIVE_SAMPLES = 3;         // noise rejection threshold
+static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec status confirmation
+static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
+static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
+
+static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
+static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
+static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
+
+static const uint32_t MIN_FREE_HEAP_BYTES = 32000;         // Software WDT heap floor
+static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 60000;     // Minimum heap before starting OTA TLS
+static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
+static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
+
+static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
+static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
+static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
+
+static const char* CONFIG_PATH = "/config.json";
+static const char* DIAG_LOG_PATH = "/diag.log";
+static const char* DIAG_PREV_PATH = "/diag.prev.log";
+static const size_t DIAG_LOG_MAX_BYTES = 32768;            // 32 KB x 2 rotating files in LittleFS
+static const char* AP_NAME = "Korotych-Light-Setup";
+
+// ============================================================================
+// Dark Mobile Captive Portal CSS (Russian UI)
+// ============================================================================
+static const char CUSTOM_CSS[] PROGMEM = R"rawliteral(
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --input: #0b1220;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #f59e0b;
+    --accent-hover: #d97706;
+    --ok: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+    padding: 16px;
+  }
+  .wrap {
+    max-width: 420px;
+    margin: 0 auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  h1, h2, h3 {
+    color: var(--accent);
+    text-align: center;
+    margin-top: 0;
+  }
+  .sec-title {
+    margin: 18px 0 8px 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+  }
+  .hint {
+    color: var(--muted);
+    font-size: 12px;
+    margin: 2px 0 10px 0;
+    line-height: 1.4;
+  }
+  label {
+    display: block;
+    color: var(--muted);
+    font-size: 13px;
+    margin: 10px 0 4px 0;
+  }
+  input, select {
+    width: 100%;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--input);
+    color: var(--text);
+    font-size: 15px;
+  }
+  input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  button {
+    width: 100%;
+    padding: 13px;
+    margin-top: 12px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #0f172a;
+    font-weight: 700;
+    font-size: 15px;
+    cursor: pointer;
+  }
+  button:hover { background: var(--accent-hover); }
+  a { color: var(--accent); text-decoration: none; }
+  div.msg {
+    background: #172554;
+    border: 1px solid #1d4ed8;
+    border-radius: 10px;
+    padding: 10px;
+    color: #dbeafe;
+  }
+</style>
+)rawliteral";
+
+// ============================================================================
+// Persistent User Config (LittleFS /config.json — survives OTA)
+// ============================================================================
+struct UserConfig {
+  char sensor_label[64] = "";
+  char tg_bot_token[80] = "";
+  char tg_chat_id[32] = "";
+  char village_token[96] = "";
+};
+
+UserConfig g_cfg;
+char g_sensorId[16] = "";
+bool g_shouldSaveConfig = false;
+bool g_fsMounted = false;
+
+// Single reusable TLS client & lightweight diagnostic HTTP server
+WiFiClientSecure g_tlsClient;
+WebServer g_diagServer(80);
+bool g_diagServerRunning = false;
+
+// ============================================================================
+// Runtime & Diagnostics State
+// ============================================================================
+bool g_mainsState = false;
+bool g_candidateState = false;
+uint32_t g_candidateSinceMs = 0;
+
+bool g_villagePendingSend = true;
+bool g_villageLastFailed = false;
+uint32_t g_lastVillageAttemptMs = 0;
+uint32_t g_lastVillageSuccessMs = 0;
+uint32_t g_wifiDisconnectedSinceMs = 0;
+
+uint32_t g_bootMs = 0;
+bool g_otaInitialDone = false;
+uint32_t g_lastOtaCheckMs = 0;
+bool g_otaForceRequested = false;
+uint32_t g_lastForcedOtaAttemptMs = 0;
+
+bool g_resetHolding = false;
+uint32_t g_resetHoldStartMs = 0;
+
+// Telemetry counters & last error details
+char g_bootResetReason[40] = "";
+char g_bootResetInfo[128] = "";
+int g_lastVillageHttpCode = 0;
+char g_lastVillageSslErr[64] = "";
+uint32_t g_villageOkCount = 0;
+uint32_t g_villageFailCount = 0;
+
+int g_lastTgHttpCode = 0;
+char g_lastTgSslErr[64] = "";
+uint32_t g_tgOkCount = 0;
+uint32_t g_tgFailCount = 0;
+
+uint32_t g_minFreeHeapSeen = 0xFFFFFFFFUL;
+uint32_t g_minMaxBlockSeen = 0xFFFFFFFFUL;
+uint8_t g_maxFragSeen = 0;
+
+volatile bool g_wifiDiscPending = false;
+volatile uint8_t g_lastWifiDiscReason = 0;
+volatile uint32_t g_wifiDiscCount = 0;
+volatile bool g_wifiGotIpPending = false;
+
+// ============================================================================
+// Helpers & Persistent Diagnostic Logger (LittleFS rotating /diag.log)
+// ============================================================================
+void setLed(bool on) {
+  digitalWrite(PIN_LED, on ? LED_ACTIVE_LEVEL : !LED_ACTIVE_LEVEL);
+}
+
+void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t i = 0; i < count; i++) {
+    setLed(true);
+    delay(onMs);
+    setLed(false);
+    delay(offMs);
+    yield();
+  }
+  setLed(g_mainsState);
+}
+
+uint8_t getHeapFragPercent(uint32_t freeH, uint32_t maxB) {
+  return (freeH > 0 && maxB <= freeH)
+             ? static_cast<uint8_t>(100UL - (static_cast<uint64_t>(maxB) * 100ULL) / freeH)
+             : 0;
+}
+
+void updateHeapStats() {
+  uint32_t h = ESP.getFreeHeap();
+  uint32_t b = ESP.getMaxAllocHeap();
+  uint8_t f = getHeapFragPercent(h, b);
+  if (h < g_minFreeHeapSeen) g_minFreeHeapSeen = h;
+  if (b < g_minMaxBlockSeen) g_minMaxBlockSeen = b;
+  if (f > g_maxFragSeen) g_maxFragSeen = f;
+}
+
+void diagLog(const char* tag, const char* fmt, ...) {
+  updateHeapStats();
+
+  char msg[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+
+  char line[240];
+  uint32_t heapNow = ESP.getFreeHeap();
+  uint32_t blockNow = ESP.getMaxAllocHeap();
+  uint32_t upSec = millis() / 1000UL;
+  snprintf(line, sizeof(line),
+           "[%lu][%s] %s | h=%u b=%u f=%u%% rssi=%d\n",
+           static_cast<unsigned long>(upSec),
+           tag,
+           msg,
+           static_cast<unsigned int>(heapNow),
+           static_cast<unsigned int>(blockNow),
+           static_cast<unsigned int>(getHeapFragPercent(heapNow, blockNow)),
+           static_cast<int>((WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0));
+
+  Serial.print(line);
+
+  if (!g_fsMounted) return;
+
+  if (LittleFS.exists(DIAG_LOG_PATH)) {
+    File check = LittleFS.open(DIAG_LOG_PATH, "r");
+    size_t sz = check ? check.size() : 0;
+    if (check) check.close();
+    if (sz >= DIAG_LOG_MAX_BYTES) {
+      if (LittleFS.exists(DIAG_PREV_PATH)) {
+        LittleFS.remove(DIAG_PREV_PATH);
+      }
+      LittleFS.rename(DIAG_LOG_PATH, DIAG_PREV_PATH);
+    }
+  }
+
+  File f = LittleFS.open(DIAG_LOG_PATH, "a");
+  if (f) {
+    f.print(line);
+    f.close();
+  }
+}
+
+void prepareTlsClient() {
+  g_tlsClient.stop();
+  g_tlsClient.setInsecure();
+}
+
+void captureTlsError(char* dst, size_t dstSize) {
+  if (!dst || dstSize == 0) return;
+  dst[0] = '\0';
+  int sslCode = g_tlsClient.lastError(dst, dstSize);
+  if (sslCode == 0) {
+    dst[0] = '\0';
+  }
+}
+
+void releaseTlsClient() {
+  g_tlsClient.stop();
+  yield();
+}
+
+void escapeHtmlToBuf(const char* src, char* dst, size_t dstSize) {
+  if (!dst || dstSize == 0) return;
+  if (!src) {
+    dst[0] = '\0';
+    return;
+  }
+
+  size_t out = 0;
+  for (size_t i = 0; src[i] != '\0'; i++) {
+    const char* rep = nullptr;
+    size_t repLen = 1;
+    if (src[i] == '&') {
+      rep = "&amp;";
+      repLen = 5;
+    } else if (src[i] == '<') {
+      rep = "&lt;";
+      repLen = 4;
+    } else if (src[i] == '>') {
+      rep = "&gt;";
+      repLen = 4;
+    }
+
+    if (out + repLen >= dstSize) {
+      break;
+    }
+    if (rep) {
+      memcpy(dst + out, rep, repLen);
+      out += repLen;
+    } else {
+      dst[out++] = src[i];
+    }
+  }
+  dst[out] = '\0';
+}
+
+void trimInPlace(char* s) {
+  if (!s) return;
+  size_t start = 0;
+  while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+    start++;
+  }
+  size_t len = strlen(s + start);
+  if (start > 0) {
+    memmove(s, s + start, len + 1);
+  }
+  while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+    s[--len] = '\0';
+  }
+}
+
+bool isTelegramConfigured() {
+  return strlen(g_cfg.tg_bot_token) >= 20 && strlen(g_cfg.tg_chat_id) >= 3;
+}
+
+const char* activeVillageToken() {
+  if (strlen(g_cfg.village_token) > 0) {
+    return g_cfg.village_token;
+  }
+  if (VILLAGE_TOKEN != nullptr &&
+      VILLAGE_TOKEN[0] != '\0' &&
+      strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0) {
+    return VILLAGE_TOKEN;
+  }
+  return "";
+}
+
+bool isVillageConfigured() {
+  return activeVillageToken()[0] != '\0';
+}
+
+bool isNewerVersion(const char* remote, const char* current) {
+  int rMaj = 0, rMin = 0, rPat = 0;
+  int cMaj = 0, cMin = 0, cPat = 0;
+  if (sscanf(remote, "%d.%d.%d", &rMaj, &rMin, &rPat) < 2) {
+    return false;
+  }
+  if (sscanf(current, "%d.%d.%d", &cMaj, &cMin, &cPat) < 2) {
+    return false;
+  }
+  if (rMaj != cMaj) return rMaj > cMaj;
+  if (rMin != cMin) return rMin > cMin;
+  return rPat > cPat;
+}
+
+const char* activeSensorLabel() {
+  return strlen(g_cfg.sensor_label) > 0 ? g_cfg.sensor_label : g_sensorId;
+}
+
+const char* resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:   return "Power On";
+    case ESP_RST_EXT:       return "External System";
+    case ESP_RST_SW:        return "Software Restart";
+    case ESP_RST_PANIC:     return "Exception/Panic";
+    case ESP_RST_INT_WDT:   return "Interrupt WDT";
+    case ESP_RST_TASK_WDT:  return "Task WDT";
+    case ESP_RST_WDT:       return "Other WDT";
+    case ESP_RST_DEEPSLEEP: return "Deep Sleep";
+    case ESP_RST_BROWNOUT:  return "Brownout";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "Unknown";
+  }
+}
+
+bool isAbnormalReset() {
+  return strstr(g_bootResetReason, "Power On") == nullptr &&
+         strstr(g_bootResetReason, "External System") == nullptr &&
+         strstr(g_bootResetReason, "Software Restart") == nullptr;
+}
+
+// ============================================================================
+// Diagnostic Status Summary, HTTP Server (/status, /diag, /clear) & Serial CLI
+// ============================================================================
+void formatStatusSummary(char* buf, size_t bufSize) {
+  updateHeapStats();
+  uint32_t heapNow = ESP.getFreeHeap();
+  uint32_t blockNow = ESP.getMaxAllocHeap();
+  snprintf(buf, bufSize,
+           "=== Korotych ESP32 Diagnostics ===\n"
+           "fw_version: %s\n"
+           "board: %s\n"
+           "sensor_id: %s\n"
+           "sensor_label: %s\n"
+           "uptime_sec: %lu\n"
+           "mains_220v: %s\n"
+           "wifi_status: %d (ip=%s, rssi=%d dBm, disc=%lu, last_disc_reason=%u)\n"
+           "heap_now: %u B (min_seen=%u B)\n"
+           "max_block_now: %u B (min_seen=%u B)\n"
+           "frag_now: %u%% (max_seen=%u%%)\n"
+           "reset_reason: %s\n"
+           "reset_info: %s\n"
+           "village: ok=%lu fail=%lu last_http=%d ssl_err='%s'\n"
+           "telegram: configured=%s ok=%lu fail=%lu last_http=%d ssl_err='%s'\n"
+           "endpoints: /status | /diag (download full log) | /clear\n",
+           FW_VERSION,
+           BOARD_NAME,
+           g_sensorId,
+           activeSensorLabel(),
+           static_cast<unsigned long>(millis() / 1000UL),
+           g_mainsState ? "ON" : "OFF",
+           static_cast<int>(WiFi.status()),
+           WiFi.localIP().toString().c_str(),
+           static_cast<int>((WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0),
+           static_cast<unsigned long>(g_wifiDiscCount),
+           static_cast<unsigned int>(g_lastWifiDiscReason),
+           static_cast<unsigned int>(heapNow),
+           static_cast<unsigned int>((g_minFreeHeapSeen == 0xFFFFFFFFUL) ? heapNow : g_minFreeHeapSeen),
+           static_cast<unsigned int>(blockNow),
+           static_cast<unsigned int>((g_minMaxBlockSeen == 0xFFFFFFFFUL) ? blockNow : g_minMaxBlockSeen),
+           static_cast<unsigned int>(getHeapFragPercent(heapNow, blockNow)),
+           static_cast<unsigned int>(g_maxFragSeen),
+           g_bootResetReason,
+           g_bootResetInfo,
+           static_cast<unsigned long>(g_villageOkCount),
+           static_cast<unsigned long>(g_villageFailCount),
+           g_lastVillageHttpCode,
+           g_lastVillageSslErr,
+           isTelegramConfigured() ? "yes" : "no",
+           static_cast<unsigned long>(g_tgOkCount),
+           static_cast<unsigned long>(g_tgFailCount),
+           g_lastTgHttpCode,
+           g_lastTgSslErr);
+}
+
+void streamFileToSerial(const char* path) {
+  if (!g_fsMounted || !LittleFS.exists(path)) return;
+  File f = LittleFS.open(path, "r");
+  if (!f) return;
+  char chunk[129];
+  while (f.available()) {
+    size_t n = f.readBytes(chunk, sizeof(chunk) - 1);
+    chunk[n] = '\0';
+    Serial.print(chunk);
+    yield();
+  }
+  f.close();
+}
+
+void dumpDiagnosticsToSerial() {
+  char summary[768];
+  formatStatusSummary(summary, sizeof(summary));
+  Serial.println(F("----- BEGIN ESP32 DIAG DUMP -----"));
+  Serial.print(summary);
+  Serial.println(F("--- PERSISTED LOGS ---"));
+  streamFileToSerial(DIAG_PREV_PATH);
+  streamFileToSerial(DIAG_LOG_PATH);
+  Serial.println(F("----- END ESP32 DIAG DUMP -----"));
+}
+
+void streamFileToHttp(const char* path) {
+  if (!g_fsMounted || !LittleFS.exists(path)) return;
+  File f = LittleFS.open(path, "r");
+  if (!f) return;
+  char chunk[257];
+  while (f.available()) {
+    size_t n = f.readBytes(chunk, sizeof(chunk) - 1);
+    chunk[n] = '\0';
+    g_diagServer.sendContent(chunk);
+    yield();
+  }
+  f.close();
+}
+
+void handleHttpStatus() {
+  char summary[768];
+  formatStatusSummary(summary, sizeof(summary));
+  g_diagServer.send(200, "text/plain; charset=utf-8", summary);
+}
+
+void handleHttpDiagDownload() {
+  char disp[64];
+  snprintf(disp, sizeof(disp), "attachment; filename=\"%s_diag.txt\"", g_sensorId);
+  g_diagServer.sendHeader("Content-Disposition", disp);
+  g_diagServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  g_diagServer.send(200, "text/plain; charset=utf-8", "");
+
+  char summary[768];
+  formatStatusSummary(summary, sizeof(summary));
+  g_diagServer.sendContent(summary);
+  g_diagServer.sendContent("\n--- PERSISTED LOGS ---\n");
+  streamFileToHttp(DIAG_PREV_PATH);
+  streamFileToHttp(DIAG_LOG_PATH);
+  g_diagServer.sendContent("");
+}
+
+void handleHttpClearLogs() {
+  if (g_fsMounted) {
+    LittleFS.remove(DIAG_PREV_PATH);
+    LittleFS.remove(DIAG_LOG_PATH);
+  }
+  diagLog("DIAG", "Logs cleared via HTTP");
+  g_diagServer.send(200, "text/plain; charset=utf-8", "OK: diagnostic logs cleared\n");
+}
+
+void startDiagServer() {
+  if (g_diagServerRunning) return;
+  static bool routesRegistered = false;
+  if (!routesRegistered) {
+    g_diagServer.on("/", HTTP_GET, handleHttpStatus);
+    g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
+    g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
+    g_diagServer.on("/clear", HTTP_GET, handleHttpClearLogs);
+    routesRegistered = true;
+  }
+  g_diagServer.begin();
+  g_diagServerRunning = true;
+}
+
+void stopDiagServer() {
+  if (!g_diagServerRunning) return;
+  g_diagServer.stop();
+  g_diagServerRunning = false;
+  yield();
+}
+
+void handleSerialCommands() {
+  static char cmdBuf[24];
+  static size_t cmdLen = 0;
+
+  while (Serial.available()) {
+    char c = static_cast<char>(Serial.read());
+    if (c == '\r' || c == '\n') {
+      if (cmdLen > 0) {
+        cmdBuf[cmdLen] = '\0';
+        cmdLen = 0;
+        trimInPlace(cmdBuf);
+
+        if (strcasecmp(cmdBuf, "DUMP") == 0) {
+          dumpDiagnosticsToSerial();
+        } else if (strcasecmp(cmdBuf, "STATUS") == 0) {
+          char summary[768];
+          formatStatusSummary(summary, sizeof(summary));
+          Serial.print(summary);
+        } else if (strcasecmp(cmdBuf, "CLEAR") == 0) {
+          if (g_fsMounted) {
+            LittleFS.remove(DIAG_PREV_PATH);
+            LittleFS.remove(DIAG_LOG_PATH);
+          }
+          diagLog("DIAG", "Logs cleared via Serial");
+        } else if (strcasecmp(cmdBuf, "REBOOT") == 0) {
+          diagLog("SYS", "Manual reboot via Serial");
+          Serial.flush();
+          delay(150);
+          ESP.restart();
+        }
+      }
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
+    }
+  }
+}
+
+void flushWifiEvents() {
+  if (g_wifiDiscPending) {
+    g_wifiDiscPending = false;
+    diagLog("WIFI", "Disconnected reason=%u count=%lu",
+            static_cast<unsigned int>(g_lastWifiDiscReason),
+            static_cast<unsigned long>(g_wifiDiscCount));
+  }
+  if (g_wifiGotIpPending) {
+    g_wifiGotIpPending = false;
+    diagLog("WIFI", "GotIP=%s", WiFi.localIP().toString().c_str());
+  }
+}
+
+// ============================================================================
+// 50 Hz Mains Sampling (60 ms window = 3 full AC cycles)
+// ============================================================================
+bool sampleMains50Hz() {
+  uint32_t startMs = millis();
+  uint32_t activeHits = 0;
+
+  while ((uint32_t)(millis() - startMs) < SAMPLE_WINDOW_MS) {
+    if (digitalRead(PIN_OPTO) == OPTO_ACTIVE_LEVEL) {
+      activeHits++;
+    }
+    delay(1);
+    yield();
+  }
+
+  return activeHits >= OPTO_MIN_ACTIVE_SAMPLES;
+}
+
+// ============================================================================
+// LittleFS Config Storage
+// ============================================================================
+bool mountFilesystem() {
+  if (g_fsMounted) return true;
+  if (!LittleFS.begin(true)) {
+    Serial.println(F("[FS] Format/mount failed"));
+    return false;
+  }
+  g_fsMounted = true;
+  return true;
+}
+
+bool loadConfig() {
+  if (!mountFilesystem()) {
+    return false;
+  }
+
+  if (!LittleFS.exists(CONFIG_PATH)) {
+    Serial.println(F("[FS] /config.json not found, using defaults"));
+    return false;
+  }
+
+  File file = LittleFS.open(CONFIG_PATH, "r");
+  if (!file) {
+    Serial.println(F("[FS] Failed to open /config.json"));
+    return false;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, file);
+  file.close();
+
+  if (err) {
+    Serial.printf("[FS] JSON parse error: %s\n", err.c_str());
+    return false;
+  }
+
+  strlcpy(g_cfg.sensor_label, doc["sensor_label"] | "", sizeof(g_cfg.sensor_label));
+  strlcpy(g_cfg.tg_bot_token, doc["tg_bot_token"] | "", sizeof(g_cfg.tg_bot_token));
+  strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
+  strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
+
+  Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
+                g_cfg.sensor_label,
+                isTelegramConfigured() ? "enabled" : "disabled",
+                isVillageConfigured() ? "enabled" : "disabled");
+  return true;
+}
+
+bool saveConfig() {
+  if (!mountFilesystem()) return false;
+
+  JsonDocument doc;
+  doc["sensor_label"] = g_cfg.sensor_label;
+  doc["tg_bot_token"] = g_cfg.tg_bot_token;
+  doc["tg_chat_id"] = g_cfg.tg_chat_id;
+  doc["village_token"] = g_cfg.village_token;
+
+  File file = LittleFS.open(CONFIG_PATH, "w");
+  if (!file) {
+    Serial.println(F("[FS] Failed to open /config.json for writing"));
+    return false;
+  }
+
+  if (serializeJson(doc, file) == 0) {
+    Serial.println(F("[FS] Failed to serialize config"));
+    file.close();
+    return false;
+  }
+
+  file.close();
+  Serial.println(F("[FS] Saved /config.json"));
+  return true;
+}
+
+// ============================================================================
+// WiFiManager Captive Portal
+// ============================================================================
+void onSaveConfigCallback() {
+  g_shouldSaveConfig = true;
+}
+
+void runConfigPortal(bool forcePortal) {
+  stopDiagServer();
+  releaseTlsClient();
+
+  wifi_config_t conf = {};
+  bool hasSavedSsid = (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) && (conf.sta.ssid[0] != '\0');
+
+  if (!forcePortal && hasSavedSsid) {
+    char savedSsid[sizeof(conf.sta.ssid) + 1] = "";
+    memcpy(savedSsid, conf.sta.ssid, sizeof(conf.sta.ssid));
+    diagLog("WIFI", "Connecting to saved SSID=%s", savedSsid);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin();
+    uint32_t startMs = millis();
+    uint32_t holdStartMs = 0;
+    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) {
+      bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                     (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
+      if (pressed) {
+        if (holdStartMs == 0) holdStartMs = millis();
+        else if ((uint32_t)(millis() - holdStartMs) >= RESET_HOLD_MS) {
+          forcePortal = true;
+          diagLog("CFG", "5s hold during boot connect -> opening config portal");
+          break;
+        }
+      } else {
+        holdStartMs = 0;
+      }
+      delay(100);
+      yield();
+    }
+    if (!forcePortal) {
+      uint32_t now = millis();
+      g_lastVillageSuccessMs = now;
+      if (WiFi.status() == WL_CONNECTED) {
+        g_wifiDisconnectedSinceMs = 0;
+        diagLog("WIFI", "Connected IP=%s", WiFi.localIP().toString().c_str());
+      } else {
+        g_wifiDisconnectedSinceMs = now ? now : 1;
+        diagLog("WIFI", "Router unreachable at boot -> AutoReconnect active");
+      }
+      startDiagServer();
+      return;
+    }
+  }
+
+  WiFiManager wm;
+  g_shouldSaveConfig = false;
+
+  wm.setSaveConfigCallback(onSaveConfigCallback);
+  wm.setSaveParamsCallback(onSaveConfigCallback);
+  wm.setBreakAfterConfig(true);
+  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+  wm.setConnectTimeout(25);
+  wm.setTitle("⚡ Пеленгатор света · Коротич");
+  wm.setCustomHeadElement(CUSTOM_CSS);
+
+  char headerHtml[160];
+  snprintf(headerHtml, sizeof(headerHtml),
+           "<div class='hint'>ID датчика: <b>%s</b> · Прошивка: <b>v%s</b></div>",
+           g_sensorId, FW_VERSION);
+  WiFiManagerParameter pHeader(headerHtml);
+
+  WiFiManagerParameter pSec1(
+      "<div class='sec-title'>1. Расположение датчика</div>"
+      "<div class='hint'>Укажите улицу или ориентир для отображения на панели посёлка.</div>");
+  WiFiManagerParameter pLabel(
+      "sensor_label",
+      "Улица / точка (например: ул. Центральная)",
+      g_cfg.sensor_label,
+      sizeof(g_cfg.sensor_label) - 1);
+
+  WiFiManagerParameter pSec2(
+      "<div class='sec-title'>2. Личный Telegram-бот (по желанию)</div>"
+      "<div class='hint'>Оставьте пустым, если личные уведомления не нужны.</div>");
+  WiFiManagerParameter pTgToken(
+      "tg_bot_token",
+      "Токен личного бота (BotFather)",
+      g_cfg.tg_bot_token,
+      sizeof(g_cfg.tg_bot_token) - 1);
+  WiFiManagerParameter pTgChat(
+      "tg_chat_id",
+      "Ваш Chat ID (например: 123456789)",
+      g_cfg.tg_chat_id,
+      sizeof(g_cfg.tg_chat_id) - 1);
+
+  WiFiManagerParameter pSec3(
+      "<div class='sec-title'>3. Общий бот посёлка (по желанию)</div>"
+      "<div class='hint'>Токен X-Meter-Token (хранится только в плате, не в прошивке).</div>");
+  WiFiManagerParameter pVillageToken(
+      "village_token",
+      "Токен посёлка (X-Meter-Token)",
+      g_cfg.village_token,
+      sizeof(g_cfg.village_token) - 1);
+
+  wm.addParameter(&pHeader);
+  wm.addParameter(&pSec1);
+  wm.addParameter(&pLabel);
+  wm.addParameter(&pSec2);
+  wm.addParameter(&pTgToken);
+  wm.addParameter(&pTgChat);
+  wm.addParameter(&pSec3);
+  wm.addParameter(&pVillageToken);
+
+  blinkLed(3, 120, 120);
+
+  bool connected = false;
+  if (forcePortal) {
+    diagLog("WIFI", "Starting forced config portal");
+    connected = wm.startConfigPortal(AP_NAME);
+  } else {
+    Serial.println(F("[WiFi] Running autoConnect..."));
+    connected = wm.autoConnect(AP_NAME);
+  }
+
+  if (g_shouldSaveConfig) {
+    strlcpy(g_cfg.sensor_label, pLabel.getValue(), sizeof(g_cfg.sensor_label));
+    strlcpy(g_cfg.tg_bot_token, pTgToken.getValue(), sizeof(g_cfg.tg_bot_token));
+    strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
+    strlcpy(g_cfg.village_token, pVillageToken.getValue(), sizeof(g_cfg.village_token));
+    saveConfig();
+  }
+
+  WiFi.setAutoReconnect(true);
+
+  if (!connected) {
+    diagLog("WIFI", "Portal timeout/not connected -> reboot");
+    Serial.flush();
+    delay(1500);
+    ESP.restart();
+  }
+
+  g_lastVillageSuccessMs = millis();
+  g_wifiDisconnectedSinceMs = 0;
+  startDiagServer();
+
+  diagLog("WIFI", "Connected IP=%s", WiFi.localIP().toString().c_str());
+}
+
+// ============================================================================
+// Channel 1: Village Bot API (POST /api/meter)
+// ============================================================================
+bool sendToVillageBot(bool online) {
+  if (!isVillageConfigured()) {
+    g_lastVillageSuccessMs = millis();
+    return true;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    g_villageFailCount++;
+    g_lastVillageHttpCode = -100;
+    strlcpy(g_lastVillageSslErr, "wifi_disconnected", sizeof(g_lastVillageSslErr));
+    diagLog("VLG", "Skip send: WiFi down");
+    return false;
+  }
+
+  prepareTlsClient();
+
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+
+  if (!http.begin(g_tlsClient, VILLAGE_URL)) {
+    g_villageFailCount++;
+    g_lastVillageHttpCode = -101;
+    strlcpy(g_lastVillageSslErr, "http_begin_failed", sizeof(g_lastVillageSslErr));
+    releaseTlsClient();
+    diagLog("VLG", "http.begin failed");
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Meter-Token", activeVillageToken());
+
+  JsonDocument doc;
+  doc["online"] = online;
+  doc["sensor_id"] = g_sensorId;
+  doc["sensor_label"] = activeSensorLabel();
+  doc["source"] = SENSOR_SOURCE;
+  doc["fw_version"] = FW_VERSION;
+
+  char payload[320];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+
+  int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+  String respBody;
+  if (code <= 0) {
+    captureTlsError(g_lastVillageSslErr, sizeof(g_lastVillageSslErr));
+  } else {
+    g_lastVillageSslErr[0] = '\0';
+    if (code >= 200 && code < 300) {
+      respBody = http.getString();
+    }
+  }
+  http.end();
+  releaseTlsClient();
+
+  g_lastVillageHttpCode = code;
+  bool ok = (code >= 200 && code < 300);
+  if (ok) {
+    g_villageOkCount++;
+    g_lastVillageSuccessMs = millis();
+    diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+
+    if (respBody.length() > 0 && respBody.length() < 1024) {
+      JsonDocument respDoc;
+      if (!deserializeJson(respDoc, respBody)) {
+        const char* otaVer = respDoc["ota_version"] | "";
+        bool otaForce = respDoc["ota_force"] | false;
+        if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
+          g_otaForceRequested = true;
+          diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
+        }
+      }
+    }
+  } else {
+    g_villageFailCount++;
+    diagLog("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
+            online ? 1 : 0, code, g_lastVillageSslErr, static_cast<unsigned long>(g_villageFailCount));
+  }
+  return ok;
+}
+
+bool requestVillagePairing() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
+
+  prepareTlsClient();
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+
+  if (!http.begin(g_tlsClient, VILLAGE_PAIR_URL)) {
+    releaseTlsClient();
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  JsonDocument doc;
+  doc["sensor_id"] = g_sensorId;
+  doc["sensor_label"] = activeSensorLabel();
+  doc["fw_version"] = FW_VERSION;
+
+  char body[256];
+  size_t len = serializeJson(doc, body, sizeof(body));
+  int code = http.POST(reinterpret_cast<uint8_t*>(body), len);
+
+  bool paired = false;
+  if (code == HTTP_CODE_OK) {
+    String resp = http.getString();
+    JsonDocument respDoc;
+    if (!deserializeJson(respDoc, resp)) {
+      const char* tok = respDoc["village_token"] | "";
+      if (tok[0] != '\0' && strlen(tok) < sizeof(g_cfg.village_token)) {
+        strlcpy(g_cfg.village_token, tok, sizeof(g_cfg.village_token));
+        saveConfig();
+        paired = true;
+        diagLog("PAIR", "Token received and saved to /config.json");
+      }
+    }
+  } else {
+    diagLog("PAIR", "HTTP %d", code);
+  }
+
+  http.end();
+  releaseTlsClient();
+  return paired;
+}
+
+// ============================================================================
+// Channel 2: Personal Telegram Bot (optional, one-shot sendMessage only)
+// ============================================================================
+bool sendTelegramMessage(const char* htmlText) {
+  if (!isTelegramConfigured() || !htmlText || htmlText[0] == '\0') {
+    return true;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    g_tgFailCount++;
+    g_lastTgHttpCode = -100;
+    strlcpy(g_lastTgSslErr, "wifi_disconnected", sizeof(g_lastTgSslErr));
+    diagLog("TG", "Skip send: WiFi down");
+    return false;
+  }
+
+  prepareTlsClient();
+
+  char url[160];
+  snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
+
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+
+  if (!http.begin(g_tlsClient, url)) {
+    g_tgFailCount++;
+    g_lastTgHttpCode = -101;
+    strlcpy(g_lastTgSslErr, "http_begin_failed", sizeof(g_lastTgSslErr));
+    releaseTlsClient();
+    diagLog("TG", "http.begin failed");
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument doc;
+  doc["chat_id"] = g_cfg.tg_chat_id;
+  doc["text"] = htmlText;
+  doc["parse_mode"] = "HTML";
+  doc["disable_web_page_preview"] = true;
+
+  char payload[512];
+  size_t len = serializeJson(doc, payload, sizeof(payload));
+
+  int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+  if (code <= 0) {
+    captureTlsError(g_lastTgSslErr, sizeof(g_lastTgSslErr));
+  } else {
+    g_lastTgSslErr[0] = '\0';
+  }
+  http.end();
+  releaseTlsClient();
+
+  g_lastTgHttpCode = code;
+  bool ok = (code >= 200 && code < 300);
+  if (ok) {
+    g_tgOkCount++;
+    diagLog("TG", "sendMessage -> %d", code);
+  } else {
+    g_tgFailCount++;
+    diagLog("TG", "FAIL -> %d ssl='%s'", code, g_lastTgSslErr);
+  }
+  return ok;
+}
+
+void notifyPersonalBoot(bool online) {
+  if (!isTelegramConfigured()) return;
+
+  char escapedLabel[128];
+  escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
+
+  char resetLine[128] = "";
+  if (isAbnormalReset()) {
+    char escReason[64];
+    escapeHtmlToBuf(g_bootResetReason, escReason, sizeof(escReason));
+    snprintf(resetLine, sizeof(resetLine), "\n⚠️ Причина рестарта: <code>%s</code>", escReason);
+  }
+
+  char msg[480];
+  snprintf(msg, sizeof(msg),
+           "🔌 <b>Датчик запущен</b>\n"
+           "📍 Точка: <b>%s</b> (<code>%s</code>)\n"
+           "⚡ Сеть 220 В: <b>%s</b>\n"
+           "📶 Wi-Fi RSSI: %d dBm\n"
+           "📦 Прошивка: <code>v%s</code>\n"
+           "🩺 Логи (в локальной сети): http://%s/diag%s",
+           escapedLabel,
+           g_sensorId,
+           online ? "ЕСТЬ" : "НЕТ",
+           static_cast<int>(WiFi.RSSI()),
+           FW_VERSION,
+           WiFi.localIP().toString().c_str(),
+           resetLine);
+
+  sendTelegramMessage(msg);
+}
+
+void notifyPersonalStatusChange(bool online) {
+  if (!isTelegramConfigured()) return;
+
+  char escapedLabel[128];
+  escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
+
+  char msg[320];
+  snprintf(msg, sizeof(msg),
+           "%s\n📍 Точка: <b>%s</b> (<code>%s</code>)",
+           online ? "⚡ <b>Свет ПОЯВИЛСЯ</b>" : "🌑 <b>Свет ПРОПАЛ</b>",
+           escapedLabel,
+           g_sensorId);
+
+  sendTelegramMessage(msg);
+}
+
+// ============================================================================
+// Pull-OTA Update from GitHub (streamed via Update)
+// ============================================================================
+void onOtaProgress(int cur, int total) {
+  static uint32_t lastToggle = 0;
+  static bool ledState = false;
+  uint32_t now = millis();
+  if ((uint32_t)(now - lastToggle) >= 120) {
+    lastToggle = now;
+    ledState = !ledState;
+    setLed(ledState);
+  }
+  (void)cur;
+  (void)total;
+}
+
+void checkAndApplyOta() {
+  if (WiFi.status() != WL_CONNECTED) {
+    diagLog("OTA", "Skip: WiFi down");
+    return;
+  }
+
+  stopDiagServer();
+  releaseTlsClient();
+
+  uint32_t freeHeap = ESP.getFreeHeap();
+  diagLog("OTA", "Check v%s", FW_VERSION);
+
+  if (freeHeap < MIN_OTA_FREE_HEAP_BYTES) {
+    diagLog("OTA", "Skip: low heap (%u < %u)",
+            static_cast<unsigned int>(freeHeap), static_cast<unsigned int>(MIN_OTA_FREE_HEAP_BYTES));
+    startDiagServer();
+    return;
+  }
+
+  prepareTlsClient();
+
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  if (!http.begin(g_tlsClient, OTA_VERSION_URL)) {
+    diagLog("OTA", "Version http.begin failed");
+    releaseTlsClient();
+    startDiagServer();
+    return;
+  }
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    char sslErr[64] = "";
+    if (code <= 0) captureTlsError(sslErr, sizeof(sslErr));
+    http.end();
+    releaseTlsClient();
+    diagLog("OTA", "Version HTTP %d ssl='%s'", code, sslErr);
+    startDiagServer();
+    return;
+  }
+
+  char remoteVer[32] = "";
+  WiFiClient* stream = http.getStreamPtr();
+  if (stream) {
+    size_t idx = 0;
+    uint32_t readStart = millis();
+    while ((http.connected() || stream->available()) &&
+           idx < sizeof(remoteVer) - 1 &&
+           (uint32_t)(millis() - readStart) < 3000) {
+      while (stream->available() && idx < sizeof(remoteVer) - 1) {
+        remoteVer[idx++] = static_cast<char>(stream->read());
+      }
+      delay(1);
+      yield();
+    }
+    remoteVer[idx] = '\0';
+  }
+  http.end();
+  releaseTlsClient();
+
+  trimInPlace(remoteVer);
+
+  if (remoteVer[0] == '\0' || strlen(remoteVer) > 24 || strchr(remoteVer, '<') != nullptr) {
+    diagLog("OTA", "Invalid version='%s'", remoteVer);
+    startDiagServer();
+    return;
+  }
+
+  if (!isNewerVersion(remoteVer, FW_VERSION)) {
+    diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
+    startDiagServer();
+    return;
+  }
+
+  diagLog("OTA", "New version v%s -> v%s", FW_VERSION, remoteVer);
+
+  releaseTlsClient();
+
+  freeHeap = ESP.getFreeHeap();
+  if (freeHeap < MIN_OTA_FREE_HEAP_BYTES) {
+    diagLog("OTA", "Abort download: low heap (%u)", static_cast<unsigned int>(freeHeap));
+    startDiagServer();
+    return;
+  }
+
+  WiFi.setSleep(false);
+  prepareTlsClient();
+
+  int errCode = 0;
+  char errMsg[96] = "";
+  bool otaOk = false;
+
+  HTTPClient otaHttp;
+  otaHttp.setTimeout(30000);
+  otaHttp.useHTTP10(true);
+  otaHttp.setReuse(false);
+  otaHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  if (!otaHttp.begin(g_tlsClient, OTA_BIN_URL)) {
+    errCode = -1;
+    strlcpy(errMsg, "http.begin failed", sizeof(errMsg));
+  } else {
+    int code = otaHttp.GET();
+    if (code != HTTP_CODE_OK) {
+      errCode = code;
+      snprintf(errMsg, sizeof(errMsg), "HTTP %d", code);
+    } else {
+      int total = otaHttp.getSize();
+      if (total <= 0 || !Update.begin(static_cast<size_t>(total), U_FLASH)) {
+        errCode = -2;
+        snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
+      } else {
+        WiFiClient* binStream = otaHttp.getStreamPtr();
+        uint8_t buf[1024];
+        int written = 0;
+        uint32_t lastByteMs = millis();
+
+        while (written < total) {
+          delay(1);
+          yield();
+          int avail = binStream->available();
+          if (avail > 0) {
+            int toRead = (avail > static_cast<int>(sizeof(buf))) ? static_cast<int>(sizeof(buf)) : avail;
+            if (toRead > total - written) toRead = total - written;
+            int n = binStream->read(buf, toRead);
+            if (n > 0) {
+              if (Update.write(buf, n) != static_cast<size_t>(n)) {
+                errCode = -3;
+                strlcpy(errMsg, "Flash write error", sizeof(errMsg));
+                break;
+              }
+              written += n;
+              lastByteMs = millis();
+              onOtaProgress(written, total);
+              continue;
+            }
+          }
+          if (!otaHttp.connected() && binStream->available() == 0) {
+            errCode = -5;
+            strlcpy(errMsg, "Connection lost mid-stream", sizeof(errMsg));
+            break;
+          }
+          if ((uint32_t)(millis() - lastByteMs) >= 30000) {
+            errCode = 6;
+            strlcpy(errMsg, "Stream Read Timeout (30s)", sizeof(errMsg));
+            break;
+          }
+          delay(2);
+        }
+
+        if (errCode == 0 && written == total && Update.end(true)) {
+          otaOk = true;
+        } else if (errCode == 0) {
+          errCode = -4;
+          snprintf(errMsg, sizeof(errMsg), "Update.end failed (%d/%d)", written, total);
+        }
+        if (!otaOk) {
+          Update.abort();
+        }
+      }
+    }
+    otaHttp.end();
+  }
+
+  releaseTlsClient();
+  WiFi.setSleep(true);
+
+  if (otaOk) {
+    diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
+    Serial.flush();
+    delay(500);
+    ESP.restart();
+    return;
+  }
+
+  if (errCode != 0) {
+    char escapedErr[128];
+    escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
+
+    diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
+    setLed(g_mainsState);
+
+    if (isTelegramConfigured()) {
+      char msg[320];
+      snprintf(msg, sizeof(msg),
+               "⚠️ <b>Ошибка OTA-обновления</b>\n"
+               "Код: <code>%d</code>\n%s",
+               errCode, escapedErr);
+      sendTelegramMessage(msg);
+    }
+  }
+
+  startDiagServer();
+}
+
+// ============================================================================
+// Software Watchdog (Heap & Village Delivery Health)
+// ============================================================================
+void checkSystemHealth() {
+  updateHeapStats();
+  uint32_t freeHeap = ESP.getFreeHeap();
+
+  if (freeHeap < MIN_FREE_HEAP_BYTES) {
+    diagLog("WDT", "Low heap (%u < %u) -> restart",
+            static_cast<unsigned int>(freeHeap), static_cast<unsigned int>(MIN_FREE_HEAP_BYTES));
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    g_wifiDisconnectedSinceMs = 0;
+  } else {
+    uint32_t now = millis();
+    if (g_wifiDisconnectedSinceMs == 0) {
+      g_wifiDisconnectedSinceMs = now ? now : 1;
+    } else if ((uint32_t)(now - g_wifiDisconnectedSinceMs) >= WIFI_DISCONNECT_RESTART_MS) {
+      diagLog("WDT", "WiFi disconnected for %lu ms -> restart",
+              static_cast<unsigned long>((uint32_t)(now - g_wifiDisconnectedSinceMs)));
+      Serial.flush();
+      delay(200);
+      ESP.restart();
+    }
+  }
+
+  if (isVillageConfigured() && WiFi.status() == WL_CONNECTED) {
+    uint32_t sinceOk = (uint32_t)(millis() - g_lastVillageSuccessMs);
+    if (sinceOk >= VILLAGE_STALE_RESTART_MS) {
+      diagLog("WDT", "No village OK for %lu ms -> restart", static_cast<unsigned long>(sinceOk));
+      Serial.flush();
+      delay(200);
+      ESP.restart();
+    }
+  }
+}
+
+// ============================================================================
+// Reset Config Button Check (5 sec hold on D4->GND or built-in BOOT button)
+// ============================================================================
+void handleResetButton() {
+  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                 (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
+  uint32_t now = millis();
+
+  if (pressed) {
+    if (!g_resetHolding) {
+      g_resetHolding = true;
+      g_resetHoldStartMs = now;
+      Serial.println(F("[CFG] Reset/BOOT button pressed..."));
+    } else if ((uint32_t)(now - g_resetHoldStartMs) >= RESET_HOLD_MS) {
+      g_resetHolding = false;
+      diagLog("CFG", "5s hold -> opening config portal");
+      runConfigPortal(true);
+      g_villagePendingSend = true;
+    }
+  } else {
+    g_resetHolding = false;
+  }
+}
+
+// ============================================================================
+// Setup & Main Loop
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.println();
+  Serial.printf("\n=== Korotych ESP32 Opto Sensor v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
+
+  pinMode(PIN_OPTO, INPUT_PULLUP);
+  pinMode(PIN_RESET_CFG, INPUT_PULLUP);
+  pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
+  pinMode(PIN_LED, OUTPUT);
+  setLed(false);
+
+  uint8_t mac[6] = {0};
+  esp_efuse_mac_get_default(mac);
+  snprintf(g_sensorId, sizeof(g_sensorId), "esp_%02x%02x%02x", mac[3], mac[4], mac[5]);
+
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  strlcpy(g_bootResetReason, resetReasonName(resetReason), sizeof(g_bootResetReason));
+  snprintf(g_bootResetInfo, sizeof(g_bootResetInfo), "rst=%d cpu0=%d cpu1=%d",
+           static_cast<int>(resetReason),
+           static_cast<int>(rtc_get_reset_reason(0)),
+           static_cast<int>(rtc_get_reset_reason(1)));
+
+  loadConfig();
+  diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
+          FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
+
+  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      g_lastWifiDiscReason = info.wifi_sta_disconnected.reason;
+      g_wifiDiscCount = g_wifiDiscCount + 1;
+      g_wifiDiscPending = true;
+    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      g_wifiGotIpPending = true;
+    }
+  });
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+
+  bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
+  if (forcePortalOnBoot) {
+    diagLog("CFG", "Reset pin LOW at boot -> forcing portal");
+  }
+  runConfigPortal(forcePortalOnBoot);
+
+  // Initial mains measurement
+  g_mainsState = sampleMains50Hz();
+  g_candidateState = g_mainsState;
+  g_candidateSinceMs = millis();
+  setLed(g_mainsState);
+
+  diagLog("MAINS", "Initial=%s", g_mainsState ? "220V_ON" : "220V_OFF");
+
+  // Initial notifications
+  g_lastVillageSuccessMs = millis();
+  g_villageLastFailed = !sendToVillageBot(g_mainsState);
+  g_villagePendingSend = false;
+  g_lastVillageAttemptMs = millis();
+
+  notifyPersonalBoot(g_mainsState);
+
+  g_bootMs = millis();
+  g_otaInitialDone = false;
+  g_lastOtaCheckMs = g_bootMs;
+}
+
+void loop() {
+  handleSerialCommands();
+  flushWifiEvents();
+  if (g_diagServerRunning) {
+    g_diagServer.handleClient();
+  }
+  handleResetButton();
+  checkSystemHealth();
+
+  // 1. Sample 50 Hz mains and debounce for DEBOUNCE_MS (3 sec)
+  bool rawMains = sampleMains50Hz();
+  uint32_t now = millis();
+
+  if (rawMains != g_candidateState) {
+    g_candidateState = rawMains;
+    g_candidateSinceMs = now;
+  } else if (g_candidateState != g_mainsState &&
+             (uint32_t)(now - g_candidateSinceMs) >= DEBOUNCE_MS) {
+    g_mainsState = g_candidateState;
+    setLed(g_mainsState);
+    diagLog("MAINS", "Change -> %s", g_mainsState ? "220V_ON" : "220V_OFF");
+
+    g_villagePendingSend = true;
+    notifyPersonalStatusChange(g_mainsState);
+  }
+
+  // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
+  if (isVillageConfigured()) {
+    now = millis();
+    bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
+    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
+    if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+      bool ok = sendToVillageBot(g_mainsState);
+      g_villageLastFailed = !ok;
+      g_villagePendingSend = false;
+      g_lastVillageAttemptMs = millis();
+    }
+  } else {
+    g_villagePendingSend = false;
+    now = millis();
+    if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS) {
+      g_lastVillageAttemptMs = now;
+      if (requestVillagePairing()) {
+        g_villagePendingSend = true;
+      }
+    }
+  }
+
+  // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
+  now = millis();
+  if (g_otaForceRequested) {
+    g_otaForceRequested = false;
+    if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
+      g_otaInitialDone = true;
+      g_lastOtaCheckMs = now;
+      g_lastForcedOtaAttemptMs = now;
+      checkAndApplyOta();
+    }
+  } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
+    g_otaInitialDone = true;
+    g_lastOtaCheckMs = now;
+    checkAndApplyOta();
+  } else if (g_otaInitialDone && (uint32_t)(now - g_lastOtaCheckMs) >= OTA_INTERVAL_MS) {
+    g_lastOtaCheckMs = now;
+    checkAndApplyOta();
+  }
+
+  yield();
+}

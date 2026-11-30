@@ -1,0 +1,16 @@
+{
+  "name": "Korotych ESP8266 Opto Sensor",
+  "version": "1.0.15",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP8266",
+      "parts": [
+        {
+          "path": "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main/esp8266/firmware.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "Korotych ESP32 Opto Sensor",
+  "version": "2.0.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        {
+          "path": "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main/esp32/firmware.merged.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}
