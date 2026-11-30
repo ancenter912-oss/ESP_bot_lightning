@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.15";
+static const char* FW_VERSION = "1.0.16";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -597,6 +597,7 @@ void flushWifiEvents() {
   }
   if (g_wifiGotIpPending) {
     g_wifiGotIpPending = false;
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
     diagLog("WIFI", "GotIP=%s", WiFi.localIP().toString().c_str());
   }
 }
@@ -713,6 +714,7 @@ void runConfigPortal(bool forcePortal) {
     diagLog("WIFI", "Connecting to saved SSID=%s", WiFi.SSID().c_str());
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
     WiFi.begin();
     uint32_t startMs = millis();
     uint32_t holdStartMs = 0;
@@ -831,6 +833,7 @@ void runConfigPortal(bool forcePortal) {
   // Disable Flash writes during normal runtime reconnects
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (!connected) {
     diagLog("WIFI", "Portal timeout/not connected -> reboot");
@@ -1268,7 +1271,7 @@ void checkAndApplyOta() {
   }
 
   releaseTlsClient();
-  WiFi.setSleepMode(WIFI_MODEM_SLEEP);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (otaOk) {
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
@@ -1398,6 +1401,7 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.persistent(false);
 
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);

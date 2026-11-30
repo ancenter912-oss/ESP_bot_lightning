@@ -23,7 +23,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.0";
+static const char* FW_VERSION = "2.0.1";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -629,6 +629,7 @@ void flushWifiEvents() {
   }
   if (g_wifiGotIpPending) {
     g_wifiGotIpPending = false;
+    WiFi.setSleep(false);
     diagLog("WIFI", "GotIP=%s", WiFi.localIP().toString().c_str());
   }
 }
@@ -746,6 +747,7 @@ void runConfigPortal(bool forcePortal) {
     memcpy(savedSsid, conf.sta.ssid, sizeof(conf.sta.ssid));
     diagLog("WIFI", "Connecting to saved SSID=%s", savedSsid);
     WiFi.setAutoReconnect(true);
+    WiFi.setSleep(false);
     WiFi.begin();
     uint32_t startMs = millis();
     uint32_t holdStartMs = 0;
@@ -858,6 +860,7 @@ void runConfigPortal(bool forcePortal) {
   }
 
   WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
 
   if (!connected) {
     diagLog("WIFI", "Portal timeout/not connected -> reboot");
@@ -1299,7 +1302,7 @@ void checkAndApplyOta() {
   }
 
   releaseTlsClient();
-  WiFi.setSleep(true);
+  WiFi.setSleep(false);
 
   if (otaOk) {
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
@@ -1436,6 +1439,7 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
 
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
   if (forcePortalOnBoot) {
