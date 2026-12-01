@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.18";
+static const char* FW_VERSION = "1.0.19";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -48,6 +48,7 @@ static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dr
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
 
+static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
 static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
@@ -178,6 +179,7 @@ struct UserConfig {
   char tg_bot_token[80] = "";
   char tg_chat_id[32] = "";
   char village_token[96] = "";
+  char sensor_secret[40] = "";
 };
 
 UserConfig g_cfg;
@@ -233,6 +235,8 @@ int g_lastVillageHttpCode = 0;
 char g_lastVillageSslErr[64] = "";
 uint32_t g_villageOkCount = 0;
 uint32_t g_villageFailCount = 0;
+uint8_t g_authFailCount = 0;
+bool g_needRepair = false;
 
 int g_lastTgHttpCode = 0;
 char g_lastTgSslErr[64] = "";
@@ -725,6 +729,7 @@ bool loadConfig() {
   strlcpy(g_cfg.tg_bot_token, doc["tg_bot_token"] | "", sizeof(g_cfg.tg_bot_token));
   strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
   strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
+  strlcpy(g_cfg.sensor_secret, doc["sensor_secret"] | "", sizeof(g_cfg.sensor_secret));
 
   Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
@@ -741,6 +746,7 @@ bool saveConfig() {
   doc["tg_bot_token"] = g_cfg.tg_bot_token;
   doc["tg_chat_id"] = g_cfg.tg_chat_id;
   doc["village_token"] = g_cfg.village_token;
+  doc["sensor_secret"] = g_cfg.sensor_secret;
 
   File file = LittleFS.open(CONFIG_PATH, "w");
   if (!file) {
@@ -912,6 +918,16 @@ void runConfigPortal(bool forcePortal) {
 // ============================================================================
 // Channel 1: Village Bot API (POST /api/meter)
 // ============================================================================
+void ensureSensorSecret() {
+  if (strlen(g_cfg.sensor_secret) == 32) return;
+  uint32_t r0 = ESP.random(), r1 = ESP.random(), r2 = ESP.random(), r3 = ESP.random();
+  snprintf(g_cfg.sensor_secret, sizeof(g_cfg.sensor_secret), "%08lx%08lx%08lx%08lx",
+           static_cast<unsigned long>(r0), static_cast<unsigned long>(r1),
+           static_cast<unsigned long>(r2), static_cast<unsigned long>(r3));
+  saveConfig();
+  diagLog("PAIR", "Generated personal sensor key");
+}
+
 bool sendToVillageBot(bool online) {
   if (!isVillageConfigured()) {
     g_lastVillageSuccessMs = millis();
@@ -942,6 +958,7 @@ bool sendToVillageBot(bool online) {
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Meter-Token", activeVillageToken());
+  if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
 
   JsonDocument doc;
   doc["online"] = online;
@@ -972,6 +989,7 @@ bool sendToVillageBot(bool online) {
   bool ok = (code >= 200 && code < 300);
   if (ok) {
     g_villageOkCount++;
+    g_authFailCount = 0;
     g_lastVillageSuccessMs = millis();
     diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
 
@@ -989,6 +1007,15 @@ bool sendToVillageBot(bool online) {
     }
   } else {
     g_villageFailCount++;
+    if (code == 401) {
+      if (++g_authFailCount >= AUTH_FAIL_REPAIR_COUNT) {
+        g_needRepair = true;
+        g_authFailCount = 0;
+        diagLog("PAIR", "Repeated 401 -> requesting pairing again");
+      }
+    } else {
+      g_authFailCount = 0;
+    }
     diagLog("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
             online ? 1 : 0, code, g_lastVillageSslErr, static_cast<unsigned long>(g_villageFailCount));
   }
@@ -1050,6 +1077,7 @@ bool postLogChunk() {
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Meter-Token", activeVillageToken());
+  if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
 
   char bootTag[5];
   snprintf(bootTag, sizeof(bootTag), "%04x", static_cast<unsigned int>(g_bootTag));
@@ -1124,6 +1152,7 @@ bool requestVillagePairing() {
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
   doc["fw_version"] = FW_VERSION;
+  doc["pair_nonce"] = g_cfg.sensor_secret;
 
   char body[256];
   size_t len = serializeJson(doc, body, sizeof(body));
@@ -1139,6 +1168,8 @@ bool requestVillagePairing() {
         strlcpy(g_cfg.village_token, tok, sizeof(g_cfg.village_token));
         saveConfig();
         paired = true;
+        g_needRepair = false;
+        g_authFailCount = 0;
         diagLog("PAIR", "Token received and saved to /config.json");
       }
     }
@@ -1503,7 +1534,7 @@ void checkSystemHealth() {
     }
   }
 
-  if (isVillageConfigured() && WiFi.status() == WL_CONNECTED) {
+  if (isVillageConfigured() && !g_needRepair && g_lastVillageHttpCode != 403 && WiFi.status() == WL_CONNECTED) {
     uint32_t sinceOk = (uint32_t)(millis() - g_lastVillageSuccessMs);
     if (sinceOk >= VILLAGE_STALE_RESTART_MS) {
       diagLog("WDT", "No village OK for %lu ms -> restart", static_cast<unsigned long>(sinceOk));
@@ -1560,6 +1591,7 @@ void setup() {
 
   g_bootTag = static_cast<uint16_t>(ESP.random());
   loadConfig();
+  ensureSensorSecret();
   loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
@@ -1648,7 +1680,7 @@ void loop() {
   }
 
   // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
-  if (isVillageConfigured()) {
+  if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
     uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
