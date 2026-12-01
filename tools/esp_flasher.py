@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import multiprocessing
 import queue
 import re
 import sys
@@ -72,6 +73,8 @@ MIN_FIRMWARE_BYTES = 100_000
 ESP_IMAGE_MAGIC = 0xE9
 ESP32_BOOTLOADER_OFFSET = 0x1000
 ESP32_APP_OFFSET = 0x10000
+DEFAULT_MAX_PARALLEL = 8
+JOB_EXIT_GRACE_SEC = 1.0
 
 
 def _emit(log_cb: Optional[Callable[[str], None]], msg: str) -> None:
@@ -359,7 +362,97 @@ def verify_boot_status(
     }
 
 
-def _build_gui_class(initial_board: str = DEFAULT_BOARD):
+def _flash_job_worker(port: str, bin_path: str, board: str, keep_config: bool, baud: int, events) -> None:
+    def log(msg: str) -> None:
+        events.put(("log", port, msg))
+
+    try:
+        flash_firmware(port, Path(bin_path), board=board, keep_config=keep_config, baud=baud, log_cb=log)
+        status = verify_boot_status(port, log_cb=log)
+        events.put(("done", port, True, "", status))
+    except Exception as exc:
+        events.put(("done", port, False, str(exc), {}))
+
+
+def _start_process_job(port: str, bin_path: Path, board: str, keep_config: bool, baud: int, events):
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_flash_job_worker,
+        args=(port, str(bin_path), board, keep_config, baud, events),
+        daemon=True,
+    )
+    proc.start()
+    return proc
+
+
+def flash_many(
+    ports: list[str],
+    bin_path: Path,
+    board: str = DEFAULT_BOARD,
+    keep_config: bool = False,
+    baud: int = 460800,
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
+    on_event: Optional[Callable[[tuple], None]] = None,
+    start_job: Optional[Callable] = None,
+) -> dict[str, dict]:
+    if start_job is None:
+        events = multiprocessing.get_context("spawn").Queue()
+        starter = _start_process_job
+    else:
+        events = queue.Queue()
+        starter = start_job
+
+    def notify(ev: tuple) -> None:
+        if on_event is not None:
+            on_event(ev)
+
+    pending = list(dict.fromkeys(p for p in ports if p))
+    running: dict[str, object] = {}
+    dead_since: dict[str, float] = {}
+    results: dict[str, dict] = {}
+    limit = max(1, int(max_parallel))
+
+    def finish(port: str, ok: bool, error: str, status: dict) -> None:
+        job = running.pop(port, None)
+        dead_since.pop(port, None)
+        if job is not None and hasattr(job, "join"):
+            job.join(timeout=2.0)
+        results[port] = {"ok": ok, "error": error, "status": status or {}}
+        notify(("done", port, ok, error, status or {}))
+
+    while pending or running:
+        while pending and len(running) < limit:
+            port = pending.pop(0)
+            notify(("start", port))
+            try:
+                running[port] = starter(port, bin_path, board, keep_config, baud, events)
+            except Exception as exc:
+                results[port] = {"ok": False, "error": f"Не удалось запустить прошивку: {exc}", "status": {}}
+                notify(("done", port, False, results[port]["error"], {}))
+        if not running:
+            continue
+        try:
+            ev = events.get(timeout=0.2)
+        except queue.Empty:
+            now = time.time()
+            for port, job in list(running.items()):
+                if job.is_alive():
+                    continue
+                first_dead = dead_since.setdefault(port, now)
+                if now - first_dead >= JOB_EXIT_GRACE_SEC:
+                    code = getattr(job, "exitcode", None)
+                    finish(port, False, f"Процесс прошивки завершился аварийно (код {code})", {})
+            continue
+        kind, port = ev[0], ev[1]
+        if kind == "log":
+            notify(ev)
+        elif kind == "done" and port in running:
+            _, _, ok, error, status = ev
+            finish(port, ok, error, status)
+    return results
+
+
+def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEFAULT_MAX_PARALLEL, baud: int = 460800):
     import tkinter as tk
     from tkinter import ttk
 
@@ -367,21 +460,23 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
         def __init__(self) -> None:
             super().__init__()
             self.title("Korotych ESP — Автопрошивальщик")
-            self.geometry("680x630")
-            self.minsize(620, 570)
+            self.geometry("760x760")
+            self.minsize(680, 640)
             self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
-            self._flashing = False
             self._known_ports: set[str] = set()
-            self._ports_data: list[dict] = []
+            self._ports_data: dict[str, dict] = {}
+            self._port_status: dict[str, str] = {}
+            self._active_ports: set[str] = set()
+            self._batch_count = 0
             self._initial_scan_done = False
 
             self.board_var = tk.StringVar(value=initial_board)
             self.board_hint_var = tk.StringVar(value=BOARD_UI_HINTS[initial_board])
-            self.port_var = tk.StringVar(value="")
             self.version_var = tk.StringVar(value="Актуальная прошивка: проверка GitHub...")
-            self.port_status_var = tk.StringVar(value="Поиск USB-порта платы...")
+            self.port_status_var = tk.StringVar(value="Поиск USB-портов плат...")
             self.keep_config_var = tk.BooleanVar(value=False)
             self.auto_flash_var = tk.BooleanVar(value=False)
+            self.max_parallel_var = tk.IntVar(value=max(1, int(max_parallel)))
             self.banner_var = tk.StringVar(value=self._idle_banner_text())
 
             self._build_ui()
@@ -390,7 +485,10 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
             self._poll_ports()
 
         def _idle_banner_text(self) -> str:
-            return f"Подключите {self.board_var.get().upper()} по USB и нажмите «Прошить»."
+            return (
+                f"Подключите одну или несколько плат {self.board_var.get().upper()} через USB-хаб "
+                "и нажмите «Прошить все USB-платы»."
+            )
 
         def _build_ui(self) -> None:
             pad = {"padx": 14, "pady": 6}
@@ -418,15 +516,32 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
                 anchor="w", padx=10, pady=(0, 6)
             )
 
-            port_box = ttk.LabelFrame(self, text="Плата (USB)")
+            port_box = ttk.LabelFrame(self, text="Платы (USB) — выделите нужные или прошейте все")
             port_box.pack(fill="x", **pad)
-            row = ttk.Frame(port_box)
-            row.pack(fill="x", padx=10, pady=8)
-            self.port_combo = ttk.Combobox(row, textvariable=self.port_var, state="readonly", width=44)
-            self.port_combo.pack(side="left", fill="x", expand=True)
-            ttk.Button(row, text="Обновить", command=self._refresh_ports_once).pack(side="left", padx=(8, 0))
-            self.port_status_lbl = ttk.Label(port_box, textvariable=self.port_status_var, font=("Segoe UI", 9))
-            self.port_status_lbl.pack(anchor="w", padx=10, pady=(0, 8))
+            tree_row = ttk.Frame(port_box)
+            tree_row.pack(fill="x", padx=10, pady=(8, 4))
+            self.port_tree = ttk.Treeview(
+                tree_row, columns=("port", "desc", "status"), show="headings", height=6, selectmode="extended"
+            )
+            self.port_tree.heading("port", text="Порт")
+            self.port_tree.heading("desc", text="Устройство")
+            self.port_tree.heading("status", text="Статус")
+            self.port_tree.column("port", width=80, stretch=False)
+            self.port_tree.column("desc", width=300)
+            self.port_tree.column("status", width=240)
+            self.port_tree.tag_configure("ok", foreground="#14532D")
+            self.port_tree.tag_configure("err", foreground="#7F1D1D")
+            self.port_tree.tag_configure("busy", foreground="#1E3A5F")
+            self.port_tree.tag_configure("other", foreground="#888888")
+            tree_scroll = ttk.Scrollbar(tree_row, command=self.port_tree.yview)
+            self.port_tree.configure(yscrollcommand=tree_scroll.set)
+            tree_scroll.pack(side="right", fill="y")
+            self.port_tree.pack(side="left", fill="x", expand=True)
+            info_row = ttk.Frame(port_box)
+            info_row.pack(fill="x", padx=10, pady=(0, 8))
+            self.port_status_lbl = ttk.Label(info_row, textvariable=self.port_status_var, font=("Segoe UI", 9))
+            self.port_status_lbl.pack(side="left")
+            ttk.Button(info_row, text="Обновить", command=self._refresh_ports_once).pack(side="right")
 
             opts = ttk.LabelFrame(self, text="Режим прошивки")
             opts.pack(fill="x", **pad)
@@ -439,20 +554,27 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
             self.keep_config_chk.pack(anchor="w", padx=10, pady=(6, 2))
             ttk.Checkbutton(
                 opts,
-                text="Автоматически прошивать при подключении новой платы",
+                text="Автоматически прошивать каждую новую подключённую плату (конвейер)",
                 variable=self.auto_flash_var,
-            ).pack(anchor="w", padx=10, pady=(2, 8))
+            ).pack(anchor="w", padx=10, pady=(2, 2))
+            par_row = ttk.Frame(opts)
+            par_row.pack(anchor="w", padx=10, pady=(2, 8))
+            ttk.Label(par_row, text="Одновременно прошивать до").pack(side="left")
+            ttk.Spinbox(par_row, from_=1, to=32, width=4, textvariable=self.max_parallel_var).pack(
+                side="left", padx=6
+            )
+            ttk.Label(par_row, text="плат").pack(side="left")
 
             act = ttk.Frame(self)
             act.pack(fill="x", **pad)
-            self.flash_btn = ttk.Button(
-                act,
-                text="Прошить актуальную прошивку",
-                command=self._on_flash_click,
-            )
-            self.flash_btn.pack(fill="x", ipady=8)
-            self.progress = ttk.Progressbar(act, mode="indeterminate")
-            self.progress.pack(fill="x", pady=(8, 0))
+            self.flash_all_btn = ttk.Button(act, text="Прошить все USB-платы", command=self._on_flash_all_click)
+            self.flash_all_btn.pack(side="left", fill="x", expand=True, ipady=8)
+            self.flash_sel_btn = ttk.Button(act, text="Прошить выделенные", command=self._on_flash_selected_click)
+            self.flash_sel_btn.pack(side="left", fill="x", expand=True, ipady=8, padx=(8, 0))
+            prog = ttk.Frame(self)
+            prog.pack(fill="x", padx=14)
+            self.progress = ttk.Progressbar(prog, mode="indeterminate")
+            self.progress.pack(fill="x")
 
             self.banner_lbl = tk.Label(
                 self,
@@ -464,7 +586,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
                 pady=8,
                 anchor="w",
                 justify="left",
-                wraplength=620,
+                wraplength=700,
             )
             self.banner_lbl.pack(fill="x", padx=14, pady=6)
 
@@ -525,112 +647,193 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _selected_device(self) -> str:
-            val = self.port_var.get().strip()
-            if not val:
-                return ""
-            return val.split(" ", 1)[0].strip()
+        def _status_tag(self, port: str) -> str:
+            text = self._port_status.get(port, "")
+            if port in self._active_ports:
+                return "busy"
+            if text.startswith("OK"):
+                return "ok"
+            if text.startswith("Ошибка"):
+                return "err"
+            info = self._ports_data.get(port)
+            if info is not None and info["score"] <= 0:
+                return "other"
+            return ""
+
+        def _render_port_row(self, port: str) -> None:
+            info = self._ports_data.get(port, {"description": "(отключена)"})
+            values = (port, info["description"], self._port_status.get(port, ""))
+            tag = self._status_tag(port)
+            if self.port_tree.exists(port):
+                self.port_tree.item(port, values=values, tags=(tag,) if tag else ())
+            else:
+                self.port_tree.insert("", "end", iid=port, values=values, tags=(tag,) if tag else ())
 
         def _refresh_ports_once(self) -> None:
-            if self._flashing:
-                return
             ports = detect_esp_ports()
-            self._ports_data = ports
-            labels = [f"{p['device']} — {p['description']}" for p in ports]
-            self.port_combo["values"] = labels
+            self._ports_data = {p["device"]: p for p in ports}
+            current_devs = set(self._ports_data)
+            usb_devs = [p["device"] for p in ports if p["score"] > 0]
+            new_usb_devs = [d for d in usb_devs if d not in self._known_ports]
 
-            current_dev = self._selected_device()
-            current_devs = {p["device"] for p in ports}
-            new_usb_devs = [p["device"] for p in ports if p["device"] not in self._known_ports and p["score"] > 0]
+            shown = current_devs | self._active_ports
+            for iid in self.port_tree.get_children():
+                if iid not in shown:
+                    self.port_tree.delete(iid)
+                    self._port_status.pop(iid, None)
+            for p in ports:
+                self._render_port_row(p["device"])
+            for port in self._active_ports - current_devs:
+                self._render_port_row(port)
 
-            if ports:
-                if current_dev in current_devs:
-                    for lbl in labels:
-                        if lbl.startswith(current_dev + " "):
-                            self.port_var.set(lbl)
-                            break
-                else:
-                    self.port_var.set(labels[0])
-                best = ports[0]
-                if best["score"] > 0:
-                    self.port_status_var.set(f"Плата найдена: {best['device']} ({best['description']})")
-                else:
-                    self.port_status_var.set(f"Найден порт {best['device']} (не похоже на CH340/CP2102/CH9102)")
+            if usb_devs:
+                self.port_status_var.set(f"Найдено USB-плат: {len(usb_devs)} ({', '.join(usb_devs)})")
+            elif ports:
+                self.port_status_var.set("Есть COM-порты, но не похоже на CH340/CP2102/CH9102")
             else:
-                self.port_var.set("")
                 self.port_status_var.set(
-                    f"Подключите плату {self.board_var.get().upper()} по USB (драйвер CH340/CP2102/CH9102)..."
+                    f"Подключите платы {self.board_var.get().upper()} по USB (драйвер CH340/CP2102/CH9102)..."
                 )
 
-            if self._initial_scan_done and self.auto_flash_var.get() and new_usb_devs:
-                target_dev = new_usb_devs[0]
-                for lbl in labels:
-                    if lbl.startswith(target_dev + " "):
-                        self.port_var.set(lbl)
-                        break
-                self._known_ports = current_devs
-                self._on_flash_click()
-                return
-
             self._known_ports = current_devs
+            if self._initial_scan_done and self.auto_flash_var.get() and new_usb_devs:
+                self._start_batch(new_usb_devs)
             self._initial_scan_done = True
 
         def _poll_ports(self) -> None:
             self._refresh_ports_once()
             self.after(2000, self._poll_ports)
 
-        def _set_controls_busy(self, busy: bool) -> None:
+        def _update_busy_state(self) -> None:
+            busy = bool(self._active_ports) or self._batch_count > 0
             state = "disabled" if busy else "normal"
-            self.flash_btn.configure(state=state)
             self.keep_config_chk.configure(state=state)
             for btn in self.board_buttons:
                 btn.configure(state=state)
-            self.port_combo.configure(state="disabled" if busy else "readonly")
+            if busy:
+                self.progress.start(12)
+            else:
+                self.progress.stop()
 
-        def _on_flash_click(self) -> None:
-            if self._flashing:
-                return
+        def _on_flash_all_click(self) -> None:
+            ports = [d for d, p in self._ports_data.items() if p["score"] > 0]
+            if not ports:
+                ports = list(self._ports_data)
+            self._start_batch(ports)
+
+        def _on_flash_selected_click(self) -> None:
+            self._start_batch(list(self.port_tree.selection()))
+
+        def _start_batch(self, ports: list[str]) -> None:
             board = self.board_var.get()
-            port = self._selected_device()
-            if not port:
-                self._set_banner(
-                    f"Не найден COM-порт. Подключите {board.upper()} по USB и попробуйте снова.", "err"
-                )
+            ports = sorted({p for p in ports if p and p not in self._active_ports})
+            if not ports:
+                if not self._active_ports:
+                    self._set_banner(
+                        f"Не найдено свободных COM-портов. Подключите {board.upper()} по USB и попробуйте снова.",
+                        "err",
+                    )
                 return
             keep_config = self.keep_config_var.get()
-            self._flashing = True
-            self._set_controls_busy(True)
-            self.progress.start(12)
-            self._set_banner(f"Идёт прошивка {board.upper()} на {port}... Не отключайте USB-кабель.", "info")
+            try:
+                limit = max(1, int(self.max_parallel_var.get()))
+            except (tk.TclError, ValueError):
+                limit = DEFAULT_MAX_PARALLEL
+            self._active_ports.update(ports)
+            self._batch_count += 1
+            for port in ports:
+                self._port_status[port] = "В очереди"
+                self._render_port_row(port)
+            self._update_busy_state()
+            self._set_banner(
+                f"Идёт прошивка {board.upper()} на {len(ports)} плат(е/ах): {', '.join(ports)}. Не отключайте USB.",
+                "info",
+            )
             self._append_log(
-                f"=== Старт прошивки {BOARD_PROFILES[board]['name']} на {port} (erase_all={not keep_config}) ==="
+                f"=== Старт прошивки {BOARD_PROFILES[board]['name']} на {', '.join(ports)} "
+                f"(erase_all={not keep_config}, параллельно до {limit}) ==="
             )
 
             def log(msg: str) -> None:
                 self._queue.put(("log", msg))
 
+            def on_event(ev: tuple) -> None:
+                self._queue.put(("job", ev))
+
             def worker() -> None:
+                ver, src = "", ""
+                results: dict[str, dict] = {}
                 try:
                     with tempfile.TemporaryDirectory(prefix="korotych_esp_") as tmp:
                         bin_path, ver, src = fetch_latest_firmware(
-                            Path(tmp),
+                            Path(tmp), board=board, keep_config=keep_config, log_cb=log
+                        )
+                        results = flash_many(
+                            ports,
+                            bin_path,
                             board=board,
                             keep_config=keep_config,
-                            log_cb=log,
+                            baud=baud,
+                            max_parallel=limit,
+                            on_event=on_event,
                         )
-                        flash_firmware(
-                            port=port,
-                            bin_path=bin_path,
-                            board=board,
-                            keep_config=keep_config,
-                            log_cb=log,
-                        )
-                        status = verify_boot_status(port=port, log_cb=log)
-                        self._queue.put(("done", (True, ver, src, keep_config, status)))
                 except Exception as exc:
-                    self._queue.put(("done", (False, str(exc), "", keep_config, {})))
+                    for port in ports:
+                        if port not in results:
+                            results[port] = {"ok": False, "error": str(exc), "status": {}}
+                            on_event(("done", port, False, str(exc), {}))
+                self._queue.put(("batch_done", (ports, results, ver, src, keep_config)))
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _handle_job_event(self, ev: tuple) -> None:
+            kind, port = ev[0], ev[1]
+            if kind == "start":
+                self._port_status[port] = "Прошивка..."
+                self._append_log(f"[{port}] старт")
+            elif kind == "log":
+                self._append_log(f"[{port}] {ev[2]}")
+                return
+            elif kind == "done":
+                _, _, ok, error, status = ev
+                self._active_ports.discard(port)
+                if ok:
+                    fw = status.get("fw_version") if status else ""
+                    self._port_status[port] = f"OK{' v' + fw if fw else ''}"
+                    self._append_log(f"[{port}] === УСПЕШНО ===")
+                else:
+                    first_line = (error or "неизвестная ошибка").splitlines()[0]
+                    self._port_status[port] = f"Ошибка: {first_line}"
+                    self._append_log(f"[{port}] === ОШИБКА: {error} ===")
+            self._render_port_row(port)
+
+        def _handle_batch_done(self, payload: tuple) -> None:
+            ports, results, ver, src, keep_config = payload
+            self._batch_count = max(0, self._batch_count - 1)
+            for port in ports:
+                self._active_ports.discard(port)
+                self._render_port_row(port)
+            self._update_busy_state()
+            ok_ports = [p for p in ports if results.get(p, {}).get("ok")]
+            bad_ports = [p for p in ports if p not in ok_ports]
+            if self._active_ports:
+                busy_txt = f" Ещё прошиваются: {', '.join(sorted(self._active_ports))}."
+            else:
+                busy_txt = ""
+            if not bad_ports:
+                tail = (
+                    "настройки Wi-Fi сохранены."
+                    if keep_config
+                    else "Подключитесь с телефона к Wi-Fi «Korotych-Light-Setup» и одобрите датчики в боте."
+                )
+                self._set_banner(f"ГОТОВО! v{ver} ({src}) прошита на {len(ok_ports)} плат(ы): {tail}{busy_txt}", "ok")
+            else:
+                self._set_banner(
+                    f"Успешно: {len(ok_ports)}, ошибки: {len(bad_ports)} ({', '.join(bad_ports)}). "
+                    f"Подробности в журнале.{busy_txt}",
+                    "err",
+                )
+            self._append_log(f"=== Итог: OK {len(ok_ports)}/{len(ports)} ===")
 
         def _poll_queue(self) -> None:
             try:
@@ -642,25 +845,10 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
                         board, keep_config, text = payload
                         if board == self.board_var.get() and keep_config == self.keep_config_var.get():
                             self.version_var.set(text)
-                    elif kind == "done":
-                        ok, info, src, keep_config, status = payload
-                        self._flashing = False
-                        self.progress.stop()
-                        self._set_controls_busy(False)
-                        if ok:
-                            if not keep_config:
-                                msg = (
-                                    f"ГОТОВО! Прошита v{info} ({src}). Подключитесь с телефона к Wi-Fi "
-                                    "«Korotych-Light-Setup» для настройки и одобрите датчик в боте."
-                                )
-                            else:
-                                ver_txt = status.get("fw_version") or info
-                                msg = f"ГОТОВО! Обновлено до v{ver_txt} ({src}), настройки Wi-Fi сохранены."
-                            self._set_banner(msg, "ok")
-                            self._append_log("=== УСПЕШНО ===")
-                        else:
-                            self._set_banner(f"ОШИБКА: {info}", "err")
-                            self._append_log(f"=== ОШИБКА: {info} ===")
+                    elif kind == "job":
+                        self._handle_job_event(payload)
+                    elif kind == "batch_done":
+                        self._handle_batch_done(payload)
             except queue.Empty:
                 pass
             self.after(100, self._poll_queue)
@@ -668,30 +856,68 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD):
     return EspFlasherApp
 
 
-def run_cli_flash(port: Optional[str], keep_config: bool, baud: int, board: str = DEFAULT_BOARD) -> int:
+def run_cli_flash(
+    ports: Optional[list[str]],
+    keep_config: bool,
+    baud: int,
+    board: str = DEFAULT_BOARD,
+    flash_all: bool = False,
+    max_parallel: int = DEFAULT_MAX_PARALLEL,
+) -> int:
     print(f"[INFO] Платформа: {BOARD_PROFILES[board]['name']}")
-    if not port:
-        ports = detect_esp_ports()
-        if not ports:
+    ports = [p for p in (ports or []) if p]
+    if not ports:
+        detected = detect_esp_ports()
+        if not detected:
             print(f"[ERROR] COM-порты не найдены. Подключите плату {board.upper()} по USB.")
             return 1
-        port = ports[0]["device"]
-        print(f"[INFO] Выбран порт: {port} ({ports[0]['description']})")
+        if flash_all:
+            ports = [p["device"] for p in detected if p["score"] > 0]
+            if not ports:
+                print("[ERROR] USB-платы (CH340/CP2102/CH9102) не найдены.")
+                return 1
+            print(f"[INFO] Найдено USB-плат: {len(ports)} ({', '.join(ports)})")
+        else:
+            ports = [detected[0]["device"]]
+            print(f"[INFO] Выбран порт: {ports[0]} ({detected[0]['description']})")
+
+    def on_event(ev: tuple) -> None:
+        kind, port = ev[0], ev[1]
+        if kind == "start":
+            print(f"[{port}] старт", flush=True)
+        elif kind == "log":
+            print(f"[{port}] {ev[2]}", flush=True)
 
     try:
         with tempfile.TemporaryDirectory(prefix="korotych_esp_") as tmp:
             bin_path, ver, src = fetch_latest_firmware(Path(tmp), board=board, keep_config=keep_config)
-            flash_firmware(port=port, bin_path=bin_path, board=board, keep_config=keep_config, baud=baud)
-            status = verify_boot_status(port=port)
+            results = flash_many(
+                ports,
+                bin_path,
+                board=board,
+                keep_config=keep_config,
+                baud=baud,
+                max_parallel=max_parallel,
+                on_event=on_event,
+            )
     except Exception as exc:
         print(f"[ERROR] {exc}")
         return 1
 
-    if status.get("responded"):
-        print(f"[OK] Прошито v{ver} ({src}), плата ответила: fw={status['fw_version']} id={status['sensor_id']}")
-    else:
-        print(f"[OK] Прошито v{ver} ({src}). Плата готова (для новой платы откроется Wi-Fi Korotych-Light-Setup).")
-    return 0
+    failed = 0
+    print(f"=== Итог (v{ver}, {src}) ===")
+    for port in ports:
+        res = results.get(port, {"ok": False, "error": "нет результата", "status": {}})
+        status = res["status"]
+        if not res["ok"]:
+            failed += 1
+            print(f"[ERROR] {port}: {res['error']}")
+        elif status.get("responded"):
+            print(f"[OK] {port}: плата ответила fw={status['fw_version']} id={status['sensor_id']}")
+        else:
+            print(f"[OK] {port}: прошито (новая плата откроет Wi-Fi Korotych-Light-Setup)")
+    print(f"[INFO] Успешно {len(ports) - failed}/{len(ports)}")
+    return 0 if failed == 0 else 1
 
 
 def run_self_test() -> int:
@@ -798,23 +1024,75 @@ def run_self_test() -> int:
             assert message
             assert (ESP32_BOOT_HINT in message) == (board == "esp32"), message
 
+        peak = {"now": 0, "max": 0}
+        peak_lock = threading.Lock()
+
+        def fake_start(port, bin_path, board, keep_config, baud, events):
+            def run() -> None:
+                with peak_lock:
+                    peak["now"] += 1
+                    peak["max"] = max(peak["max"], peak["now"])
+                time.sleep(0.1)
+                with peak_lock:
+                    peak["now"] -= 1
+                if port == "COM_CRASH":
+                    return
+                events.put(("log", port, "fake write"))
+                ok = port != "COM_BAD"
+                events.put(("done", port, ok, "" if ok else "boom", {"fw_version": "9.9.9"} if ok else {}))
+
+            job = threading.Thread(target=run, daemon=True)
+            job.start()
+            return job
+
+        seen: list[tuple] = []
+        multi = flash_many(
+            ["COM1", "COM2", "COM3", "COM_BAD", "COM_CRASH", "COM1"],
+            dummy_bin,
+            max_parallel=2,
+            on_event=seen.append,
+            start_job=fake_start,
+        )
+        assert set(multi) == {"COM1", "COM2", "COM3", "COM_BAD", "COM_CRASH"}, multi
+        assert all(multi[p]["ok"] for p in ("COM1", "COM2", "COM3")), multi
+        assert multi["COM_BAD"]["error"] == "boom"
+        assert not multi["COM_CRASH"]["ok"] and "аварийно" in multi["COM_CRASH"]["error"]
+        assert peak["max"] == 2, peak
+        assert sum(1 for ev in seen if ev[0] == "done") == 5
+        assert ("log", "COM2", "fake write") in seen
+
+        real = flash_many(["COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"], dummy_bin, board="esp8266", keep_config=True)
+        assert set(real) == {"COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"}, real
+        assert not any(r["ok"] for r in real.values()), real
+        assert all("аварийно" not in r["error"] for r in real.values()), real
+
     captured: list[str] = []
     with mock.patch.object(esptool, "main", side_effect=record_call):
         run_esptool_args(["version"], log_cb=captured.append)
     assert any("Hash of data verified." in line for line in captured)
 
-    print("[SELF-TEST] PASS: port scoring, ESP32/ESP8266 validation, fallback, flash args, and esptool capture verified.")
+    print("[SELF-TEST] PASS: port scoring, ESP32/ESP8266 validation, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
     return 0
 
 
 def main() -> int:
+    multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(description="Korotych ESP32 / ESP8266 Auto Flasher")
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
     parser.add_argument(
         "--board", choices=["esp32", "esp8266"], default=DEFAULT_BOARD, help="Target board (default: esp32)"
     )
-    parser.add_argument("--port", help="COM port (auto-detected if omitted)")
+    parser.add_argument(
+        "--port", nargs="+", help="One or more COM ports flashed in parallel (auto-detected if omitted)"
+    )
+    parser.add_argument("--all", action="store_true", help="CLI: flash every detected USB board in parallel")
+    parser.add_argument(
+        "--max-parallel",
+        type=int,
+        default=DEFAULT_MAX_PARALLEL,
+        help=f"Max boards flashed at once (default: {DEFAULT_MAX_PARALLEL})",
+    )
     parser.add_argument("--keep-config", action="store_true", help="Do not erase flash before writing")
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
     args = parser.parse_args()
@@ -822,9 +1100,9 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
     if args.cli:
-        return run_cli_flash(args.port, args.keep_config, args.baud, args.board)
+        return run_cli_flash(args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel)
 
-    app_cls = _build_gui_class(args.board)
+    app_cls = _build_gui_class(args.board, args.max_parallel, args.baud)
     app = app_cls()
     app.mainloop()
     return 0
