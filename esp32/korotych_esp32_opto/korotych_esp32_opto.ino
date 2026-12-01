@@ -23,9 +23,10 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.2";
+static const char* FW_VERSION = "2.0.4";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
+static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
 static const char* SENSOR_SOURCE = "ESP32-Opto";
 
@@ -53,6 +54,7 @@ static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dr
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
 
+static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
 static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
@@ -71,6 +73,11 @@ static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for
 static const char* CONFIG_PATH = "/config.json";
 static const char* DIAG_LOG_PATH = "/diag.log";
 static const char* DIAG_PREV_PATH = "/diag.prev.log";
+static const char* LOG_CURSOR_PATH = "/diag.cursor";
+static const uint32_t LOG_UPLOAD_INTERVAL_MS = 300000UL;   // 5 min between uploads of new lines
+static const uint32_t LOG_UPLOAD_BACKLOG_MS = 20000UL;     // 20 sec between chunks while catching up
+static const uint32_t LOG_UPLOAD_TIMEOUT_MS = 5000;        // shorter than heartbeat timeout: logs are optional
+static const size_t LOG_UPLOAD_CHUNK_BYTES = 1536;
 static const size_t DIAG_LOG_MAX_BYTES = 32768;            // 32 KB x 2 rotating files in LittleFS
 static const char* AP_NAME = "Korotych-Light-Setup";
 
@@ -178,6 +185,7 @@ struct UserConfig {
   char tg_bot_token[80] = "";
   char tg_chat_id[32] = "";
   char village_token[96] = "";
+  char sensor_secret[40] = "";
 };
 
 UserConfig g_cfg;
@@ -209,6 +217,13 @@ uint32_t g_wifiDisconnectedSinceMs = 0;
 uint32_t g_bootMs = 0;
 bool g_otaInitialDone = false;
 uint32_t g_lastOtaCheckMs = 0;
+uint16_t g_bootTag = 0;
+bool g_logUploadAllowed = false;
+bool g_logUploadFailing = false;
+bool g_logCursorInPrev = true;
+uint32_t g_logCursorPos = 0;
+uint32_t g_lastLogUploadMs = 0;
+uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
 uint32_t g_lastForcedOtaAttemptMs = 0;
 
@@ -222,6 +237,8 @@ int g_lastVillageHttpCode = 0;
 char g_lastVillageSslErr[64] = "";
 uint32_t g_villageOkCount = 0;
 uint32_t g_villageFailCount = 0;
+uint8_t g_authFailCount = 0;
+bool g_needRepair = false;
 
 int g_lastTgHttpCode = 0;
 char g_lastTgSslErr[64] = "";
@@ -270,6 +287,39 @@ void updateHeapStats() {
   if (f > g_maxFragSeen) g_maxFragSeen = f;
 }
 
+void saveLogCursor() {
+  if (!g_fsMounted) return;
+  File f = LittleFS.open(LOG_CURSOR_PATH, "w");
+  if (!f) return;
+  f.printf("%d %lu", g_logCursorInPrev ? 1 : 0, static_cast<unsigned long>(g_logCursorPos));
+  f.close();
+}
+
+// Without a saved cursor the whole stored history is sent, oldest file first.
+void loadLogCursor() {
+  g_logCursorInPrev = true;
+  g_logCursorPos = 0;
+  if (!g_fsMounted || !LittleFS.exists(LOG_CURSOR_PATH)) return;
+  File f = LittleFS.open(LOG_CURSOR_PATH, "r");
+  if (!f) return;
+  char buf[24];
+  size_t n = f.readBytes(buf, sizeof(buf) - 1);
+  buf[n] = '\0';
+  f.close();
+  int inPrev = 1;
+  unsigned long pos = 0;
+  if (sscanf(buf, "%d %lu", &inPrev, &pos) == 2) {
+    g_logCursorInPrev = inPrev != 0;
+    g_logCursorPos = pos;
+  }
+}
+
+void resetLogCursor() {
+  g_logCursorInPrev = false;
+  g_logCursorPos = 0;
+  saveLogCursor();
+}
+
 void diagLog(const char* tag, const char* fmt, ...) {
   updateHeapStats();
 
@@ -284,10 +334,11 @@ void diagLog(const char* tag, const char* fmt, ...) {
   uint32_t blockNow = ESP.getMaxAllocHeap();
   uint32_t upSec = millis() / 1000UL;
   snprintf(line, sizeof(line),
-           "[%lu][%s] %s | h=%u b=%u f=%u%% rssi=%d\n",
+           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% rssi=%d\n",
            static_cast<unsigned long>(upSec),
            tag,
            msg,
+           static_cast<unsigned int>(g_bootTag),
            static_cast<unsigned int>(heapNow),
            static_cast<unsigned int>(blockNow),
            static_cast<unsigned int>(getHeapFragPercent(heapNow, blockNow)),
@@ -306,6 +357,10 @@ void diagLog(const char* tag, const char* fmt, ...) {
         LittleFS.remove(DIAG_PREV_PATH);
       }
       LittleFS.rename(DIAG_LOG_PATH, DIAG_PREV_PATH);
+      // The current file became the previous one; an unsent older file is gone.
+      if (g_logCursorInPrev) g_logCursorPos = 0;
+      g_logCursorInPrev = true;
+      saveLogCursor();
     }
   }
 
@@ -565,6 +620,7 @@ void handleHttpClearLogs() {
     LittleFS.remove(DIAG_PREV_PATH);
     LittleFS.remove(DIAG_LOG_PATH);
   }
+  resetLogCursor();
   diagLog("DIAG", "Logs cleared via HTTP");
   g_diagServer.send(200, "text/plain; charset=utf-8", "OK: diagnostic logs cleared\n");
 }
@@ -613,6 +669,7 @@ void handleSerialCommands() {
             LittleFS.remove(DIAG_PREV_PATH);
             LittleFS.remove(DIAG_LOG_PATH);
           }
+          resetLogCursor();
           diagLog("DIAG", "Logs cleared via Serial");
         } else if (strcasecmp(cmdBuf, "REBOOT") == 0) {
           diagLog("SYS", "Manual reboot via Serial");
@@ -701,6 +758,7 @@ bool loadConfig() {
   strlcpy(g_cfg.tg_bot_token, doc["tg_bot_token"] | "", sizeof(g_cfg.tg_bot_token));
   strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
   strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
+  strlcpy(g_cfg.sensor_secret, doc["sensor_secret"] | "", sizeof(g_cfg.sensor_secret));
 
   Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
@@ -717,6 +775,7 @@ bool saveConfig() {
   doc["tg_bot_token"] = g_cfg.tg_bot_token;
   doc["tg_chat_id"] = g_cfg.tg_chat_id;
   doc["village_token"] = g_cfg.village_token;
+  doc["sensor_secret"] = g_cfg.sensor_secret;
 
   File file = LittleFS.open(CONFIG_PATH, "w");
   if (!file) {
@@ -886,6 +945,16 @@ void runConfigPortal(bool forcePortal) {
 // ============================================================================
 // Channel 1: Village Bot API (POST /api/meter)
 // ============================================================================
+void ensureSensorSecret() {
+  if (strlen(g_cfg.sensor_secret) == 32) return;
+  uint32_t r0 = esp_random(), r1 = esp_random(), r2 = esp_random(), r3 = esp_random();
+  snprintf(g_cfg.sensor_secret, sizeof(g_cfg.sensor_secret), "%08lx%08lx%08lx%08lx",
+           static_cast<unsigned long>(r0), static_cast<unsigned long>(r1),
+           static_cast<unsigned long>(r2), static_cast<unsigned long>(r3));
+  saveConfig();
+  diagLog("PAIR", "Generated personal sensor key");
+}
+
 bool sendToVillageBot(bool online) {
   if (!isVillageConfigured()) {
     g_lastVillageSuccessMs = millis();
@@ -916,6 +985,7 @@ bool sendToVillageBot(bool online) {
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Meter-Token", activeVillageToken());
+  if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
 
   JsonDocument doc;
   doc["online"] = online;
@@ -946,6 +1016,7 @@ bool sendToVillageBot(bool online) {
   bool ok = (code >= 200 && code < 300);
   if (ok) {
     g_villageOkCount++;
+    g_authFailCount = 0;
     g_lastVillageSuccessMs = millis();
     diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
 
@@ -954,6 +1025,7 @@ bool sendToVillageBot(bool online) {
       if (!deserializeJson(respDoc, respBody)) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
+        g_logUploadAllowed = respDoc["log_upload"] | false;
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
@@ -962,10 +1034,130 @@ bool sendToVillageBot(bool online) {
     }
   } else {
     g_villageFailCount++;
+    if (code == 401) {
+      if (++g_authFailCount >= AUTH_FAIL_REPAIR_COUNT) {
+        g_needRepair = true;
+        g_authFailCount = 0;
+        diagLog("PAIR", "Repeated 401 -> requesting pairing again");
+      }
+    } else {
+      g_authFailCount = 0;
+    }
     diagLog("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
             online ? 1 : 0, code, g_lastVillageSslErr, static_cast<unsigned long>(g_villageFailCount));
   }
   return ok;
+}
+
+// ============================================================================
+// Diagnostic log upload (POST /api/sensor-log), only when the server asks for it
+// ============================================================================
+static char g_logChunk[LOG_UPLOAD_CHUNK_BYTES + 1];
+
+// Fills g_logChunk from the cursor without committing it. Routine heartbeat lines are skipped.
+size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
+  size_t len = 0;
+  hasMore = false;
+  g_logChunk[0] = '\0';
+  while (true) {
+    const char* path = inPrev ? DIAG_PREV_PATH : DIAG_LOG_PATH;
+    File f;
+    if (LittleFS.exists(path)) f = LittleFS.open(path, "r");
+    size_t size = f ? f.size() : 0;
+    if (pos > size) pos = 0;
+    if (f && pos < size) {
+      f.seek(pos);
+      char line[240];
+      while (f.available()) {
+        size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
+        line[n] = '\0';
+        if (n > 0 && strstr(line, "[VLG] POST on=") == nullptr) {
+          if (len + n + 1 > LOG_UPLOAD_CHUNK_BYTES) {
+            hasMore = true;
+            f.close();
+            return len;
+          }
+          memcpy(g_logChunk + len, line, n);
+          len += n;
+          g_logChunk[len++] = '\n';
+          g_logChunk[len] = '\0';
+        }
+        pos = f.position();
+        yield();
+      }
+    }
+    if (f) f.close();
+    if (!inPrev) return len;
+    inPrev = false;
+    pos = 0;
+  }
+}
+
+bool postLogChunk() {
+  prepareTlsClient();
+  HTTPClient http;
+  http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
+  http.setReuse(false);
+  if (!http.begin(g_tlsClient, VILLAGE_LOG_URL)) {
+    releaseTlsClient();
+    return false;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Meter-Token", activeVillageToken());
+  if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
+
+  char bootTag[5];
+  snprintf(bootTag, sizeof(bootTag), "%04x", static_cast<unsigned int>(g_bootTag));
+  String payload;
+  {
+    JsonDocument doc;
+    doc["sensor_id"] = g_sensorId;
+    doc["boot"] = bootTag;
+    doc["uptime_sec"] = static_cast<uint32_t>(millis() / 1000UL);
+    doc["lines"] = static_cast<const char*>(g_logChunk);
+    serializeJson(doc, payload);
+  }
+
+  int code = http.POST(payload);
+  http.end();
+  releaseTlsClient();
+  if (code >= 200 && code < 300) return true;
+  if (!g_logUploadFailing) {
+    diagLog("LOGUP", "FAIL -> %d", code);
+  }
+  return false;
+}
+
+void maybeUploadLogs() {
+  if (!g_fsMounted || !g_logUploadAllowed || !isVillageConfigured()) return;
+  if (g_villageLastFailed || g_villagePendingSend || g_candidateState != g_mainsState) return;
+  uint32_t now = millis();
+  if ((uint32_t)(now - g_lastLogUploadMs) < g_logUploadWaitMs) return;
+  if (!g_mainsState && g_mainsOffSinceMs != 0 &&
+      (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) return;
+  // Never let an upload push back the next heartbeat.
+  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS * 2) return;
+  if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
+
+  g_lastLogUploadMs = now;
+  bool inPrev = g_logCursorInPrev;
+  uint32_t pos = g_logCursorPos;
+  bool hasMore = false;
+  if (readLogChunk(inPrev, pos, hasMore) == 0) {
+    g_logCursorInPrev = inPrev;
+    g_logCursorPos = pos;
+    g_logUploadWaitMs = LOG_UPLOAD_INTERVAL_MS;
+    return;
+  }
+
+  bool ok = postLogChunk();
+  g_logUploadFailing = !ok;
+  if (ok) {
+    g_logCursorInPrev = inPrev;
+    g_logCursorPos = pos;
+    saveLogCursor();
+  }
+  g_logUploadWaitMs = (ok && hasMore) ? LOG_UPLOAD_BACKLOG_MS : LOG_UPLOAD_INTERVAL_MS;
 }
 
 bool requestVillagePairing() {
@@ -987,6 +1179,7 @@ bool requestVillagePairing() {
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
   doc["fw_version"] = FW_VERSION;
+  doc["pair_nonce"] = g_cfg.sensor_secret;
 
   char body[256];
   size_t len = serializeJson(doc, body, sizeof(body));
@@ -1002,6 +1195,8 @@ bool requestVillagePairing() {
         strlcpy(g_cfg.village_token, tok, sizeof(g_cfg.village_token));
         saveConfig();
         paired = true;
+        g_needRepair = false;
+        g_authFailCount = 0;
         diagLog("PAIR", "Token received and saved to /config.json");
       }
     }
@@ -1371,7 +1566,7 @@ void checkSystemHealth() {
     }
   }
 
-  if (isVillageConfigured() && WiFi.status() == WL_CONNECTED) {
+  if (isVillageConfigured() && !g_needRepair && g_lastVillageHttpCode != 403 && WiFi.status() == WL_CONNECTED) {
     uint32_t sinceOk = (uint32_t)(millis() - g_lastVillageSuccessMs);
     if (sinceOk >= VILLAGE_STALE_RESTART_MS) {
       diagLog("WDT", "No village OK for %lu ms -> restart", static_cast<unsigned long>(sinceOk));
@@ -1432,7 +1627,10 @@ void setup() {
            static_cast<int>(rtc_get_reset_reason(0)),
            static_cast<int>(rtc_get_reset_reason(1)));
 
+  g_bootTag = static_cast<uint16_t>(esp_random());
   loadConfig();
+  ensureSensorSecret();
+  loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
 
@@ -1519,7 +1717,7 @@ void loop() {
   }
 
   // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
-  if (isVillageConfigured()) {
+  if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
     uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
@@ -1543,6 +1741,8 @@ void loop() {
       }
     }
   }
+
+  maybeUploadLogs();
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
