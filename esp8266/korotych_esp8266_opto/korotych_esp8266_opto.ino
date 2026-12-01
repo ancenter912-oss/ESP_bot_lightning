@@ -17,7 +17,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.16";
+static const char* FW_VERSION = "1.0.17";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
@@ -41,12 +41,16 @@ static const uint8_t LED_ACTIVE_LEVEL = LOW;
 // ============================================================================
 static const uint32_t SAMPLE_WINDOW_MS = 60;               // 3 periods of 50 Hz
 static const uint16_t OPTO_MIN_ACTIVE_SAMPLES = 3;         // noise rejection threshold
-static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec status confirmation
+static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec confirmation for 220V_ON
+static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz before 220V_OFF (filters short opto dropouts)
+static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
 
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
 static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
+static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
+static const uint32_t OFF_BURST_DURATION_MS = 60000;       // ...for 60 sec, so the bot gets consecutive OFF reports fast
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 12000;         // Software WDT heap floor (12 KB)
@@ -190,6 +194,9 @@ WiFiEventHandler g_wifiGotIpHandler;
 bool g_mainsState = false;
 bool g_candidateState = false;
 uint32_t g_candidateSinceMs = 0;
+uint32_t g_mainsOffSinceMs = 0;      // millis() when 220V_OFF was confirmed (0 = mains ON)
+uint32_t g_mainsGlitchCount = 0;     // dropouts that recovered before OFF_DEBOUNCE_MS
+uint32_t g_lastGlitchMs = 0;         // duration of the latest such dropout
 
 bool g_villagePendingSend = true;
 bool g_villageLastFailed = false;
@@ -889,8 +896,10 @@ bool sendToVillageBot(bool online) {
   doc["sensor_label"] = activeSensorLabel();
   doc["source"] = SENSOR_SOURCE;
   doc["fw_version"] = FW_VERSION;
+  doc["glitch_count"] = g_mainsGlitchCount;
+  doc["last_glitch_ms"] = g_lastGlitchMs;
 
-  char payload[320];
+  char payload[384];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
@@ -1414,6 +1423,7 @@ void setup() {
   g_mainsState = sampleMains50Hz();
   g_candidateState = g_mainsState;
   g_candidateSinceMs = millis();
+  g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
   setLed(g_mainsState);
 
   diagLog("MAINS", "Initial=%s", g_mainsState ? "220V_ON" : "220V_OFF");
@@ -1445,11 +1455,25 @@ void loop() {
   uint32_t now = millis();
 
   if (rawMains != g_candidateState) {
+    // A dropout that never reached OFF_DEBOUNCE_MS: count and log it so periodic glitches can be traced.
+    if (rawMains && g_mainsState && !g_candidateState) {
+      uint32_t lostMs = (uint32_t)(now - g_candidateSinceMs);
+      if (lostMs >= GLITCH_LOG_MIN_MS) {
+        g_mainsGlitchCount++;
+        g_lastGlitchMs = lostMs;
+        diagLog("MAINS", "Glitch: no 50Hz for %lu ms (ignored, n=%lu)",
+                static_cast<unsigned long>(lostMs), static_cast<unsigned long>(g_mainsGlitchCount));
+      }
+    }
     g_candidateState = rawMains;
     g_candidateSinceMs = now;
   } else if (g_candidateState != g_mainsState &&
-             (uint32_t)(now - g_candidateSinceMs) >= DEBOUNCE_MS) {
+             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : OFF_DEBOUNCE_MS)) {
+    if (g_candidateState && g_mainsOffSinceMs != 0) {
+      diagLog("MAINS", "OFF lasted %lu s", static_cast<unsigned long>((uint32_t)(now - g_mainsOffSinceMs) / 1000UL));
+    }
     g_mainsState = g_candidateState;
+    g_mainsOffSinceMs = g_mainsState ? 0 : (now == 0 ? 1 : now);
     setLed(g_mainsState);
     diagLog("MAINS", "Change -> %s", g_mainsState ? "220V_ON" : "220V_OFF");
 
@@ -1462,6 +1486,10 @@ void loop() {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
     uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
+    if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
+        (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
+      interval = OFF_BURST_INTERVAL_MS;
+    }
     if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
       bool ok = sendToVillageBot(g_mainsState);
       g_villageLastFailed = !ok;
