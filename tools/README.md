@@ -1,111 +1,119 @@
 # LightBotESPFlasher
 
-Программа для прошивки датчиков света на плату ESP8266 (NodeMCU v3 / D1 Mini) и ESP32 (DOIT DevKit V1) по USB. Всегда ставит самую свежую подписанную прошивку из этого репозитория.
+**English** · [Українська](README.uk.md)
 
-Скачать для Windows: https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe
+A tool for flashing power sensors onto ESP8266 (NodeMCU v3 / D1 Mini) and ESP32 (DOIT DevKit V1) boards over USB. It always installs the latest signed stable firmware from this repository.
 
-Без установки можно прошить из браузера (Chrome или Edge): страница `docs/index.html` (веб-прошивальщик). Те же шаги описаны там.
+Download for Windows: https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe
 
-## Быстрый старт
+No install needed to flash from a browser (Chrome or Edge): the `docs/index.html` page (web flasher) describes the same steps.
 
-1. Подключите плату USB-кабелем, который передаёт данные (не только зарядку). Если плата не видна как COM-порт, поставьте драйвер CH340 (WCH) или CP210x (Silicon Labs).
-2. Закройте монитор порта и Arduino IDE, они занимают COM-порт.
-3. Запустите `LightBotESPFlasher.exe`. Выберите плату: ESP8266 или ESP32.
-4. Выберите режим (см. ниже) и нажмите «Прошить все USB-платы». Можно подключить несколько плат через USB-хаб и прошить сразу все.
-5. Дождитесь статуса «готово» и версии прошивки в журнале. Не отключайте кабель раньше.
-6. Дальше настройка платы: Wi-Fi, подключение к боту (раздел «После прошивки»).
+> The interface is available in English and Ukrainian. Choose the language in the top-right corner of the window (**Language**) or start with `--lang en|uk`. The choice is remembered; on first start the program uses Ukrainian on a Ukrainian or Russian Windows and English otherwise.
 
-Кнопка «Пошаговая инструкция» в окне программы показывает то же самое по шагам. В консоли: `python tools/esp_flasher.py --guide`.
+## Quick start
 
-## Режимы прошивки
+1. Connect the board with a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 (WCH) or CP210x (Silicon Labs) driver.
+2. Close any serial monitor and the Arduino IDE: they hold the COM port.
+3. Run `LightBotESPFlasher.exe`. Choose the board: ESP8266 or ESP32.
+4. Choose the mode (see below) and press **Flash all USB boards**. You can connect several boards through a USB hub and flash them all at once.
+5. Wait for the "done" status and the firmware version in the log. Do not unplug the cable earlier.
+6. Then set up the board: Wi-Fi and bot connection (see [After flashing](#after-flashing)).
 
-| Режим | Когда выбирать | Что происходит |
-|-------|----------------|----------------|
-| Чистая (по умолчанию) | Новая плата или плата с неизвестной прошивкой | Память стирается, прошивка ставится заново. Пропадают Wi-Fi, личный ключ датчика и токены. |
-| «Сохранить настройки Wi-Fi и Telegram» | Плата уже работает у вас, нужна только новая версия | Стирание пропускается, Wi-Fi и личный ключ датчика остаются. Для ESP32 пишется только приложение. |
+The **Step-by-step guide** button shows the same steps. In a console: `python tools/esp_flasher.py --guide`.
 
-Для ESP32 в чистом режиме пишется объединённый образ `firmware.merged.bin` (загрузчик, таблица разделов, приложение).
+## Flashing modes
 
-Если ESP32 застревает на `Connecting...`: зажмите кнопку `BOOT`, нажмите «Прошить» и отпустите `BOOT`, когда началась запись.
+| Mode | When to choose | What happens |
+|------|----------------|--------------|
+| Clean (default) | A new board or one with unknown firmware | Flash is erased and the firmware is installed from scratch. Wi-Fi, the sensor's personal key and tokens are lost. |
+| **Keep Wi-Fi and Telegram settings** | The board already works for you and only needs a new version | Erase is skipped; Wi-Fi and the sensor's personal key stay. On ESP32 only the application is written. |
 
-## Откуда берётся прошивка и как она проверяется
+In clean mode ESP32 gets the merged image `firmware.merged.bin` (bootloader, partition table, application).
 
-1. Программа узнаёт SHA последнего коммита ветки `main` и качает `version.txt`, `firmware.bin` и `firmware.bin.sig` из этого же коммита. Так файлы всегда согласованы, кеш GitHub не подсовывает старую версию.
-2. Проверяется подпись `firmware.bin.sig` (RSA-2048, SHA-256 над строкой `<версия>\n` и образом). Публичный ключ встроен в программу. Подделанный или повреждённый образ не прошивается. Для ESP32 дополнительно проверяется, что объединённый образ содержит именно подписанное приложение.
-3. Если GitHub недоступен или подпись не сошлась, берётся встроенная в `.exe` базовая прошивка (она тоже проверяется подписью). Она может быть старее, после запуска плата сама обновится по воздуху (OTA).
-4. Встроенная прошивка обновляется автоматически: `.exe` пересобирается после каждой публикации прошивки в `main`.
+If ESP32 is stuck at `Connecting...`: hold `BOOT`, press flash, and release `BOOT` once writing starts.
 
-Прошить свою непрошитую сборку (например, из CI feature-ветки) можно только в режиме разработчика с флагом `--allow-unsigned`.
+## Where the firmware comes from and how it is verified
 
-## Командная строка
+1. The program resolves the SHA of the latest `main` commit and downloads `version.txt`, `firmware.bin` and `firmware.bin.sig` from that same commit. The files are always consistent, and the GitHub cache cannot serve an old version.
+2. The `firmware.bin.sig` signature is checked (RSA-2048, SHA-256 over the string `<version>\n` plus the image). The public key is built into the program. A tampered or corrupted image is never flashed. For ESP32 it also checks that the merged image contains exactly the signed application.
+3. If GitHub is unreachable or the signature does not match, the baseline firmware bundled in the `.exe` is used (also signature-checked). It may be older; after boot the board updates itself over the air (OTA).
+4. The bundled firmware stays current automatically: the `.exe` is rebuilt after every firmware publish to `main` and after every beta-to-stable promote.
+5. The program installs the stable channel. The **Test board: receive updates from the beta channel** checkbox or `--channel beta` moves the board to beta over-the-air updates.
+
+Flashing your own unsigned build (for example from a feature-branch CI run) is possible only in developer mode with `--allow-unsigned`.
+
+## Command line
 
 ```
 python tools/esp_flasher.py --cli --board esp8266 --port COM4
 python tools/esp_flasher.py --cli --board esp32 --all --max-parallel 4
 python tools/esp_flasher.py --cli --board esp8266 --port COM4 --keep-config
-python tools/esp_flasher.py --guide
+python tools/esp_flasher.py --guide --lang uk
 python tools/esp_flasher.py --self-test
 ```
 
-| Флаг | Назначение |
-|------|------------|
-| `--cli` | Без окна. Порты определяются сами, если не указан `--port` |
-| `--board esp32\|esp8266` | Плата (по умолчанию `esp32`) |
-| `--port COM4 [COM5 ...]` | Один или несколько портов, прошиваются параллельно |
-| `--all` | Прошить все найденные USB-платы |
-| `--max-parallel N` | Сколько плат одновременно (по умолчанию 8) |
-| `--keep-config` | Не стирать память, сохранить Wi-Fi и ключ |
-| `--baud N` | Скорость (по умолчанию 460800) |
-| `--server https://...` | Адрес бота, который запоминает плата (по умолчанию бот Коротича). Смена адреса стирает токен, личный ключ и пароль портала |
-| `--village "Название"` | Метка посёлка на плате |
-| `--channel beta\|stable` | Канал обновлений по воздуху |
-| `--guide` | Показать пошаговую инструкцию |
-| `--allow-unsigned` | Только для разработчика: прошить образ без подписи |
-| `--self-test` | Проверка без платы (подписи, форматы, параллельная прошивка) |
+| Flag | Purpose |
+|------|---------|
+| `--cli` | No window. Ports are detected automatically unless `--port` is given |
+| `--board esp32\|esp8266` | Board (default `esp32`) |
+| `--port COM4 [COM5 ...]` | One or more ports, flashed in parallel |
+| `--all` | Flash every detected USB board |
+| `--max-parallel N` | How many boards at once (default 8) |
+| `--keep-config` | Do not erase flash, keep Wi-Fi and the key |
+| `--baud N` | Speed (default 460800) |
+| `--server https://...` | Bot address stored on the board (default: the Korotych bot). Changing it clears the token, personal key and portal password |
+| `--village "Name"` | Village label stored on the board |
+| `--channel beta\|stable` | Over-the-air update channel |
+| `--guide` | Print the step-by-step guide |
+| `--allow-unsigned` | Developer only: flash an image without a signature |
+| `--lang en\|uk` | Interface, log and guide language (remembered for the next start) |
+| `--self-test` | Checks without a board (EN/UK strings, signatures, formats, parallel flashing) |
 
-Нужны Python 3.11+ и пакеты `esptool`, `pyserial`, `cryptography`.
+Requires Python 3.11+ and the `esptool`, `pyserial`, `cryptography` packages.
 
-## После прошивки
+## After flashing
 
-1. Новая плата открывает Wi-Fi `Korotych-Light-Setup`. Подключитесь с телефона, выберите домашний Wi-Fi, введите пароль и название точки (например, улица).
-2. Поля токенов в форме оставьте пустыми: пустое поле значит «не менять», символ `-` удаляет значение. ESP8266: первый пароль точки доступа `adminadmin`, портал требует задать свой (от 8 символов). ESP32 пока использует `PORTAL_PASSWORD` из секрета репозитория или `secrets.h`.
-3. Датчик сам запросит подключение к общему боту. Администратору придёт сообщение «Новый датчик просит подключение», нужно нажать «Одобрить».
-4. Проверка: в боте Админка, Датчики, датчик должен быть онлайн. Без пайки можно замкнуть `D5` и `G` (ESP8266) или `D13` и `GND` (ESP32): в боте появится «свет есть».
-5. Дальше прошивка обновляется сама по воздуху (OTA, образы подписаны).
+1. A new board opens the `Korotych-Light-Setup` Wi-Fi network. Connect from a phone, choose your home Wi-Fi, enter its password and a location name (for example, a street).
+2. Leave the token fields empty: an empty field means "keep", a `-` clears the value. ESP8266: the initial access point password is `adminadmin`, and the portal requires you to set your own (8+ characters). ESP32 uses the password pushed by the bot, otherwise `PORTAL_PASSWORD` from the repository secret or `secrets.h`.
+3. The sensor requests a connection to the shared bot by itself. The admin receives "New sensor requests connection" and has to press "Approve".
+4. Check: in the bot open Admin → Sensors; the sensor must be online. Without soldering you can short `D5` and `G` (ESP8266) or `D13` and `GND` (ESP32): the bot shows "power on".
+5. From then on the firmware updates itself over the air (OTA, signed images).
 
-Если после чистой прошивки датчик не появляется онлайн, у него новый личный ключ, а бот помнит старый. В боте откройте Админка, Датчики и нажмите кнопку 🔑 у этого датчика (сброс личного ключа), затем перезагрузите плату.
+If the sensor does not come online after a clean flash, it has a new personal key while the bot remembers the old one. In the bot open Admin → Sensors, press 🔑 next to that sensor (reset personal key), then reboot the board.
 
-## Сброс кнопкой и восстановление без кабеля
+## Button reset and recovery without a cable
 
-| Действие с кнопкой `FLASH` (ESP8266) / `BOOT` (ESP32) | Что происходит |
+| Action with `FLASH` (ESP8266) / `BOOT` (ESP32) | Result |
 |---|---|
-| Держать 5 с и отпустить (светодиод мигнёт дважды) | Открывается портал настройки, всё сохраняется |
-| Держать 15 с и отпустить (светодиод часто мигает) | Полный сброс: Wi-Fi, токены, личный ключ, адрес бота, пароль портала |
-| Держать дольше 30 с | Ничего: считается залипшим контактом |
+| Hold 5 s and release (LED blinks twice) | Opens the config portal, everything is kept |
+| Hold 15 s and release (LED blinks fast) | Factory reset: Wi-Fi, tokens, personal key, bot address, portal password |
+| Hold longer than 30 s | Nothing: treated as a stuck contact |
 
-После полного сброса датчик приходит в бот с новым ключом: администратору нужно нажать «Принять новый ключ». После смены общего токена бот присылает «Датчик просит заново выдать общий токен».
+After a factory reset the sensor reaches the bot with a new key: the admin has to press "Accept new key". After the shared token changes, the bot sends "Sensor asks to re-issue the shared token".
 
-Пароль портала ESP8266 задаёт владелец; бот его не получает и не меняет. Забытый пароль восстанавливается только полным сбросом (снова `adminadmin`).
+The ESP8266 portal password is set by the owner; the bot neither receives nor changes it. A forgotten password can only be recovered with a factory reset (back to `adminadmin`).
 
-## Каналы обновлений
+## Update channels
 
-Сборка в `main` публикуется только в канал `beta` (`esp8266/beta/`, `esp32/beta/`). Платы на канале `stable` получают её после ручного запуска workflow «Promote beta firmware to stable». Порядок: перевести тестовую плату на beta (`--channel beta` или команда `CHANNEL beta` в монитор порта), дождаться обновления, проверить, затем продвинуть.
+A build on `main` is published to the `beta` channel only (`esp8266/beta/`, `esp32/beta/`). Boards on `stable` get it after a manual run of the "Promote beta firmware to stable" workflow. Order: move a test board to beta (`--channel beta` or the `CHANNEL beta` serial command), wait for the update, check it, then promote.
 
-ESP32 откатывается на прежнюю прошивку, если новая не смогла связаться с сервером обновлений или перезагрузилась до этого. На ESP8266 автоматического отката нет.
+ESP32 rolls back to the previous firmware if the new one cannot reach the update server or reboots before doing so. ESP8266 has no automatic rollback.
 
-## Если что-то не работает
+## Troubleshooting
 
-| Симптом | Что делать |
+| Symptom | What to do |
 |---------|------------|
-| Плата не видна в списке | Другой USB-кабель (с данными), драйвер CH340/CP210x, другой порт USB |
-| «Порт занят» или отказ в доступе | Закройте монитор порта, Arduino IDE и другие прошивальщики |
-| `Connecting...` не проходит (ESP32) | Зажмите `BOOT`, отпустите после начала записи |
-| «Подпись прошивки не совпала» | Файлы на GitHub обновлялись в момент скачивания: повторите через минуту. Если повторяется, не прошивайте: образ повреждён или подделан |
-| «Не удалось скачать с GitHub» | Нет интернета: будет использована встроенная прошивка |
-| После прошивки светодиод мигает, плата не в сети | Подключитесь к `Korotych-Light-Setup` и введите Wi-Fi заново |
+| Board is not listed | Another USB cable (with data), CH340/CP210x driver, another USB port |
+| "Port busy" or access denied | Close the serial monitor, Arduino IDE and other flashers |
+| `Connecting...` never passes (ESP32) | Hold `BOOT`, release once writing starts |
+| "Firmware signature mismatch" | Files on GitHub were being updated during the download: retry in a minute. If it repeats, do not flash: the image is corrupted or tampered with |
+| "Could not download from GitHub" | No internet: the bundled firmware will be used |
+| After flashing the LED blinks and the board is offline | Connect to `Korotych-Light-Setup` and enter Wi-Fi again |
 
-## Для разработчика
+## For developers
 
-- Сборка `.exe` и публикация релиза `flasher-latest`: workflow `.github/workflows/build-flasher-exe.yml` (запуск при изменении `tools/esp_flasher.py` и после каждой публикации прошивки в `main`).
-- Ключ подписи создаётся один раз: `python tools/ota_keys.py setup`. Приватный ключ хранится вне репозитория (`~/.korotych-ota/`) и в секрете GitHub `OTA_SIGNING_KEY`. Публичный ключ записывается скриптом в `ota_public.pem`, оба `ota_pubkey.h` и в этот установщик. Сохраните копию приватного ключа: без него датчики можно обновить только по кабелю.
-- CI на `main` отказывается публиковать прошивку без секрета `OTA_SIGNING_KEY`.
+- Building the `.exe` and publishing the `flasher-latest` release: `.github/workflows/build-flasher-exe.yml` (runs on changes to `tools/esp_flasher.py` and after the firmware build and "Promote beta firmware to stable" workflows on `main`).
+- The signing key is created once: `python tools/ota_keys.py setup`. The private key is kept outside the repository (`~/.korotych-ota/`) and in the GitHub secret `OTA_SIGNING_KEY`. The script writes the public key into `ota_public.pem`, both `ota_pubkey.h` files and this flasher. Keep a copy of the private key: without it sensors can only be updated by cable.
+- CI on `main` refuses to publish firmware without the `OTA_SIGNING_KEY` secret.
+- UI strings live in `STRINGS` and `FLASH_GUIDE_STEPS` in `esp_flasher.py`; `--self-test` fails if a key or a `{placeholder}` is missing in one of the languages.
+- Other tools: `esp_auto_tester.py` (auto-test, `run_test.bat`) and `esp_log_grabber.py` (logs over USB) — see the [root README](../README.md#auto-tester).

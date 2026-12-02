@@ -1,74 +1,83 @@
-# ESP_bot_lightning — датчики наличия 220 В (Коротич)
+# ESP_bot_lightning — 220 V mains presence sensors (Korotych)
 
-Прошивки, Pull-OTA и инструменты прошивки, диагностики и автотеста для датчиков света, работающих с `@KorotychLightbot` (`https://korotych-power-bot.onrender.com/api/meter`) и, по желанию, с личным Telegram-ботом.
+**English** · [Українська](README.uk.md)
 
-| Платформа | Статус | Плата | Версия прошивки | Папка |
-| :--- | :--- | :--- | :--- | :--- |
-| **ESP32** | **Основная** | 30-pin ESP32 DOIT DevKit V1 (`ESP-WROOM-32`) | `v2.0.0` | `esp32/` |
-| ESP8266 | Legacy (поддерживается) | LoLin NodeMCU v3 (ESP-12E) / Wemos D1 Mini | `v1.0.15` | `esp8266/` |
+Firmware, signed Pull-OTA, and flashing, diagnostics and auto-test tools for power sensors that report to `@KorotychLightbot` (`https://korotych-power-bot.onrender.com/api/meter`) and, optionally, to a personal Telegram bot.
 
-> **Важно до слияния в `main`:** новая прошивка попадает сначала в канал `beta`. Pull-OTA, веб-прошивальщик и скачивание прошивки программой берут файлы из ветки `main`. `esp32/firmware.bin`, `esp32/firmware.merged.bin` и релиз `flasher-latest` создаёт CI **только на `main`**. Из ветки `feature/**` файлы доступны лишь как артефакты GitHub Actions (см. [«Прошивка до релиза в `main`»](#прошивка-до-релиза-в-main)).
+| Platform | Status | Board | Stable | Beta | Folder |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **ESP32** | **Primary** | 30-pin ESP32 DOIT DevKit V1 (`ESP-WROOM-32`) | `v2.0.5` | `v2.0.7` | `esp32/` |
+| ESP8266 | Legacy (supported) | LoLin NodeMCU v3 (ESP-12E) / Wemos D1 Mini | `v1.0.27` | `v1.0.27` | `esp8266/` |
+
+> **Release flow:** every push to `main` builds and signs the firmware and publishes it to the `beta` channel (`<platform>/beta/`). Boards on the `stable` channel, the web flasher and the Windows flasher only get it after the manual **Promote beta firmware to stable** workflow. Builds from `feature/**`, `fix/**` and `feat/**` branches are available only as GitHub Actions artifacts (see [Flashing a build before release](#flashing-a-build-before-release)).
 
 ---
 
-## Структура репозитория
+## Repository layout
 
 ```text
 esp32/
 ├── korotych_esp32_opto/
-│   ├── korotych_esp32_opto.ino     # Прошивка ESP32 v2.0.0
-│   ├── secrets.h.example           # Шаблон токена и OTA URL (скопировать в secrets.h)
-│   └── secrets.h                   # Локальные секреты (не коммитить!)
-├── version.txt                     # Версия для Pull-OTA ESP32
-├── firmware.bin                    # Только приложение, 0x10000 (публикует CI в main)
-└── firmware.merged.bin             # Полный образ, 0x0 (публикует CI в main)
+│   ├── korotych_esp32_opto.ino     # ESP32 firmware (FW_VERSION)
+│   ├── ota_pubkey.h                # Public key for OTA signature checks
+│   ├── tls_roots.h                 # Pinned root certificates (Render, Telegram)
+│   ├── secrets.h.example           # Template for local secrets (copy to secrets.h)
+│   └── secrets.h                   # Local secrets (never commit!)
+├── version.txt                     # Stable channel version
+├── firmware.bin / .sig             # Stable app image (0x10000) + RSA signature
+├── firmware.merged.bin             # Stable full image (0x0)
+└── beta/                           # Beta channel: same file set, published by CI
 esp8266/
 ├── korotych_esp8266_opto/
-│   ├── korotych_esp8266_opto.ino   # Legacy-прошивка ESP8266
+│   ├── korotych_esp8266_opto.ino   # ESP8266 firmware
+│   ├── ota_pubkey.h
+│   ├── tls_roots.h
 │   └── secrets.h.example
-├── version.txt                     # Версия для Pull-OTA ESP8266
-└── firmware.bin                    # Бинарник для Pull-OTA развёрнутых NodeMCU
+├── version.txt                     # Stable channel version
+├── firmware.bin / .sig             # Stable image (0x0) + RSA signature
+└── beta/                           # Beta channel
 docs/
-├── index.html                      # Веб-прошивальщик (esp-web-tools, выбор ESP32 / ESP8266)
-├── manifest-esp32.json
+├── index.html                      # Web flasher (esp-web-tools, ESP32 / ESP8266 tabs)
+├── manifest-esp32.json             # Updated on promote to stable
 ├── manifest-esp8266.json
 └── manifest.json
 tools/
-├── esp_flasher.py                  # Прошивальщик GUI/CLI (ESP32 / ESP8266)
-├── flash_esp.bat                   # Запуск прошивальщика на Windows
-├── esp_auto_tester.py              # 7-шаговый автотест по USB + HTTP + отчёт в Telegram
-├── run_test.bat                    # Запуск автотестера в 1 клик
-├── esp_log_grabber.py              # Выгрузка логов LittleFS по USB
-└── tester_secrets.json.example     # Шаблон токена бота отчётов
+├── esp_flasher.py                  # LightBotESPFlasher, GUI/CLI (ESP32 / ESP8266)
+├── flash_esp.bat                   # Windows launcher for the flasher
+├── esp_auto_tester.py              # 7-step USB + HTTP auto-test with a Telegram report
+├── run_test.bat                    # One-click auto-test launcher
+├── esp_log_grabber.py              # Pull LittleFS logs over USB
+├── ota_keys.py                     # One-time OTA signing key setup
+└── tester_secrets.json.example     # Template for the report bot token
 .github/workflows/
-├── build-esp32.yml                 # Сборка ESP32, merged-образ, публикация OTA в main
-├── build-esp8266.yml               # Сборка ESP8266, публикация OTA в main
-└── build-flasher-exe.yml           # Сборка LightBotESPFlasher.exe, релиз flasher-latest
-.agents/                            # Схемы, HTML/MD-гайды, наборы для передачи, HANDOFF.md
+├── build-esp32.yml                 # Build ESP32, merged image, sign, publish to beta
+├── build-esp8266.yml               # Build ESP8266, sign, publish to beta
+├── promote-firmware.yml            # Manual: verify beta signature, copy to stable, update manifests
+└── build-flasher-exe.yml           # Build LightBotESPFlasher.exe, release flasher-latest
+ota_public.pem                      # OTA signing public key
+.agents/                            # Local only (git-ignored): diagrams, HTML/MD guides, kits
 ```
 
-## Документация ESP32
+## ESP32 documentation
 
-| Файл | Для чего |
+| File | Purpose |
 | :--- | :--- |
-| [`ESP32_Wiring_Diagram.svg`](.agents/ESP32_Wiring_Diagram.svg) | Схема подключения со всеми 30 пинами |
-| [`ESP32_Wiring_Guide.html`](.agents/ESP32_Wiring_Guide.html) | Монтаж, пайка / Dupont, электробезопасность |
-| [`ESP32_NoSolder_Dummy_Guide.html`](.agents/ESP32_NoSolder_Dummy_Guide.html) | Первый запуск без пайки для новичка |
-| [`ESP32_Test_Guide.md`](.agents/ESP32_Test_Guide.md) / [`.html`](.agents/ESP32_Test_Guide.html) | Ручная проверка и диагностика |
-| [`ESP32_AutoTester_Guide.md`](.agents/ESP32_AutoTester_Guide.md) / [`.html`](.agents/ESP32_AutoTester_Guide.html) | Автотест с ПК |
-| [`Инструкция_прошивки_ESP32.html`](.agents/Korotych_ESP32_Flasher_Kit/Инструкция_прошивки_ESP32.html) | Инструкция для конечного пользователя |
+| [`ESP32_Wiring_Diagram.svg`](.agents/ESP32_Wiring_Diagram.svg) | Wiring diagram with all 30 pins |
+| [`ESP32_Wiring_Guide.html`](.agents/ESP32_Wiring_Guide.html) | Mounting, soldering / Dupont, electrical safety |
+| [`ESP32_NoSolder_Dummy_Guide.html`](.agents/ESP32_NoSolder_Dummy_Guide.html) | First run without soldering, for beginners |
+| [`ESP32_Test_Guide.md`](.agents/ESP32_Test_Guide.md) / [`.html`](.agents/ESP32_Test_Guide.html) | Manual checks and diagnostics |
+| [`ESP32_AutoTester_Guide.md`](.agents/ESP32_AutoTester_Guide.md) / [`.html`](.agents/ESP32_AutoTester_Guide.html) | Auto-test from a PC |
+| [`Инструкция_прошивки_ESP32.html`](.agents/Korotych_ESP32_Flasher_Kit/Инструкция_прошивки_ESP32.html) | End-user flashing guide (Russian) |
 
-HTML и SVG открываются локально в браузере.
-
-> Папка `.agents/` указана в `.gitignore`, поэтому эти файлы существуют только в локальной копии: на GitHub ссылки на них не откроются. Передавайте их отдельно. `ESP32_Wiring_Guide.html` берёт схему из соседнего SVG — отправляйте оба файла вместе.
+> `.agents/` is listed in `.gitignore`, so these files exist only in the local copy and the links do not open on GitHub. Share them separately. `ESP32_Wiring_Guide.html` loads the diagram from the SVG next to it, so send both files together.
 
 ---
 
-## Подключение ESP32 (30-pin DOIT DevKit V1)
+## ESP32 wiring (30-pin DOIT DevKit V1)
 
-Положите плату **антенной вверх, Micro-USB вниз**. Кнопка **`EN`** слева от USB, **`BOOT`** справа. Синий светодиод — на `D2` (`GPIO2`). USB-UART обычно `CP2102`, `CH340` или `CH9102`.
+Place the board **antenna up, Micro-USB down**. The **`EN`** button is left of the USB port, **`BOOT`** is right of it. The blue LED is on `D2` (`GPIO2`). The USB-UART chip is usually `CP2102`, `CH340` or `CH9102`.
 
-| № сверху | Левый ряд | Правый ряд |
+| # from top | Left row | Right row |
 | :---: | :--- | :--- |
 | 1 | `EN` | `D23` |
 | 2 | `VP` | `D22` |
@@ -80,163 +89,192 @@ HTML и SVG открываются локально в браузере.
 | 8 | `D25` | `D5` |
 | 9 | `D26` | `TX2` |
 | 10 | `D27` | `RX2` |
-| 11 | `D14` | **`D4`** — кнопка портала (опц.) |
-| 12 | `D12` | `D2` — синий LED |
-| 13 | **`D13`** — вход 220 В | `D15` |
+| 11 | `D14` | **`D4`** — portal button (optional) |
+| 12 | `D12` | `D2` — blue LED |
+| 13 | **`D13`** — 220 V input | `D15` |
 | 14 | **`GND`** | `GND` |
-| 15 | `VIN` (5 В) | **`3V3`** |
+| 15 | `VIN` (5 V) | **`3V3`** |
 
-| Сигнал в прошивке | GPIO | Пин | Режим |
+| Firmware signal | GPIO | Pin | Mode |
 | :--- | :--- | :--- | :--- |
-| `PIN_OPTO` — выход оптопары | `GPIO13` | `D13` | `INPUT_PULLUP`, активный `LOW` |
-| `PIN_RESET_CFG` — портал Wi-Fi | `GPIO4` | `D4` | `INPUT_PULLUP`, активный `LOW`, удержание ≥ 5 сек |
-| `PIN_BOOT_BTN` — то же самое | `GPIO0` | кнопка `BOOT` | удержание ≥ 5 сек на работающей плате |
-| `PIN_LED` — индикатор | `GPIO2` | `D2` (на плате) | активный `HIGH`: горит при 220 В, мигает при OTA, 3 вспышки при старте портала |
+| `PIN_OPTO` — optocoupler output | `GPIO13` | `D13` | `INPUT_PULLUP`, active `LOW` |
+| `PIN_RESET_CFG` — Wi-Fi portal | `GPIO4` | `D4` | `INPUT_PULLUP`, active `LOW`, hold 5 s |
+| `PIN_BOOT_BTN` — same function | `GPIO0` | `BOOT` button | hold 5 s on a running board |
+| `PIN_LED` — indicator | `GPIO2` | `D2` (on board) | active `HIGH`: on with 220 V, blinks during OTA, 3 flashes when the portal starts |
 
-### Тест без пайки: `D13` + `GND`
+### No-solder test: `D13` + `GND`
 
-На **левом** ряду `D13` (3-й снизу) и `GND` (2-й снизу, прямо над `VIN`) стоят вплотную, а `3V3` находится на другой стороне платы (правый нижний угол).
+On the **left** row, `D13` (3rd from the bottom) and `GND` (2nd from the bottom, directly above `VIN`) are adjacent; `3V3` is on the other side of the board (bottom-right corner).
 
-1. Замкните `D13 ↔ GND` на 4+ сек → LED горит, статус **«220 В ЕСТЬ»**.
-2. Разомкните на 11+ сек → LED гаснет, **«220 В НЕТ»**.
-3. Размыкание короче 10 сек статус менять не должно: пропадание 50 Гц должно длиться 10 сек, а появление 3 сек. Такие короткие провалы пишутся в `/diag.log` как `Glitch` и уходят в бот полями `glitch_count` и `last_glitch_ms`.
-4. После «220 В НЕТ» датчик минуту повторяет отчёт каждые 10 сек, чтобы бот быстро набрал подряд идущие OFF-отчёты.
+1. Short `D13 ↔ GND` for 4+ s → LED on, status **"220 V ON"**.
+2. Open it for 11+ s → LED off, **"220 V OFF"**.
+3. Openings shorter than 10 s must not change the status: loss of 50 Hz must last 10 s, return 3 s. Such short dropouts are written to `/diag.log` as `Glitch` and sent to the bot as `glitch_count` and `last_glitch_ms`.
+4. After "220 V OFF" the sensor repeats the report every 10 s for one minute so the bot quickly collects consecutive OFF reports.
 
-> **Никогда не замыкайте `3V3 ↔ GND` и `VIN ↔ GND`.** `VIN` стоит сразу под `GND`: надёжнее надеть перемычку Dupont «мама-мама» точно на `D13` и `GND`, чем касаться пинцетом.
+> **Never short `3V3 ↔ GND` or `VIN ↔ GND`.** `VIN` sits right below `GND`: a female-female Dupont jumper placed exactly on `D13` and `GND` is safer than tweezers.
 
-### Модуль оптопары 220 В (`PC817` / `LTV-814`)
+### 220 V optocoupler module (`PC817` / `LTV-814`)
 
-| Модуль | Куда |
+| Module | Connect to |
 | :--- | :--- |
-| `L` / `N` (высоковольтная сторона) | розетка **до ИБП** роутера |
-| `OUT` (коллектор / `S`) | `D13` |
-| `GND` | `GND` (левый ряд, под `D13`) |
-| `VCC` (если есть на выходной стороне) | `3V3` (правый нижний пин), **не 5 В** |
+| `L` / `N` (high-voltage side) | outlet **upstream of the router's UPS** |
+| `OUT` (collector / `S`) | `D13` |
+| `GND` | `GND` (left row, below `D13`) |
+| `VCC` (if present on the output side) | `3V3` (bottom-right pin), **not 5 V** |
 
-- **Питание ESP32:** `5 В` от ИБП роутера по Micro-USB **или** `VIN` + `GND` (что-то одно).
-- Выход модуля должен **притягивать `D13` к `GND`** при наличии 220 В.
-- Используйте только готовый модуль с изоляцией. Микросхему `PC817` нельзя подключать к 220 В напрямую.
-- ⚠ **Сторона `L/N` смертельно опасна.** Не прикасайтесь к ней при включённой вилке, монтируйте только в закрытом диэлектрическом корпусе.
+- **ESP32 power:** `5 V` from the router's UPS via Micro-USB **or** `VIN` + `GND` (one of the two).
+- The module output must **pull `D13` to `GND`** while 220 V is present.
+- Use only a ready-made isolated module. Never connect a bare `PC817` chip to 220 V.
+- ⚠ **The `L/N` side is lethal.** Do not touch it while plugged in; mount only in a closed insulating enclosure.
 
 ---
 
-## Прошивка
+## Flashing
 
-### 1. Из браузера (Web Serial)
+### 1. From the browser (Web Serial)
 
-`docs/index.html` на базе `esp-web-tools`; адрес после включения GitHub Pages: `https://ancenter912-oss.github.io/ESP_bot_lightning/`. Chrome или Edge на ПК → вкладка **ESP32** или **ESP8266** → «Прошить из браузера» → выбрать COM-порт.
+`docs/index.html` uses `esp-web-tools`; with GitHub Pages enabled it is served at `https://ancenter912-oss.github.io/ESP_bot_lightning/`. Chrome or Edge on a PC → **ESP32** or **ESP8266** tab → "Flash from the browser" → pick the COM port. The page installs the **stable** version listed in `docs/manifest-*.json`. The page is in English and Ukrainian (EN / УКР switch at the top, or `?lang=en` / `?lang=uk`); the default follows the browser language.
 
-Это режим **чистой установки**: образ ESP32 `firmware.merged.bin` пишется с `0x0` и перекрывает область NVS, где лежат настройки Wi-Fi. Для обновления с сохранением Wi-Fi используйте программу.
+This is a **clean install**: the ESP32 image `firmware.merged.bin` is written at `0x0` and overwrites NVS, where Wi-Fi settings live. To update while keeping Wi-Fi, use the Windows flasher.
 
-### 2. Программа для Windows
+### 2. Windows flasher (LightBotESPFlasher)
 
-[`LightBotESPFlasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe) (Python не нужен) или из репозитория:
+[`LightBotESPFlasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe) (no Python needed), or from the repository:
 
 ```powershell
 tools\flash_esp.bat
 tools\flash_esp.bat --cli --board esp32 --port COM5
 tools\flash_esp.bat --cli --board esp32 --port COM5 --keep-config
 python tools/esp_flasher.py --board esp32
+python tools/esp_flasher.py --lang uk
 ```
 
-**Несколько плат через USB-хаб (параллельно).** В программе: подключите платы в хаб → «Прошить все USB-платы» (или выделите строки в таблице → «Прошить выделенные»). Галочка «Автоматически прошивать каждую новую плату» включает конвейер: каждая воткнутая плата прошивается сразу, не дожидаясь остальных. Поле «Одновременно прошивать до N плат» ограничивает нагрузку на хаб (по умолчанию 8). Статус каждой платы — в колонке «Статус», строки журнала помечены `[COMx]`.
+The interface is in English and Ukrainian: pick the language in the top-right corner of the window or pass `--lang en|uk`. The choice is remembered; on first start the flasher uses Ukrainian on a Ukrainian or Russian Windows and English otherwise. `flash_esp.bat` installs `pyserial`, `cryptography` and `esptool` if they are missing.
+
+**Several boards through a USB hub (in parallel).** In the GUI: plug the boards into the hub → "Flash all USB boards" (or select rows → "Flash selected"). The "Automatically flash every new board" checkbox enables a pipeline: each plugged-in board is flashed right away. "Flash up to N boards at once" limits the load on the hub (default 8). Each board's status is shown in the "Status" column; log lines are tagged `[COMx]`.
 
 ```powershell
 tools\flash_esp.bat --cli --board esp32 --all
 tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 ```
 
-Каждая плата шьётся в отдельном процессе, поэтому ошибка одной не останавливает остальные; код выхода CLI — `1`, если упала хотя бы одна. Если хаб без внешнего питания и платы отваливаются на записи — уменьшите `--max-parallel` или `--baud 230400`.
+Each board is flashed in its own process, so one failure does not stop the others; the CLI exits with `1` if at least one board failed. If an unpowered hub drops boards during writing, lower `--max-parallel` or use `--baud 230400`.
 
-| Режим ESP32 | Что делает | Файл и адрес |
+| ESP32 mode | What it does | File and offset |
 | :--- | :--- | :--- |
-| Чистая прошивка (по умолчанию) | `erase-flash` + запись | `esp32/firmware.merged.bin` → `0x0` |
-| «Сохранить настройки Wi-Fi и Telegram» | без стирания, Wi-Fi и LittleFS остаются | `esp32/firmware.bin` → `0x10000` |
+| Clean flash (default) | `erase-flash` + write | `esp32/firmware.merged.bin` → `0x0` |
+| "Keep Wi-Fi and Telegram settings" | no erase, Wi-Fi and LittleFS stay | `esp32/firmware.bin` → `0x10000` |
 
-Программа сначала скачивает прошивку из `main`, а если это не удалось — берёт локальный файл из папки `esp32/`.
+> **`BOOT` button:** if writing hangs at `Connecting...`, hold `BOOT` for 1–2 s and release when erasing or writing starts.
 
-> **Кнопка `BOOT`:** если запись зависла на `Connecting...`, удерживайте `BOOT` 1–2 сек и отпустите, когда начнётся стирание или запись.
+> **After a keep-settings update, check `fw_version` with the `STATUS` command.** If the board was previously updated over the air, it may boot from the second OTA partition, and writing to `0x10000` will not change the version (not verified on hardware). In that case do a clean flash.
 
-> **После обновления с сохранением настроек проверьте `fw_version` командой `STATUS`.** Если плата раньше обновлялась по OTA, она может загружаться из второго OTA-раздела, и запись в `0x10000` не сменит версию (сценарий на железе не проверен). В этом случае сделайте чистую прошивку.
+Drivers: [CP210x](https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers) · [CH340](https://www.wch-ic.com/downloads/CH341SER_EXE.html) · [CH9102](https://www.wch-ic.com/downloads/CH343SER_EXE.html). Use a USB cable **with data lines**.
 
-Драйверы: [CP210x](https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers) · [CH340](https://www.wch-ic.com/downloads/CH341SER_EXE.html) · [CH9102](https://www.wch-ic.com/downloads/CH343SER_EXE.html). Нужен USB-кабель **с линиями данных**.
+### Which firmware gets flashed and how it is verified
 
-### Какая прошивка попадает на плату и как она проверяется
+Full flasher guide: [`tools/README.md`](tools/README.md).
 
-Подробная инструкция по программе: [`tools/README.md`](tools/README.md).
+- The GUI and `--cli` always take the latest stable firmware from GitHub: they resolve the SHA of the latest `main` commit, then download `version.txt`, `firmware.bin` and `firmware.bin.sig` from that exact commit, so the files are always consistent.
+- The `firmware.bin.sig` signature (RSA-2048, SHA-256 over `<version>\n` + image) is checked before flashing; the public key is built into the flasher. A tampered or corrupted image is never flashed.
+- The `.exe` bundles a baseline firmware used only when GitHub is unreachable. After boot the board updates itself over the air (OTA). The `.exe` is rebuilt after every firmware publish and promote.
+- The flasher can store the bot address, village label and OTA channel on the board (`--server`, `--village`, `--channel`), sent over serial in the first 3 s after boot.
+- The signing key is created once with `python tools/ota_keys.py setup`; the private key is kept outside the repository and in the `OTA_SIGNING_KEY` secret.
 
-- Программа и `--cli` всегда берут самую свежую прошивку с GitHub: сначала узнают SHA последнего коммита `main`, затем скачивают `version.txt`, `firmware.bin` и `firmware.bin.sig` из этого коммита, так что файлы всегда согласованы.
-- Перед прошивкой проверяется подпись `firmware.bin.sig` (публичный ключ встроен в программу). Подделанный или повреждённый образ не прошивается.
-- В `.exe` встроена базовая прошивка, она нужна только без интернета. После запуска плата сама обновится по воздуху (OTA).
-- Свою непрошитую CI-сборку можно прошить только с флагом `--allow-unsigned` (для разработчика).
-- Пошаговая инструкция: кнопка в окне программы, `python tools/esp_flasher.py --guide` и блок на веб-странице.
-- Ключ подписи создаётся один раз командой `python tools/ota_keys.py setup`; приватный ключ хранится вне репозитория и в секрете `OTA_SIGNING_KEY`.
+### Flashing a build before release
 
-### Прошивка до релиза в `main`
+1. Push the branch to GitHub and wait for **Build ESP32 Firmware** (or **Build ESP8266 Firmware**).
+2. Download the `esp32-firmware-bin` (or `esp8266-firmware-bin`) artifact.
+3. Flash it directly with `esptool` (the flasher always prefers the signed stable build from `main`):
 
-1. Отправьте ветку в GitHub и дождитесь workflow **Build ESP32 Firmware**.
-2. Скачайте артефакт `esp32-firmware-bin`.
-3. Положите файлы в `esp32/` под новыми именами:
-   - `korotych_esp32_opto.ino.merged.bin` → `firmware.merged.bin`
-   - `korotych_esp32_opto.ino.bin` → `firmware.bin`
-4. Запустите `tools\flash_esp.bat --cli --board esp32 --port COM5`. Скачивание из `main` завершится ошибкой, и программа возьмёт локальный файл. Проверьте это по строке `Используется локальная прошивка`.
+```powershell
+python -m esptool --chip esp32 --port COM5 write_flash 0x0 korotych_esp32_opto.ino.merged.bin
+python -m esptool --chip esp8266 --port COM4 write_flash 0x0 korotych_esp8266_opto.ino.bin
+```
+
+Alternatively, merge into `main` and move a test board to the beta channel (`CHANNEL beta` over serial, or `--channel beta` in the flasher): it receives the signed beta build over the air.
 
 ### 3. Arduino IDE 2.x
 
-1. Скопируйте `esp32/korotych_esp32_opto/secrets.h.example` → `secrets.h`.
+1. Copy `esp32/korotych_esp32_opto/secrets.h.example` → `secrets.h`.
 2. Additional boards manager URL: `https://espressif.github.io/arduino-esp32/package_esp32_index.json`.
 
-| Параметр | Значение |
+| Setting | Value |
 | :--- | :--- |
 | Core | `esp32@2.0.17` |
-| Board | `DOIT ESP32 DEVKIT V1` (или `ESP32 Dev Module`) |
+| Board | `DOIT ESP32 DEVKIT V1` (or `ESP32 Dev Module`) |
 | Partition Scheme | `Default 4MB with spiffs (1.2MB APP/1.5MB SPIFFS)` |
-| Библиотеки | `WiFiManager@2.0.17`, `ArduinoJson@7.3.0` |
+| Libraries | `WiFiManager@2.0.17`, `ArduinoJson@7.3.0` |
 
-Если в меню платы `DOIT ESP32 DEVKIT V1` нет выбора Partition Scheme, выберите `ESP32 Dev Module`. Разметку не меняйте: от неё зависят OTA и LittleFS.
+If the `DOIT ESP32 DEVKIT V1` board menu has no Partition Scheme option, choose `ESP32 Dev Module`. Do not change the partition layout: OTA and LittleFS depend on it.
 
 ---
 
-## Первичная настройка: Captive Portal
+## First setup: captive portal
 
-1. Новая (чистая) плата поднимает сеть **`Korotych-Light-Setup`** (таймаут 300 сек, затем перезагрузка). ESP8266: первый пароль сети — `adminadmin`, при настройке нужно задать свой (от 8 символов); полный сброс возвращает `adminadmin`. ESP32 пока использует `PORTAL_PASSWORD` из секрета репозитория.
-2. Подключитесь с телефона; если страница не открылась — `http://192.168.4.1`.
-3. **Configure WiFi** → сеть **2.4 ГГц** → пароль.
-4. Заполните поля:
-   - улица / точка датчика;
-   - токен личного бота и Chat ID (по желанию);
-   - токен посёлка `X-Meter-Token` (по желанию).
+1. A new (clean) board starts the **`Korotych-Light-Setup`** access point (300 s timeout, then reboot).
+   - **ESP8266:** the initial AP password is `adminadmin`; the portal requires the owner to set their own (8+ characters). A factory reset restores `adminadmin`. The bot never receives or changes this password.
+   - **ESP32:** the AP password is the one pushed by the bot, otherwise the `PORTAL_PASSWORD` repository secret baked in by CI (`secrets.h` for local builds).
+2. Connect from a phone; if the page does not open, go to `http://192.168.4.1`.
+3. **Configure WiFi** → a **2.4 GHz** network → password.
+4. Fill in the fields:
+   - street / sensor location;
+   - personal bot token and Chat ID (optional);
+   - village token `X-Meter-Token` (optional).
+
+   An empty token field means "keep", a `-` clears the value.
 5. **Save**.
 
-Без токена посёлка датчик раз в 90 сек запрашивает сопряжение (`/api/sensor/pair`) и получает токен после одобрения администратором в `@KorotychLightbot`.
+Without a village token the sensor requests pairing (`/api/sensor/pair`) every 90 s and receives a token once an admin approves it in `@KorotychLightbot`.
 
-**Открыть портал повторно:** на работающей плате удерживайте `BOOT` или замкните `D4 ↔ GND` на 5 сек и отпустите. Кнопку или перемычку нужно отпустить после 5–15 сек; отпускание после 15 сек делает полный сброс (Wi-Fi, токены, ключ, адрес бота). Замкнутый при старте `D4` тоже открывает портал. Не держите `BOOT` в момент подачи питания — это режим загрузчика. Если Wi-Fi уже сохранён, а роутер недоступен при старте, плата не открывает портал, а переподключается сама.
+**Buttons (`BOOT` on ESP32 / `FLASH` on ESP8266, or `D4 ↔ GND` / `D6 ↔ GND`) on a running board:**
+
+| Hold and release | Result |
+| :--- | :--- |
+| 5–15 s (LED blinks twice) | Opens the config portal, everything is kept |
+| 15–30 s (LED blinks fast) | Factory reset: Wi-Fi, tokens, personal key, bot address, portal password |
+| over 30 s | Ignored as a stuck contact |
+
+A shorted `D4` at boot also opens the portal. Do not hold `BOOT` while applying power — that enters the bootloader. If Wi-Fi is saved but the router is unreachable at boot, the board reconnects by itself instead of opening the portal. After a factory reset the sensor reaches the bot with a new key: the admin has to press "Accept new key".
 
 ---
 
-## Диагностика
+## Network and security
 
-| Канал | Команды |
+- **Heartbeat:** ESP32 reports every 90 s, ESP8266 every 10 s (keeps it inside the bot's 30 s staleness limit). On a network error ESP32 retries after 15 s, ESP8266 after 5 s; pairing requests and `401/403/429` responses back off for 90 s.
+- **TLS:** requests to Render (bot) and Telegram verify pinned root certificates (`tls_roots.h`). ESP8266 takes time from NTP, falling back to the HTTP `Date` header when NTP is blocked. OTA downloads from GitHub are not pinned; they are protected by the image signature instead.
+- **Signed OTA:** each `firmware.bin` has a `firmware.bin.sig`; the board checks it with `ota_pubkey.h` before applying an update. CI refuses to publish without the `OTA_SIGNING_KEY` secret, and ESP32 CI refuses to publish without `PORTAL_PASSWORD`.
+- **ESP8266 portal hardening:** firmware upload, update and erase routes (`/update`, `/u`, `/erase`) are blocked in the config portal.
+
+## Diagnostics
+
+| Channel | Commands |
 | :--- | :--- |
-| HTTP (та же сеть) | `http://<IP>/status` — сводка, `http://<IP>/diag` — файл `<sensor_id>_diag.txt`, `http://<IP>/clear` — очистка |
-| Serial `115200` | `STATUS`, `DUMP`, `CLEAR`, `REBOOT`, `SERVER <https://…\|default>`, `VILLAGE <название>`, `CHANNEL beta\|stable` |
-| USB в файл | `python tools/esp_log_grabber.py --port COM5` (`--live` — непрерывная запись) |
+| HTTP (same network) | `http://<IP>/status` — summary, `http://<IP>/diag` — `<sensor_id>_diag.txt` file, `POST http://<IP>/clear` — clear logs |
+| Serial `115200` | `STATUS`, `DUMP`, `CLEAR`, `REBOOT`, `SERVER <https://…\|default>`, `VILLAGE <name>`, `CHANNEL beta\|stable` |
+| USB to file | `python tools/esp_log_grabber.py --port COM5` (`--live` for continuous capture) |
 
-Логи хранятся в LittleFS: `/diag.log` + `/diag.prev.log`, по 32 КБ.
+Logs are kept in LittleFS as `/diag.log` + `/diag.prev.log` (32 KB each on ESP32, 24 KB on ESP8266). New log lines are uploaded to the bot every 5 minutes.
 
-| Норма памяти ESP32 | PASS | FAIL |
+| ESP32 memory norm | PASS | FAIL |
 | :--- | :--- | :--- |
-| `heap_now` | ≥ 100 КБ | < 50 КБ |
-| `max_block_now` (`max_alloc`) | ≥ 60 КБ | < 32 КБ |
+| `heap_now` | ≥ 100 KB | < 50 KB |
+| `max_block_now` (`max_alloc`) | ≥ 60 KB | < 32 KB |
 | `frag_now` | ≤ 25% | > 45% |
 
-Между PASS и FAIL — `WARN`. Это пороги автотестера; на реальной плате `v2.0.0` они пока не откалиброваны.
+Between PASS and FAIL is `WARN`. These are auto-tester thresholds; they are not yet calibrated on real ESP32 hardware.
 
-**Pull-OTA:** проверка через 60 сек после старта, затем каждые 6 часов, а также по запросу сервера. Источник — `main/<платформа>/version.txt` и `firmware.bin`; устанавливается только более новая версия. CI на `main` публикует сборку в `<платформа>/beta/`; в основной канал её переносит ручной workflow «Promote beta firmware to stable». ESP32 откатывается, если новая прошивка не смогла связаться с сервером обновлений.
+**Pull-OTA:** first check 60 s after boot, then every 6 hours, and on server request (5 min cooldown). The source is `main/<platform>/version.txt` + `firmware.bin` + `firmware.bin.sig` (or `main/<platform>/beta/` for boards on the beta channel); only a newer, correctly signed version is installed.
 
-**Software WDT:** перезагрузка при свободной куче < 32 000 Б, при отсутствии Wi-Fi 5 минут или без успешной отправки в посёлок 10 минут (при подключённом Wi-Fi и настроенном токене).
+**ESP32 rollback:** a freshly updated image must reach the update server within 15 minutes, otherwise the board rolls back to the previous firmware; a version that keeps rolling back is skipped after 3 attempts. ESP8266 has no automatic rollback.
 
-## Автотестер
+**Software WDT:** reboot when free heap drops below 32 000 B (ESP32) / 12 000 B (ESP8266), after 5 minutes without Wi-Fi, or after 10 minutes without a successful village report (with Wi-Fi up and a token configured).
+
+## Update channels
+
+CI on `main` publishes each build to `<platform>/beta/` only. Boards on `stable` get it after a manual run of **Promote beta firmware to stable**, which re-verifies the beta signature, copies the files to the stable folder and updates `docs/manifest-*.json`. Order: switch a test board to beta, wait for the update, check it, then promote.
+
+## Auto-tester
 
 ```powershell
 tools\run_test.bat
@@ -244,24 +282,24 @@ python tools/esp_auto_tester.py --board esp32 --port COM5 --cycles 5
 python tools/esp_auto_tester.py --self-test
 ```
 
-Тестер проводит 7 шагов: связь и память, HTTP, появление и пропадание 220 В, фильтр помех, стресс-тест, `DUMP`. На ESP32 все замыкания — `D13 ↔ GND`. Для отправки отчёта в `@korotych_dev_bot` скопируйте `tools/tester_secrets.json.example` → `tools/tester_secrets.json`. Подробнее — в [гайде](.agents/ESP32_AutoTester_Guide.md).
+The tester runs 7 steps: connectivity and memory, HTTP, 220 V appearing and disappearing, glitch filter, stress test, `DUMP`. On ESP32 all shorts are `D13 ↔ GND`. To send the report to `@korotych_dev_bot`, copy `tools/tester_secrets.json.example` → `tools/tester_secrets.json`. More in the [guide](.agents/ESP32_AutoTester_Guide.md) (local only).
 
 ---
 
 ## ESP8266 (legacy)
 
-Папка `esp8266/` остаётся **активной для Pull-OTA уже установленных датчиков NodeMCU**. Не удаляйте и не перемещайте `esp8266/firmware.bin` и `esp8266/version.txt`. `tools/` и `docs/` поддерживают обе платформы.
+`esp8266/` stays **active for Pull-OTA of already deployed NodeMCU sensors**. Do not delete or move `esp8266/firmware.bin`, `esp8266/firmware.bin.sig`, `esp8266/version.txt` or `esp8266/beta/`. `tools/` and `docs/` support both platforms.
 
-| Сигнал | NodeMCU / D1 Mini |
+| Signal | NodeMCU / D1 Mini |
 | :--- | :--- |
-| Выход оптопары | `D5` (`GPIO14`), активный `LOW` |
-| Портал Wi-Fi | `D6` (`GPIO12`) или `FLASH`: отпустить после 5 сек; после 15 сек — полный сброс |
-| LED | `D4` (`GPIO2`), активный `LOW` |
-| Тест без пайки (NodeMCU v3) | `D5` ↔ `G` — 8-й и 7-й сверху в правом ряду; не задевайте `3V` |
+| Optocoupler output | `D5` (`GPIO14`), active `LOW` |
+| Wi-Fi portal | `D6` (`GPIO12`) or `FLASH`: release after 5 s; after 15 s — factory reset |
+| LED | `D4` (`GPIO2`), active `LOW` |
+| No-solder test (NodeMCU v3) | `D5` ↔ `G` — 8th and 7th from the top on the right row; do not touch `3V` |
 
-- Прошивка: `tools\flash_esp.bat --cli --board esp8266 --port COM4` или веб-прошивальщик (вкладка ESP8266). Файл `esp8266/firmware.bin` → `0x0`.
+- Flashing: `tools\flash_esp.bat --cli --board esp8266 --port COM4` or the web flasher (ESP8266 tab). File `esp8266/firmware.bin` → `0x0`.
 - Arduino IDE: `esp8266@3.1.2`, `NodeMCU 1.0 (ESP-12E Module)`, `4MB (FS:1MB OTA:~1019KB)`.
-- Тест: `python tools/esp_auto_tester.py --board esp8266`.
-- Гайды: `.agents/ESP8266_*`.
+- Test: `python tools/esp_auto_tester.py --board esp8266`.
+- Guides: `.agents/ESP8266_*` (local only).
 
-Прошивки ESP32 и ESP8266 **не взаимозаменяемы**.
+ESP32 and ESP8266 firmware are **not interchangeable**.
