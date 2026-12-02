@@ -18,7 +18,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.20";
+static const char* FW_VERSION = "1.0.21";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
