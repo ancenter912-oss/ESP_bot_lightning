@@ -5,8 +5,10 @@ import functools
 import io
 import json
 import multiprocessing
+import os
 import queue
 import re
+import string
 import sys
 import tempfile
 import threading
@@ -45,18 +47,311 @@ BOARD_PROFILES = {
         "keep_offset": "0x0",
     },
 }
-BOARD_UI_LABELS = {
-    "esp32": "ESP32 (по умолчанию)",
-    "esp8266": "ESP8266 (NodeMCU / D1 Mini)",
+LANGS = {"en": "English", "uk": "Українська"}
+DEFAULT_LANG = "en"
+LANG = DEFAULT_LANG
+SETTINGS_DIR_NAME = "LightBotESPFlasher"
+STRINGS: dict[str, dict[str, str]] = {
+    "en": {
+        "board_label_esp32": "ESP32 (default)",
+        "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
+        "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. If flashing does not start, hold the BOOT button.",
+        "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
+        "esp32_boot_hint": "ESP32 tip: hold the BOOT button on the board, press Flash and release BOOT once erasing/writing starts.",
+        "fw_too_small": "Firmware file is too small ({size} bytes, at least {min_size} required)",
+        "part_bootloader": "bootloader",
+        "part_app": "application",
+        "bad_merged": "Invalid ESP32 merged image: the {part} header at 0x{offset:X} is 0x{value:02X}, expected 0xE9 (firmware.merged.bin is required)",
+        "bad_header": "Invalid {board} header (0x{value:02X}, expected 0xE9, firmware.bin is required)",
+        "no_cryptography": "The cryptography module is not installed: the firmware signature cannot be checked",
+        "no_pubkey": "The flasher has no built-in firmware signing public key",
+        "bad_signature": "Firmware signature mismatch: the file is corrupted or tampered with",
+        "no_sig_file": "missing signature file {name}",
+        "merged_unsigned_app": "the ESP32 merged image does not contain the signed application",
+        "check_version": "Checking the latest {board} version on GitHub...",
+        "downloading": "Downloading {name} v{ver}...",
+        "downloaded": "Firmware v{ver} downloaded from GitHub, signature verified ({size} bytes).",
+        "github_updating": "Files on GitHub are still updating ({error}). Retrying in 3 s...",
+        "github_failed": "Could not download from GitHub ({error}). Trying the bundled copy...",
+        "using_bundled": "Using bundled firmware v{ver} ({size} bytes). It may be older than the version on GitHub; the board updates itself over the air after boot.",
+        "no_firmware": "Could not download the firmware from GitHub, and the bundled copy {path} was not found.",
+        "esptool_exit": "esptool exited with code {code}",
+        "no_port": "No COM port selected",
+        "file_missing": "Firmware file not found: {path}",
+        "erasing": "Erasing board flash on {port} (erase-flash)...",
+        "writing": "Writing firmware to {port} ({offset}, baud={baud})...",
+        "wait_reboot": "Waiting for the board to reboot (2.5 s)...",
+        "status_skipped": "STATUS check skipped ({error}).",
+        "bad_server": "Bot address: use the form https://service-name.onrender.com without a path",
+        "bad_village": "Village name is too long (up to 47 bytes, about 23 Cyrillic letters)",
+        "setup_ok": "Setting accepted: {cmd}",
+        "setup_failed": "The board did not confirm the setting \"{cmd}\". Firmware 1.0.25 (ESP8266) or 2.0.7 (ESP32) or newer is required.",
+        "start_failed": "Could not start flashing: {error}",
+        "job_crashed": "The flashing process crashed (code {code})",
+        "version_checking": "Latest firmware: checking GitHub...",
+        "version_checking_board": "Latest {board} firmware: checking GitHub...",
+        "version_remote": "Latest {board} firmware on GitHub: v{ver}",
+        "version_offline": "Offline mode: local {board} firmware v{ver}",
+        "version_unreachable": "GitHub is unreachable for {board} (check the internet before flashing)",
+        "ports_searching": "Looking for board USB ports...",
+        "idle_banner": "Connect one or more {board} boards through a USB hub and press \"Flash all USB boards\".",
+        "guide_button": "Step-by-step guide",
+        "language": "Language",
+        "platform": "Platform",
+        "ports_box": "Boards (USB): select some or flash all",
+        "col_port": "Port",
+        "col_device": "Device",
+        "col_status": "Status",
+        "refresh": "Refresh",
+        "mode_box": "Flashing mode",
+        "keep_config": "Keep Wi-Fi and Telegram settings (do not erase flash)",
+        "auto_flash": "Automatically flash every newly connected board (pipeline)",
+        "server_caption": "Bot address (empty = Korotych bot)",
+        "village_caption": "Village (board label, optional)",
+        "beta": "Test board: receive updates from the beta channel",
+        "parallel_prefix": "Flash up to",
+        "parallel_suffix": "boards at once",
+        "flash_all": "Flash all USB boards",
+        "flash_selected": "Flash selected",
+        "log_box": "Flashing log",
+        "guide_title": "Step-by-step flashing guide",
+        "disconnected": "(disconnected)",
+        "ports_found": "USB boards found: {count} ({ports})",
+        "ports_other": "COM ports present, but none looks like CH340/CP2102/CH9102",
+        "ports_none": "Connect {board} boards over USB (CH340/CP2102/CH9102 driver)...",
+        "no_free_ports": "No free COM ports found. Connect the {board} over USB and try again.",
+        "status_queued": "Queued",
+        "status_flashing": "Flashing...",
+        "status_error": "Error: {error}",
+        "flashing_banner": "Flashing {board} on {count} board(s): {ports}. Do not unplug USB.",
+        "batch_start_log": "=== Flashing {name} on {ports} (erase_all={erase}, up to {limit} in parallel) ===",
+        "log_started": "started",
+        "log_success": "=== SUCCESS ===",
+        "log_error": "=== ERROR: {error} ===",
+        "unknown_error": "unknown error",
+        "still_flashing": " Still flashing: {ports}.",
+        "done_keep": "Wi-Fi settings kept.",
+        "done_clean": "Connect a phone to the \"Korotych-Light-Setup\" Wi-Fi and approve the sensors in the bot.",
+        "done_banner": "DONE! v{ver} ({src}) flashed to {count} board(s): {tail}{busy}",
+        "partial_banner": "Succeeded: {ok}, failed: {bad} ({ports}). See the log for details.{busy}",
+        "summary_log": "=== Total: OK {ok}/{total} ===",
+        "lang_busy": "Wait until flashing finishes before switching the language.",
+        "cli_platform": "[INFO] Platform: {name}",
+        "cli_no_ports": "[ERROR] No COM ports found. Connect the {board} board over USB.",
+        "cli_no_usb": "[ERROR] No USB boards (CH340/CP2102/CH9102) found.",
+        "cli_found": "[INFO] USB boards found: {count} ({ports})",
+        "cli_selected": "[INFO] Selected port: {port} ({desc})",
+        "cli_summary": "=== Summary (v{ver}, {src}) ===",
+        "no_result": "no result",
+        "cli_ok_responded": "[OK] {port}: board answered fw={fw} id={sensor_id}",
+        "cli_ok_flashed": "[OK] {port}: flashed (a new board opens the Korotych-Light-Setup Wi-Fi)",
+        "cli_total": "[INFO] Succeeded {ok}/{total}",
+    },
+    "uk": {
+        "board_label_esp32": "ESP32 (за замовчуванням)",
+        "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
+        "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. Якщо прошивка не стартує, утримуйте кнопку BOOT.",
+        "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
+        "esp32_boot_hint": "Підказка для ESP32: затисніть кнопку BOOT на платі, натисніть «Прошити» і відпустіть BOOT після початку стирання/запису.",
+        "fw_too_small": "Файл прошивки замалий ({size} байт, потрібно щонайменше {min_size})",
+        "part_bootloader": "завантажувача",
+        "part_app": "застосунку",
+        "bad_merged": "Некоректний об'єднаний образ ESP32: заголовок {part} за адресою 0x{offset:X} дорівнює 0x{value:02X}, очікується 0xE9 (потрібен файл firmware.merged.bin)",
+        "bad_header": "Некоректний заголовок {board} (0x{value:02X}, очікується 0xE9, потрібен файл firmware.bin)",
+        "no_cryptography": "Не встановлено модуль cryptography: перевірити підпис прошивки неможливо",
+        "no_pubkey": "У прошивальник не вбудовано публічний ключ підпису прошивок",
+        "bad_signature": "Підпис прошивки не збігся: файл пошкоджено або підроблено",
+        "no_sig_file": "немає файлу підпису {name}",
+        "merged_unsigned_app": "об'єднаний образ ESP32 не містить підписаного застосунку",
+        "check_version": "Перевірка актуальної версії {board} на GitHub...",
+        "downloading": "Завантаження {name} v{ver}...",
+        "downloaded": "Прошивку v{ver} завантажено з GitHub, підпис перевірено ({size} байт).",
+        "github_updating": "Файли на GitHub ще оновлюються ({error}). Повтор через 3 с...",
+        "github_failed": "Не вдалося завантажити з GitHub ({error}). Пробуємо вбудовану копію...",
+        "using_bundled": "Використовується вбудована прошивка v{ver} ({size} байт). Вона може бути старішою за версію на GitHub; після запуску плата сама оновиться по повітрю.",
+        "no_firmware": "Не вдалося завантажити прошивку з GitHub, а вбудовану копію {path} не знайдено.",
+        "esptool_exit": "esptool завершився з кодом {code}",
+        "no_port": "Не вибрано COM-порт",
+        "file_missing": "Файл прошивки не знайдено: {path}",
+        "erasing": "Очищення пам'яті плати на {port} (erase-flash)...",
+        "writing": "Запис прошивки на {port} ({offset}, baud={baud})...",
+        "wait_reboot": "Очікування перезавантаження плати (2,5 с)...",
+        "status_skipped": "Перевірку STATUS пропущено ({error}).",
+        "bad_server": "Адреса бота: потрібен вигляд https://назва-сервісу.onrender.com без шляху",
+        "bad_village": "Назва селища задовга (до 47 байт, приблизно 23 літери кирилицею)",
+        "setup_ok": "Налаштування прийнято: {cmd}",
+        "setup_failed": "Плата не підтвердила налаштування «{cmd}». Потрібна прошивка 1.0.25 (ESP8266) або 2.0.7 (ESP32) чи новіша.",
+        "start_failed": "Не вдалося запустити прошивку: {error}",
+        "job_crashed": "Процес прошивки аварійно завершився (код {code})",
+        "version_checking": "Актуальна прошивка: перевірка GitHub...",
+        "version_checking_board": "Актуальна прошивка {board}: перевірка GitHub...",
+        "version_remote": "Актуальна прошивка {board} на GitHub: v{ver}",
+        "version_offline": "Офлайн-режим: локальна прошивка {board} v{ver}",
+        "version_unreachable": "GitHub недоступний для {board} (перевірте інтернет перед прошивкою)",
+        "ports_searching": "Пошук USB-портів плат...",
+        "idle_banner": "Підключіть одну або кілька плат {board} через USB-хаб і натисніть «Прошити всі USB-плати».",
+        "guide_button": "Покрокова інструкція",
+        "language": "Мова",
+        "platform": "Платформа",
+        "ports_box": "Плати (USB): виділіть потрібні або прошийте всі",
+        "col_port": "Порт",
+        "col_device": "Пристрій",
+        "col_status": "Статус",
+        "refresh": "Оновити",
+        "mode_box": "Режим прошивки",
+        "keep_config": "Зберегти налаштування Wi-Fi і Telegram (не стирати пам'ять)",
+        "auto_flash": "Автоматично прошивати кожну нову підключену плату (конвеєр)",
+        "server_caption": "Адреса бота (порожньо = бот Коротича)",
+        "village_caption": "Селище (мітка плати, за бажанням)",
+        "beta": "Тестова плата: отримувати оновлення з каналу beta",
+        "parallel_prefix": "Одночасно прошивати до",
+        "parallel_suffix": "плат",
+        "flash_all": "Прошити всі USB-плати",
+        "flash_selected": "Прошити виділені",
+        "log_box": "Журнал прошивки",
+        "guide_title": "Покрокова інструкція з прошивки",
+        "disconnected": "(від'єднано)",
+        "ports_found": "Знайдено USB-плат: {count} ({ports})",
+        "ports_other": "Є COM-порти, але жоден не схожий на CH340/CP2102/CH9102",
+        "ports_none": "Підключіть плати {board} по USB (драйвер CH340/CP2102/CH9102)...",
+        "no_free_ports": "Вільних COM-портів не знайдено. Підключіть {board} по USB і спробуйте знову.",
+        "status_queued": "У черзі",
+        "status_flashing": "Прошивка...",
+        "status_error": "Помилка: {error}",
+        "flashing_banner": "Триває прошивка {board} на {count} плат(і/ах): {ports}. Не від'єднуйте USB.",
+        "batch_start_log": "=== Старт прошивки {name} на {ports} (erase_all={erase}, паралельно до {limit}) ===",
+        "log_started": "старт",
+        "log_success": "=== УСПІШНО ===",
+        "log_error": "=== ПОМИЛКА: {error} ===",
+        "unknown_error": "невідома помилка",
+        "still_flashing": " Ще прошиваються: {ports}.",
+        "done_keep": "налаштування Wi-Fi збережено.",
+        "done_clean": "Підключіться з телефона до Wi-Fi «Korotych-Light-Setup» і схваліть датчики в боті.",
+        "done_banner": "ГОТОВО! v{ver} ({src}) прошито на {count} плат(и): {tail}{busy}",
+        "partial_banner": "Успішно: {ok}, помилки: {bad} ({ports}). Подробиці в журналі.{busy}",
+        "summary_log": "=== Підсумок: OK {ok}/{total} ===",
+        "lang_busy": "Дочекайтеся завершення прошивки, щоб змінити мову.",
+        "cli_platform": "[INFO] Платформа: {name}",
+        "cli_no_ports": "[ERROR] COM-порти не знайдено. Підключіть плату {board} по USB.",
+        "cli_no_usb": "[ERROR] USB-плати (CH340/CP2102/CH9102) не знайдено.",
+        "cli_found": "[INFO] Знайдено USB-плат: {count} ({ports})",
+        "cli_selected": "[INFO] Вибрано порт: {port} ({desc})",
+        "cli_summary": "=== Підсумок (v{ver}, {src}) ===",
+        "no_result": "немає результату",
+        "cli_ok_responded": "[OK] {port}: плата відповіла fw={fw} id={sensor_id}",
+        "cli_ok_flashed": "[OK] {port}: прошито (нова плата відкриє Wi-Fi Korotych-Light-Setup)",
+        "cli_total": "[INFO] Успішно {ok}/{total}",
+    },
 }
-BOARD_UI_HINTS = {
-    "esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. Если прошивка не стартует — удерживайте кнопку BOOT.",
-    "esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
+FLASH_GUIDE_STEPS: dict[str, tuple[tuple[str, str], ...]] = {
+    "en": (
+        ("Prepare the cable and the computer",
+         "Use a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 or CP210x driver. Close the serial monitor, Arduino IDE and other programs that hold the COM port."),
+        ("Choose the board",
+         "ESP8266: LoLin NodeMCU v3 or Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). The platform is selected with the buttons at the top of the window."),
+        ("Choose the flashing mode",
+         "A new or unknown board: leave \"Keep settings\" unchecked, the flash will be erased. A board already working on your network: check \"Keep Wi-Fi and Telegram settings\" so Wi-Fi and the sensor's personal key stay."),
+        ("Connect the board and press Flash",
+         "The board appears in the port list. Press \"Flash all USB boards\" or select one and press \"Flash selected\". ESP32: if it is stuck at Connecting, hold the BOOT button and release it once writing starts."),
+        ("Wait until it finishes",
+         "Do not unplug the cable until the status shows done and the firmware version appears in the log. It usually takes less than a minute."),
+        ("First run: board Wi-Fi",
+         "A new board opens the Korotych-Light-Setup access point. Connect to it from a phone (ESP8266 initial password: adminadmin), set your own setup password, choose your home Wi-Fi, enter its password and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value."),
+        ("Connecting to the bot",
+         "The sensor requests a connection to the shared bot by itself. The admin receives \"New sensor requests connection\" and has to press \"Approve\"."),
+        ("If the sensor does not come online",
+         "After a clean flash the sensor has a new personal key. If the bot does not accept it, open Admin, Sensors in the bot and press the 🔑 button next to that sensor (reset personal key), then reboot the board."),
+        ("Check that it works",
+         "In the bot: Admin, Sensors. The sensor must be online. No-solder check: on ESP8266 short D5 and G, on ESP32 short D13 and GND; the bot shows \"power on\"."),
+        ("Over-the-air updates from now on",
+         "New versions install themselves (OTA), the firmware is signed. A cable is needed only if auto-update fails or the board was reset."),
+    ),
+    "uk": (
+        ("Підготуйте кабель і комп'ютер",
+         "Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата не видна як COM-порт, встановіть драйвер CH340 або CP210x. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт."),
+        ("Виберіть плату",
+         "ESP8266: LoLin NodeMCU v3 або Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). Платформа вибирається кнопками вгорі вікна."),
+        ("Виберіть режим прошивки",
+         "Нова або «чужа» плата: залиште галочку «Зберегти налаштування» вимкненою, пам'ять буде очищено. Плата вже працює в мережі: увімкніть «Зберегти налаштування Wi-Fi і Telegram», тоді Wi-Fi і особистий ключ датчика залишаться."),
+        ("Підключіть плату і натисніть «Прошити»",
+         "Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або виділіть потрібну і натисніть «Прошити виділені». ESP32: якщо зависло на Connecting, затисніть кнопку BOOT і відпустіть після початку запису."),
+        ("Дочекайтеся завершення",
+         "Не від'єднуйте кабель, поки статус не стане «готово» і в журналі не з'явиться версія прошивки. Зазвичай це менше хвилини."),
+        ("Перший запуск: Wi-Fi плати",
+         "Нова плата відкриє точку доступу Korotych-Light-Setup. Підключіться до неї з телефона (перший пароль ESP8266: adminadmin), задайте свій пароль налаштування, виберіть домашній Wi-Fi, введіть пароль і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення."),
+        ("Підключення до бота",
+         "Датчик сам запросить підключення до спільного бота. Адміністратор отримає повідомлення «Новий датчик просить підключення» і має натиснути «Схвалити»."),
+        ("Якщо датчик не з'явився онлайн",
+         "Після чистої прошивки у датчика новий особистий ключ. Якщо бот його не приймає, у боті відкрийте Адмінка, Датчики і натисніть кнопку 🔑 біля цього датчика (скидання особистого ключа), потім перезавантажте плату."),
+        ("Перевірте роботу",
+         "У боті: Адмінка, Датчики. Датчик має бути онлайн. Перевірка без паяння: на ESP8266 замкніть D5 і G, на ESP32 замкніть D13 і GND, у боті з'явиться «світло є»."),
+        ("Далі оновлення по повітрю",
+         "Нові версії встановлюються самі (OTA), прошивка підписана. Кабель потрібен лише якщо автооновлення не проходить або плату скинуто."),
+    ),
 }
-ESP32_BOOT_HINT = (
-    "Подсказка для ESP32: зажмите кнопку BOOT на плате, нажмите «Прошить» "
-    "и отпустите BOOT после начала стирания/записи."
-)
+
+
+def tr(key: str, **kwargs) -> str:
+    text = STRINGS.get(LANG, STRINGS[DEFAULT_LANG]).get(key) or STRINGS[DEFAULT_LANG][key]
+    return text.format(**kwargs) if kwargs else text
+
+
+def set_lang(lang: str) -> None:
+    global LANG
+    LANG = lang if lang in LANGS else DEFAULT_LANG
+
+
+def detect_system_lang() -> str:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
+            if primary in (0x22, 0x19):
+                return "uk"
+        except Exception:
+            pass
+    try:
+        import locale
+
+        name = (locale.getlocale()[0] or "").lower()
+    except Exception:
+        name = ""
+    if name.startswith(("uk", "ru", "ukrainian", "russian")):
+        return "uk"
+    return DEFAULT_LANG
+
+
+def _settings_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / SETTINGS_DIR_NAME / "settings.json"
+
+
+def load_saved_lang() -> str:
+    try:
+        lang = json.loads(_settings_path().read_text(encoding="utf-8")).get("lang", "")
+    except Exception:
+        return ""
+    return lang if lang in LANGS else ""
+
+
+def save_lang(lang: str) -> None:
+    try:
+        path = _settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"lang": lang}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def board_ui_label(board: str) -> str:
+    return tr(f"board_label_{board}")
+
+
+def board_ui_hint(board: str) -> str:
+    return tr(f"board_hint_{board}")
+
+
 USB_UART_HINTS = (
     "ch340",
     "ch341",
@@ -91,33 +386,12 @@ ZQIDAQAB
 ALLOW_UNSIGNED = False
 SIGNATURE_NAME = "firmware.bin.sig"
 APP_BIN_NAME = "firmware.bin"
-FLASH_GUIDE_STEPS = (
-    ('Подготовьте кабель и компьютер',
-     'Нужен USB-кабель, который передаёт данные (не только зарядку). Если плата не видна как COM-порт, установите драйвер CH340 или CP210x. Закройте монитор порта, Arduino IDE и другие программы, которые держат COM-порт.'),
-    ('Выберите плату',
-     'ESP8266 — LoLin NodeMCU v3 или Wemos D1 Mini. ESP32 — DOIT DevKit V1 (30 pin). Платформа выбирается кнопками вверху окна.'),
-    ('Выберите режим прошивки',
-     'Новая или «чужая» плата: оставьте галочку «Сохранить настройки» выключенной, память будет очищена. Плата уже работает в сети: включите «Сохранить настройки Wi-Fi и Telegram», тогда Wi-Fi и личный ключ датчика останутся.'),
-    ('Подключите плату и нажмите «Прошить»',
-     'Плата появится в списке портов. Нажмите «Прошить все USB-платы» или выделите нужную и нажмите «Прошить выделенные». ESP32: если застряло на Connecting, зажмите кнопку BOOT и отпустите после начала записи.'),
-    ('Дождитесь окончания',
-     'Не отключайте кабель, пока статус не станет «готово» и в журнале не появится версия прошивки. Обычно это меньше минуты.'),
-    ('Первый запуск: Wi-Fi платы',
-     'Новая плата откроет точку доступа Korotych-Light-Setup. Подключитесь к ней с телефона, выберите домашний Wi-Fi, введите пароль и название точки (например, улица). Поля токенов оставьте пустыми: пустое поле значит «не менять», символ «-» удаляет значение.'),
-    ('Подключение к боту',
-     'Датчик сам запросит подключение к общему боту. Администратор получит сообщение «Новый датчик просит подключение» и должен нажать «Одобрить».'),
-    ('Если датчик не появился онлайн',
-     'После чистой прошивки у датчика новый личный ключ. Если бот его не принимает, в боте откройте Админка, Датчики и нажмите кнопку 🔑 у этого датчика (сброс личного ключа), затем перезагрузите плату.'),
-    ('Проверьте работу',
-     'В боте: Админка, Датчики. Датчик должен быть онлайн. Проверка без пайки: ESP8266 замкните D5 и G, ESP32 замкните D13 и GND, в боте появится «свет есть».'),
-    ('Дальше обновления по воздуху',
-     'Новые версии устанавливаются сами (OTA), прошивка подписана. Кабель нужен только если автообновление не проходит или плата сброшена.'),
-)
 JOB_EXIT_GRACE_SEC = 1.0
 
 
 def guide_text() -> str:
-    return "\n".join(f"{i}. {title}\n   {body}" for i, (title, body) in enumerate(FLASH_GUIDE_STEPS, 1))
+    steps = FLASH_GUIDE_STEPS.get(LANG, FLASH_GUIDE_STEPS[DEFAULT_LANG])
+    return "\n".join(f"{i}. {title}\n   {body}" for i, (title, body) in enumerate(steps, 1))
 
 
 def _emit(log_cb: Optional[Callable[[str], None]], msg: str) -> None:
@@ -198,18 +472,13 @@ def _validate_firmware_bytes(data: bytes, board: str, keep_config: bool) -> None
     is_merged = board == "esp32" and not keep_config
     min_size = MIN_FIRMWARE_BYTES + (ESP32_APP_OFFSET if is_merged else 0)
     if len(data) < min_size:
-        raise ValueError(f"Файл прошивки слишком мал ({len(data)} байт, нужно не меньше {min_size})")
+        raise ValueError(tr("fw_too_small", size=len(data), min_size=min_size))
     if is_merged:
-        for offset, part in ((ESP32_BOOTLOADER_OFFSET, "загрузчика"), (ESP32_APP_OFFSET, "приложения")):
+        for offset, part in ((ESP32_BOOTLOADER_OFFSET, "part_bootloader"), (ESP32_APP_OFFSET, "part_app")):
             if data[offset] != ESP_IMAGE_MAGIC:
-                raise ValueError(
-                    f"Некорректный объединённый образ ESP32: заголовок {part} по адресу 0x{offset:X} "
-                    f"равен 0x{data[offset]:02X}, ожидается 0xE9 (нужен файл firmware.merged.bin)"
-                )
+                raise ValueError(tr("bad_merged", part=tr(part), offset=offset, value=data[offset]))
     elif data[0] != ESP_IMAGE_MAGIC:
-        raise ValueError(
-            f"Некорректный заголовок {board.upper()} (0x{data[0]:02X}, ожидается 0xE9, нужен файл firmware.bin)"
-        )
+        raise ValueError(tr("bad_header", board=board.upper(), value=data[0]))
 
 
 def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
@@ -250,15 +519,15 @@ def verify_firmware_signature(app: bytes, version: str, signature: bytes, pem: O
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import padding
     except ImportError as exc:
-        raise ValueError("Не установлен модуль cryptography: подпись прошивки проверить нельзя") from exc
+        raise ValueError(tr("no_cryptography")) from exc
     key_pem = (pem or OTA_PUBLIC_KEY_PEM).strip()
     if not key_pem:
-        raise ValueError("В установщик не встроен публичный ключ подписи прошивок")
+        raise ValueError(tr("no_pubkey"))
     public_key = serialization.load_pem_public_key(key_pem.encode("utf-8"))
     try:
         public_key.verify(signature, f"{version}\n".encode("utf-8") + app, padding.PKCS1v15(), hashes.SHA256())
     except InvalidSignature as exc:
-        raise ValueError("Подпись прошивки не совпала: файл повреждён или подделан") from exc
+        raise ValueError(tr("bad_signature")) from exc
 
 
 def _verify_image_set(
@@ -268,10 +537,10 @@ def _verify_image_set(
     if ALLOW_UNSIGNED:
         return
     if not signature:
-        raise ValueError(f"нет файла подписи {SIGNATURE_NAME}")
+        raise ValueError(tr("no_sig_file", name=SIGNATURE_NAME))
     verify_firmware_signature(app, version, signature)
     if board == "esp32" and not keep_config and data[ESP32_APP_OFFSET:ESP32_APP_OFFSET + len(app)] != app:
-        raise ValueError("объединённый образ ESP32 не содержит подписанное приложение")
+        raise ValueError(tr("merged_unsigned_app"))
 
 
 def fetch_latest_firmware(
@@ -288,10 +557,10 @@ def fetch_latest_firmware(
 
     for attempt in (1, 2):
         try:
-            _emit(log_cb, f"Проверка актуальной версии {board.upper()} на GitHub...")
+            _emit(log_cb, tr("check_version", board=board.upper()))
             raw_base = resolve_raw_base(board)
             ver = fetch_remote_version(board, timeout=10.0, base=raw_base)
-            _emit(log_cb, f"Скачивание {bin_name} v{ver}...")
+            _emit(log_cb, tr("downloading", name=bin_name, ver=ver))
             data = _download_bytes(f"{raw_base}/{bin_name}", timeout=60.0)
             app = _download_bytes(f"{raw_base}/{APP_BIN_NAME}", timeout=60.0) if is_merged else data
             try:
@@ -300,14 +569,14 @@ def fetch_latest_firmware(
                 signature = b""
             _verify_image_set(data, app, ver, signature, board, keep_config)
             target_bin.write_bytes(data)
-            _emit(log_cb, f"Прошивка v{ver} загружена с GitHub, подпись проверена ({len(data)} байт).")
+            _emit(log_cb, tr("downloaded", ver=ver, size=len(data)))
             return target_bin, ver, "GitHub"
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             if attempt == 1 and isinstance(exc, ValueError):
-                _emit(log_cb, f"Файлы на GitHub ещё обновляются ({exc}). Повтор через 3 с...")
+                _emit(log_cb, tr("github_updating", error=exc))
                 time.sleep(3.0)
                 continue
-            _emit(log_cb, f"Не удалось загрузить с GitHub ({exc}). Пробуем встроенную копию...")
+            _emit(log_cb, tr("github_failed", error=exc))
             break
 
     fallback_dir = local_fallback_dir if local_fallback_dir is not None else get_local_fallback_dir(board, keep_config)
@@ -324,17 +593,10 @@ def fetch_latest_firmware(
                 ver = local_ver_file.read_text(encoding="utf-8", errors="replace").strip() or "local"
             _verify_image_set(data, app, ver, signature, board, keep_config)
             target_bin.write_bytes(data)
-            _emit(
-                log_cb,
-                f"Используется встроенная прошивка v{ver} ({len(data)} байт). Она может быть старше версии на GitHub; "
-                "после запуска плата сама обновится по воздуху.",
-            )
+            _emit(log_cb, tr("using_bundled", ver=ver, size=len(data)))
             return target_bin, ver, "Local"
 
-    raise RuntimeError(
-        f"Не удалось скачать прошивку с GitHub, и встроенная копия "
-        f"{BOARD_PROFILES[board]['local_dir']}/{bin_name} не найдена."
-    )
+    raise RuntimeError(tr("no_firmware", path=f"{BOARD_PROFILES[board]['local_dir']}/{bin_name}"))
 
 
 class _LineCaptureStream(io.TextIOBase):
@@ -382,7 +644,7 @@ def run_esptool_args(args: list[str], log_cb: Optional[Callable[[str], None]] = 
         except SystemExit as exc:
             code = exc.code
             if code not in (0, None):
-                raise RuntimeError(f"esptool завершился с кодом {code}") from exc
+                raise RuntimeError(tr("esptool_exit", code=code)) from exc
     finally:
         capture.flush()
         sys.stdout = old_stdout
@@ -398,24 +660,24 @@ def flash_firmware(
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> None:
     if not port:
-        raise ValueError("Не выбран COM-порт")
+        raise ValueError(tr("no_port"))
     if not bin_path.is_file():
-        raise FileNotFoundError(f"Файл прошивки не найден: {bin_path}")
+        raise FileNotFoundError(tr("file_missing", path=bin_path))
 
     base_args = ["--chip", BOARD_PROFILES[board]["chip"], "--port", port, "--baud", str(baud)]
     offset = firmware_offset(board, keep_config)
 
     try:
         if not keep_config:
-            _emit(log_cb, f"Очистка памяти платы на {port} (erase-flash)...")
+            _emit(log_cb, tr("erasing", port=port))
             run_esptool_args(base_args + ["erase-flash"], log_cb=log_cb)
 
-        _emit(log_cb, f"Запись прошивки на {port} ({offset}, baud={baud})...")
+        _emit(log_cb, tr("writing", port=port, offset=offset, baud=baud))
         run_esptool_args(base_args + ["write-flash", "-z", offset, str(bin_path)], log_cb=log_cb)
     except Exception as exc:
         if board != "esp32":
             raise
-        raise RuntimeError(f"{exc}\n{ESP32_BOOT_HINT}") from exc
+        raise RuntimeError(f"{exc}\n{tr('esp32_boot_hint')}") from exc
 
 
 def verify_boot_status(
@@ -423,7 +685,7 @@ def verify_boot_status(
     timeout_sec: float = 10.0,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    _emit(log_cb, "Ожидание перезагрузки платы (2.5 с)...")
+    _emit(log_cb, tr("wait_reboot"))
     time.sleep(2.5)
     raw_chunks: list[str] = []
     fw_version = ""
@@ -458,7 +720,7 @@ def verify_boot_status(
                 if responded:
                     break
     except (serial.SerialException, OSError) as exc:
-        _emit(log_cb, f"Проверка STATUS пропущена ({exc}).")
+        _emit(log_cb, tr("status_skipped", error=exc))
     finally:
         if ser.is_open:
             ser.close()
@@ -477,11 +739,11 @@ def build_setup_commands(server: str = "", village: str = "", channel: str = "")
     village = (village or "").strip()
     if server:
         if len(server) > 95 or not re.fullmatch(r"https://[A-Za-z0-9.:-]{4,}", server):
-            raise ValueError("Адрес бота: нужен вид https://имя-сервиса.onrender.com без пути")
+            raise ValueError(tr("bad_server"))
         commands.append(f"SERVER {server}")
     if village:
         if len(village.encode("utf-8")) > 47 or not village.isprintable():
-            raise ValueError("Название посёлка слишком длинное (до 23 русских букв)")
+            raise ValueError(tr("bad_village"))
         commands.append(f"VILLAGE {village}")
     if channel:
         commands.append(f"CHANNEL {channel}")
@@ -515,20 +777,21 @@ def provision_board(
             received = (received + ser.read(4096))[-8192:]
             expected = f"[CFG] OK {pending[0]}".encode("utf-8")
             if expected + b"\r" in received or expected + b"\n" in received:
-                _emit(log_cb, f"Настройка принята: {pending.pop(0)}")
+                _emit(log_cb, tr("setup_ok", cmd=pending.pop(0)))
                 received = b""
     finally:
         if ser.is_open:
             ser.close()
     if pending:
-        raise RuntimeError(
-            f"Плата не подтвердила настройку «{pending[0]}». Нужна прошивка 1.0.25 (ESP8266) или 2.0.7 (ESP32) и новее."
-        )
+        raise RuntimeError(tr("setup_failed", cmd=pending[0]))
 
 
 def _flash_job_worker(
-    port: str, bin_path: str, board: str, keep_config: bool, baud: int, events, setup: tuple = ()
+    port: str, bin_path: str, board: str, keep_config: bool, baud: int, events, setup: tuple = (),
+    lang: str = DEFAULT_LANG,
 ) -> None:
+    set_lang(lang)
+
     def log(msg: str) -> None:
         events.put(("log", port, msg))
 
@@ -548,7 +811,7 @@ def _start_process_job(
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=_flash_job_worker,
-        args=(port, str(bin_path), board, keep_config, baud, events, setup),
+        args=(port, str(bin_path), board, keep_config, baud, events, setup, LANG),
         daemon=True,
     )
     proc.start()
@@ -598,7 +861,7 @@ def flash_many(
             try:
                 running[port] = starter(port, bin_path, board, keep_config, baud, events)
             except Exception as exc:
-                results[port] = {"ok": False, "error": f"Не удалось запустить прошивку: {exc}", "status": {}}
+                results[port] = {"ok": False, "error": tr("start_failed", error=exc), "status": {}}
                 notify(("done", port, False, results[port]["error"], {}))
         if not running:
             continue
@@ -612,7 +875,7 @@ def flash_many(
                 first_dead = dead_since.setdefault(port, now)
                 if now - first_dead >= JOB_EXIT_GRACE_SEC:
                     code = getattr(job, "exitcode", None)
-                    finish(port, False, f"Процесс прошивки завершился аварийно (код {code})", {})
+                    finish(port, False, tr("job_crashed", code=code), {})
             continue
         kind, port = ev[0], ev[1]
         if kind == "log":
@@ -642,9 +905,10 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self._initial_scan_done = False
 
             self.board_var = tk.StringVar(value=initial_board)
-            self.board_hint_var = tk.StringVar(value=BOARD_UI_HINTS[initial_board])
-            self.version_var = tk.StringVar(value="Актуальная прошивка: проверка GitHub...")
-            self.port_status_var = tk.StringVar(value="Поиск USB-портов плат...")
+            self.board_hint_var = tk.StringVar(value=board_ui_hint(initial_board))
+            self.version_var = tk.StringVar(value=tr("version_checking"))
+            self.port_status_var = tk.StringVar(value=tr("ports_searching"))
+            self.lang_var = tk.StringVar(value=LANGS[LANG])
             self.keep_config_var = tk.BooleanVar(value=False)
             self.auto_flash_var = tk.BooleanVar(value=False)
             self.server_var = tk.StringVar(value="")
@@ -654,33 +918,44 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.banner_var = tk.StringVar(value=self._idle_banner_text())
 
             self._build_ui()
+            self._fit_height()
             self._start_version_check()
             self._poll_queue()
             self._poll_ports()
 
+        def _fit_height(self) -> None:
+            self.update_idletasks()
+            height = min(max(760, self.winfo_reqheight()), self.winfo_screenheight() - 120)
+            self.geometry(f"{max(760, self.winfo_width())}x{height}")
+
         def _idle_banner_text(self) -> str:
-            return (
-                f"Подключите одну или несколько плат {self.board_var.get().upper()} через USB-хаб "
-                "и нажмите «Прошить все USB-платы»."
-            )
+            return tr("idle_banner", board=self.board_var.get().upper())
 
         def _build_ui(self) -> None:
             pad = {"padx": 14, "pady": 6}
             top = ttk.Frame(self)
             top.pack(fill="x", **pad)
-            ttk.Label(top, text="LightBotESPFlasher", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+            title_row = ttk.Frame(top)
+            title_row.pack(fill="x")
+            ttk.Label(title_row, text="LightBotESPFlasher", font=("Segoe UI", 14, "bold")).pack(side="left")
+            self.lang_combo = ttk.Combobox(
+                title_row, textvariable=self.lang_var, values=list(LANGS.values()), state="readonly", width=12
+            )
+            self.lang_combo.pack(side="right")
+            self.lang_combo.bind("<<ComboboxSelected>>", self._on_lang_change)
+            ttk.Label(title_row, text=tr("language")).pack(side="right", padx=(0, 6))
             ttk.Label(top, textvariable=self.version_var, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
-            ttk.Button(top, text="Пошаговая инструкция", command=self._show_guide).pack(anchor="e")
+            ttk.Button(top, text=tr("guide_button"), command=self._show_guide).pack(anchor="e")
 
-            board_box = ttk.LabelFrame(self, text="Платформа")
+            board_box = ttk.LabelFrame(self, text=tr("platform"))
             board_box.pack(fill="x", **pad)
             board_row = ttk.Frame(board_box)
             board_row.pack(fill="x", padx=10, pady=(6, 2))
             self.board_buttons = []
-            for key, label in BOARD_UI_LABELS.items():
+            for key in BOARD_PROFILES:
                 btn = ttk.Radiobutton(
                     board_row,
-                    text=label,
+                    text=board_ui_label(key),
                     value=key,
                     variable=self.board_var,
                     command=self._on_board_change,
@@ -691,16 +966,16 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 anchor="w", padx=10, pady=(0, 6)
             )
 
-            port_box = ttk.LabelFrame(self, text="Платы (USB) — выделите нужные или прошейте все")
+            port_box = ttk.LabelFrame(self, text=tr("ports_box"))
             port_box.pack(fill="x", **pad)
             tree_row = ttk.Frame(port_box)
             tree_row.pack(fill="x", padx=10, pady=(8, 4))
             self.port_tree = ttk.Treeview(
                 tree_row, columns=("port", "desc", "status"), show="headings", height=6, selectmode="extended"
             )
-            self.port_tree.heading("port", text="Порт")
-            self.port_tree.heading("desc", text="Устройство")
-            self.port_tree.heading("status", text="Статус")
+            self.port_tree.heading("port", text=tr("col_port"))
+            self.port_tree.heading("desc", text=tr("col_device"))
+            self.port_tree.heading("status", text=tr("col_status"))
             self.port_tree.column("port", width=80, stretch=False)
             self.port_tree.column("desc", width=300)
             self.port_tree.column("status", width=240)
@@ -716,48 +991,47 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             info_row.pack(fill="x", padx=10, pady=(0, 8))
             self.port_status_lbl = ttk.Label(info_row, textvariable=self.port_status_var, font=("Segoe UI", 9))
             self.port_status_lbl.pack(side="left")
-            ttk.Button(info_row, text="Обновить", command=self._refresh_ports_once).pack(side="right")
+            ttk.Button(info_row, text=tr("refresh"), command=self._refresh_ports_once).pack(side="right")
 
-            opts = ttk.LabelFrame(self, text="Режим прошивки")
+            opts = ttk.LabelFrame(self, text=tr("mode_box"))
             opts.pack(fill="x", **pad)
             self.keep_config_chk = ttk.Checkbutton(
                 opts,
-                text="Сохранить настройки Wi-Fi и Telegram (не стирать память)",
+                text=tr("keep_config"),
                 variable=self.keep_config_var,
                 command=self._start_version_check,
             )
             self.keep_config_chk.pack(anchor="w", padx=10, pady=(6, 2))
             ttk.Checkbutton(
                 opts,
-                text="Автоматически прошивать каждую новую подключённую плату (конвейер)",
+                text=tr("auto_flash"),
                 variable=self.auto_flash_var,
             ).pack(anchor="w", padx=10, pady=(2, 2))
-            for caption, variable in (
-                ("Адрес бота (пусто = бот Коротича)", self.server_var),
-                ("Посёлок (метка платы, по желанию)", self.village_var),
-            ):
+            fields = ((tr("server_caption"), self.server_var), (tr("village_caption"), self.village_var))
+            caption_width = max(len(caption) for caption, _ in fields) + 2
+            for caption, variable in fields:
                 field_row = ttk.Frame(opts)
                 field_row.pack(fill="x", padx=10, pady=(2, 2))
-                ttk.Label(field_row, text=caption, width=36).pack(side="left")
+                ttk.Label(field_row, text=caption, width=caption_width).pack(side="left")
                 ttk.Entry(field_row, textvariable=variable).pack(side="left", fill="x", expand=True)
             ttk.Checkbutton(
                 opts,
-                text="Тестовая плата: получать обновления из канала beta",
+                text=tr("beta"),
                 variable=self.beta_var,
             ).pack(anchor="w", padx=10, pady=(2, 2))
             par_row = ttk.Frame(opts)
             par_row.pack(anchor="w", padx=10, pady=(2, 8))
-            ttk.Label(par_row, text="Одновременно прошивать до").pack(side="left")
+            ttk.Label(par_row, text=tr("parallel_prefix")).pack(side="left")
             ttk.Spinbox(par_row, from_=1, to=32, width=4, textvariable=self.max_parallel_var).pack(
                 side="left", padx=6
             )
-            ttk.Label(par_row, text="плат").pack(side="left")
+            ttk.Label(par_row, text=tr("parallel_suffix")).pack(side="left")
 
             act = ttk.Frame(self)
             act.pack(fill="x", **pad)
-            self.flash_all_btn = ttk.Button(act, text="Прошить все USB-платы", command=self._on_flash_all_click)
+            self.flash_all_btn = ttk.Button(act, text=tr("flash_all"), command=self._on_flash_all_click)
             self.flash_all_btn.pack(side="left", fill="x", expand=True, ipady=8)
-            self.flash_sel_btn = ttk.Button(act, text="Прошить выделенные", command=self._on_flash_selected_click)
+            self.flash_sel_btn = ttk.Button(act, text=tr("flash_selected"), command=self._on_flash_selected_click)
             self.flash_sel_btn.pack(side="left", fill="x", expand=True, ipady=8, padx=(8, 0))
             prog = ttk.Frame(self)
             prog.pack(fill="x", padx=14)
@@ -778,7 +1052,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             )
             self.banner_lbl.pack(fill="x", padx=14, pady=6)
 
-            log_frame = ttk.LabelFrame(self, text="Журнал прошивки")
+            log_frame = ttk.LabelFrame(self, text=tr("log_box"))
             log_frame.pack(fill="both", expand=True, padx=14, pady=(2, 12))
             self.log_text = tk.Text(
                 log_frame,
@@ -794,7 +1068,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
 
         def _show_guide(self) -> None:
             win = tk.Toplevel(self)
-            win.title("Пошаговая инструкция по прошивке")
+            win.title(tr("guide_title"))
             win.geometry("640x560")
             frame = ttk.Frame(win)
             frame.pack(fill="both", expand=True, padx=10, pady=10)
@@ -806,8 +1080,31 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             text.insert("1.0", guide_text())
             text.configure(state="disabled")
 
+        def _on_lang_change(self, _event=None) -> None:
+            lang = next((code for code, name in LANGS.items() if name == self.lang_var.get()), DEFAULT_LANG)
+            if lang == LANG:
+                return
+            if self._active_ports or self._batch_count > 0:
+                self.lang_var.set(LANGS[LANG])
+                self._set_banner(tr("lang_busy"), "err")
+                return
+            set_lang(lang)
+            save_lang(lang)
+            log_content = self.log_text.get("1.0", "end-1c")
+            for child in self.winfo_children():
+                child.destroy()
+            self._port_status.clear()
+            self.board_hint_var.set(board_ui_hint(self.board_var.get()))
+            self.port_status_var.set(tr("ports_searching"))
+            self.banner_var.set(self._idle_banner_text())
+            self._build_ui()
+            if log_content:
+                self._append_log(log_content)
+            self._start_version_check()
+            self._refresh_ports_once()
+
         def _on_board_change(self) -> None:
-            self.board_hint_var.set(BOARD_UI_HINTS[self.board_var.get()])
+            self.board_hint_var.set(board_ui_hint(self.board_var.get()))
             self._set_banner(self._idle_banner_text(), "info")
             self._start_version_check()
             self._refresh_ports_once()
@@ -832,19 +1129,19 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             board = self.board_var.get()
             keep_config = self.keep_config_var.get()
             short = board.upper()
-            self.version_var.set(f"Актуальная прошивка {short}: проверка GitHub...")
+            self.version_var.set(tr("version_checking_board", board=short))
 
             def worker() -> None:
                 try:
                     ver = fetch_remote_version(board, timeout=8.0, base=resolve_raw_base(board))
-                    text = f"Актуальная прошивка {short} на GitHub: v{ver}"
+                    text = tr("version_remote", board=short, ver=ver)
                 except Exception:
                     fb = get_local_fallback_dir(board, keep_config)
                     if fb is not None and (fb / "version.txt").is_file():
                         lv = (fb / "version.txt").read_text(encoding="utf-8", errors="replace").strip()
-                        text = f"Офлайн-режим: локальная прошивка {short} v{lv}"
+                        text = tr("version_offline", board=short, ver=lv)
                     else:
-                        text = f"GitHub недоступен для {short} (проверьте интернет перед прошивкой)"
+                        text = tr("version_unreachable", board=short)
                 self._queue.put(("version", (board, keep_config, text)))
 
             threading.Thread(target=worker, daemon=True).start()
@@ -855,7 +1152,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 return "busy"
             if text.startswith("OK"):
                 return "ok"
-            if text.startswith("Ошибка"):
+            if text.startswith(tr("status_error", error="")):
                 return "err"
             info = self._ports_data.get(port)
             if info is not None and info["score"] <= 0:
@@ -863,7 +1160,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             return ""
 
         def _render_port_row(self, port: str) -> None:
-            info = self._ports_data.get(port, {"description": "(отключена)"})
+            info = self._ports_data.get(port, {"description": tr("disconnected")})
             values = (port, info["description"], self._port_status.get(port, ""))
             tag = self._status_tag(port)
             if self.port_tree.exists(port):
@@ -889,13 +1186,11 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 self._render_port_row(port)
 
             if usb_devs:
-                self.port_status_var.set(f"Найдено USB-плат: {len(usb_devs)} ({', '.join(usb_devs)})")
+                self.port_status_var.set(tr("ports_found", count=len(usb_devs), ports=", ".join(usb_devs)))
             elif ports:
-                self.port_status_var.set("Есть COM-порты, но не похоже на CH340/CP2102/CH9102")
+                self.port_status_var.set(tr("ports_other"))
             else:
-                self.port_status_var.set(
-                    f"Подключите платы {self.board_var.get().upper()} по USB (драйвер CH340/CP2102/CH9102)..."
-                )
+                self.port_status_var.set(tr("ports_none", board=self.board_var.get().upper()))
 
             self._known_ports = current_devs
             if self._initial_scan_done and self.auto_flash_var.get() and new_usb_devs:
@@ -910,6 +1205,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             busy = bool(self._active_ports) or self._batch_count > 0
             state = "disabled" if busy else "normal"
             self.keep_config_chk.configure(state=state)
+            self.lang_combo.configure(state="disabled" if busy else "readonly")
             for btn in self.board_buttons:
                 btn.configure(state=state)
             if busy:
@@ -931,10 +1227,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             ports = sorted({p for p in ports if p and p not in self._active_ports})
             if not ports:
                 if not self._active_ports:
-                    self._set_banner(
-                        f"Не найдено свободных COM-портов. Подключите {board.upper()} по USB и попробуйте снова.",
-                        "err",
-                    )
+                    self._set_banner(tr("no_free_ports", board=board.upper()), "err")
                 return
             keep_config = self.keep_config_var.get()
             try:
@@ -951,16 +1244,20 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self._active_ports.update(ports)
             self._batch_count += 1
             for port in ports:
-                self._port_status[port] = "В очереди"
+                self._port_status[port] = tr("status_queued")
                 self._render_port_row(port)
             self._update_busy_state()
             self._set_banner(
-                f"Идёт прошивка {board.upper()} на {len(ports)} плат(е/ах): {', '.join(ports)}. Не отключайте USB.",
-                "info",
+                tr("flashing_banner", board=board.upper(), count=len(ports), ports=", ".join(ports)), "info"
             )
             self._append_log(
-                f"=== Старт прошивки {BOARD_PROFILES[board]['name']} на {', '.join(ports)} "
-                f"(erase_all={not keep_config}, параллельно до {limit}) ==="
+                tr(
+                    "batch_start_log",
+                    name=BOARD_PROFILES[board]["name"],
+                    ports=", ".join(ports),
+                    erase=not keep_config,
+                    limit=limit,
+                )
             )
 
             def log(msg: str) -> None:
@@ -999,8 +1296,8 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
         def _handle_job_event(self, ev: tuple) -> None:
             kind, port = ev[0], ev[1]
             if kind == "start":
-                self._port_status[port] = "Прошивка..."
-                self._append_log(f"[{port}] старт")
+                self._port_status[port] = tr("status_flashing")
+                self._append_log(f"[{port}] {tr('log_started')}")
             elif kind == "log":
                 self._append_log(f"[{port}] {ev[2]}")
                 return
@@ -1010,11 +1307,11 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 if ok:
                     fw = status.get("fw_version") if status else ""
                     self._port_status[port] = f"OK{' v' + fw if fw else ''}"
-                    self._append_log(f"[{port}] === УСПЕШНО ===")
+                    self._append_log(f"[{port}] {tr('log_success')}")
                 else:
-                    first_line = (error or "неизвестная ошибка").splitlines()[0]
-                    self._port_status[port] = f"Ошибка: {first_line}"
-                    self._append_log(f"[{port}] === ОШИБКА: {error} ===")
+                    first_line = (error or tr("unknown_error")).splitlines()[0]
+                    self._port_status[port] = tr("status_error", error=first_line)
+                    self._append_log(f"[{port}] {tr('log_error', error=error)}")
             self._render_port_row(port)
 
         def _handle_batch_done(self, payload: tuple) -> None:
@@ -1027,23 +1324,20 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             ok_ports = [p for p in ports if results.get(p, {}).get("ok")]
             bad_ports = [p for p in ports if p not in ok_ports]
             if self._active_ports:
-                busy_txt = f" Ещё прошиваются: {', '.join(sorted(self._active_ports))}."
+                busy_txt = tr("still_flashing", ports=", ".join(sorted(self._active_ports)))
             else:
                 busy_txt = ""
             if not bad_ports:
-                tail = (
-                    "настройки Wi-Fi сохранены."
-                    if keep_config
-                    else "Подключитесь с телефона к Wi-Fi «Korotych-Light-Setup» и одобрите датчики в боте."
+                tail = tr("done_keep") if keep_config else tr("done_clean")
+                self._set_banner(
+                    tr("done_banner", ver=ver, src=src, count=len(ok_ports), tail=tail, busy=busy_txt), "ok"
                 )
-                self._set_banner(f"ГОТОВО! v{ver} ({src}) прошита на {len(ok_ports)} плат(ы): {tail}{busy_txt}", "ok")
             else:
                 self._set_banner(
-                    f"Успешно: {len(ok_ports)}, ошибки: {len(bad_ports)} ({', '.join(bad_ports)}). "
-                    f"Подробности в журнале.{busy_txt}",
+                    tr("partial_banner", ok=len(ok_ports), bad=len(bad_ports), ports=", ".join(bad_ports), busy=busy_txt),
                     "err",
                 )
-            self._append_log(f"=== Итог: OK {len(ok_ports)}/{len(ports)} ===")
+            self._append_log(tr("summary_log", ok=len(ok_ports), total=len(ports)))
 
         def _poll_queue(self) -> None:
             try:
@@ -1075,27 +1369,27 @@ def run_cli_flash(
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     setup: tuple = (),
 ) -> int:
-    print(f"[INFO] Платформа: {BOARD_PROFILES[board]['name']}")
+    print(tr("cli_platform", name=BOARD_PROFILES[board]["name"]))
     ports = [p for p in (ports or []) if p]
     if not ports:
         detected = detect_esp_ports()
         if not detected:
-            print(f"[ERROR] COM-порты не найдены. Подключите плату {board.upper()} по USB.")
+            print(tr("cli_no_ports", board=board.upper()))
             return 1
         if flash_all:
             ports = [p["device"] for p in detected if p["score"] > 0]
             if not ports:
-                print("[ERROR] USB-платы (CH340/CP2102/CH9102) не найдены.")
+                print(tr("cli_no_usb"))
                 return 1
-            print(f"[INFO] Найдено USB-плат: {len(ports)} ({', '.join(ports)})")
+            print(tr("cli_found", count=len(ports), ports=", ".join(ports)))
         else:
             ports = [detected[0]["device"]]
-            print(f"[INFO] Выбран порт: {ports[0]} ({detected[0]['description']})")
+            print(tr("cli_selected", port=ports[0], desc=detected[0]["description"]))
 
     def on_event(ev: tuple) -> None:
         kind, port = ev[0], ev[1]
         if kind == "start":
-            print(f"[{port}] старт", flush=True)
+            print(f"[{port}] {tr('log_started')}", flush=True)
         elif kind == "log":
             print(f"[{port}] {ev[2]}", flush=True)
 
@@ -1117,27 +1411,47 @@ def run_cli_flash(
         return 1
 
     failed = 0
-    print(f"=== Итог (v{ver}, {src}) ===")
+    print(tr("cli_summary", ver=ver, src=src))
     for port in ports:
-        res = results.get(port, {"ok": False, "error": "нет результата", "status": {}})
+        res = results.get(port, {"ok": False, "error": tr("no_result"), "status": {}})
         status = res["status"]
         if not res["ok"]:
             failed += 1
             print(f"[ERROR] {port}: {res['error']}")
         elif status.get("responded"):
-            print(f"[OK] {port}: плата ответила fw={status['fw_version']} id={status['sensor_id']}")
+            print(tr("cli_ok_responded", port=port, fw=status["fw_version"], sensor_id=status["sensor_id"]))
         else:
-            print(f"[OK] {port}: прошито (новая плата откроет Wi-Fi Korotych-Light-Setup)")
-    print(f"[INFO] Успешно {len(ports) - failed}/{len(ports)}")
+            print(tr("cli_ok_flashed", port=port))
+    print(tr("cli_total", ok=len(ports) - failed, total=len(ports)))
     return 0 if failed == 0 else 1
 
 
 def run_self_test() -> int:
     from unittest import mock
 
-    guide = guide_text()
-    assert len(FLASH_GUIDE_STEPS) >= 8 and "Korotych-Light-Setup" in guide and "Одобрить" in guide
-    assert all(f"{i}. " in guide for i in range(1, len(FLASH_GUIDE_STEPS) + 1))
+    saved_lang = LANG
+    fmt = string.Formatter()
+
+    def placeholders(text: str) -> set:
+        return {field for _, field, _, _ in fmt.parse(text) if field}
+
+    assert set(STRINGS) == set(LANGS) == set(FLASH_GUIDE_STEPS)
+    for lang in LANGS:
+        missing = set(STRINGS[DEFAULT_LANG]) ^ set(STRINGS[lang])
+        assert not missing, (lang, missing)
+        for key, text in STRINGS[DEFAULT_LANG].items():
+            assert placeholders(text) == placeholders(STRINGS[lang][key]), (lang, key)
+        assert len(FLASH_GUIDE_STEPS[lang]) == len(FLASH_GUIDE_STEPS[DEFAULT_LANG])
+    for lang, approve in (("en", "Approve"), ("uk", "Схвалити")):
+        set_lang(lang)
+        guide = guide_text()
+        assert "Korotych-Light-Setup" in guide and approve in guide, lang
+        assert all(f"{i}. " in guide for i in range(1, len(FLASH_GUIDE_STEPS[lang]) + 1))
+        assert tr("bad_merged", part=tr("part_app"), offset=0x10000, value=0).count("0x10000") == 1
+    assert detect_system_lang() in LANGS
+    set_lang("xx")
+    assert LANG == DEFAULT_LANG
+    set_lang("en")
 
     assert score_serial_port("COM4", "USB-SERIAL CH340 (COM4)", "USB VID:PID=1A86:7523", 0x1A86) >= 80
     assert score_serial_port("COM5", "Silicon Labs CP2102 USB to UART Bridge", "USB VID:PID=10C4:EA60", 0x10C4) >= 80
@@ -1305,7 +1619,7 @@ def run_self_test() -> int:
                 except RuntimeError as exc:
                     message = str(exc)
             assert message
-            assert (ESP32_BOOT_HINT in message) == (board == "esp32"), message
+            assert (tr("esp32_boot_hint") in message) == (board == "esp32"), message
 
         peak = {"now": 0, "max": 0}
         peak_lock = threading.Lock()
@@ -1339,7 +1653,7 @@ def run_self_test() -> int:
         assert set(multi) == {"COM1", "COM2", "COM3", "COM_BAD", "COM_CRASH"}, multi
         assert all(multi[p]["ok"] for p in ("COM1", "COM2", "COM3")), multi
         assert multi["COM_BAD"]["error"] == "boom"
-        assert not multi["COM_CRASH"]["ok"] and "аварийно" in multi["COM_CRASH"]["error"]
+        assert not multi["COM_CRASH"]["ok"] and "crashed" in multi["COM_CRASH"]["error"]
         assert peak["max"] == 2, peak
         assert sum(1 for ev in seen if ev[0] == "done") == 5
         assert ("log", "COM2", "fake write") in seen
@@ -1347,7 +1661,7 @@ def run_self_test() -> int:
         real = flash_many(["COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"], dummy_bin, board="esp8266", keep_config=True)
         assert set(real) == {"COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"}, real
         assert not any(r["ok"] for r in real.values()), real
-        assert all("аварийно" not in r["error"] for r in real.values()), real
+        assert all("crashed" not in r["error"] for r in real.values()), real
 
     captured: list[str] = []
     with mock.patch.object(esptool, "main", side_effect=record_call):
@@ -1386,7 +1700,8 @@ def run_self_test() -> int:
     with mock.patch.object(serial, "Serial", FakeSerial):
         provision_board("COM9", build_setup_commands("https://bot.example.com", "Село"), timeout_sec=5)
 
-    print("[SELF-TEST] PASS: port scoring, ESP32/ESP8266 validation, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
+    set_lang(saved_lang)
+    print("[SELF-TEST] PASS: EN/UK strings, port scoring, ESP32/ESP8266 validation, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
     return 0
 
 
@@ -1418,7 +1733,16 @@ def main() -> int:
     parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://name.onrender.com")
     parser.add_argument("--village", default="", help="Village label stored on the board")
     parser.add_argument("--channel", choices=["beta", "stable"], default="", help="OTA update channel of the board")
+    parser.add_argument(
+        "--lang", choices=list(LANGS), default="",
+        help="Interface language: en or uk (default: last choice, otherwise the system language)",
+    )
     args = parser.parse_args()
+    if args.lang:
+        set_lang(args.lang)
+        save_lang(args.lang)
+    else:
+        set_lang(load_saved_lang() or detect_system_lang())
     if args.allow_unsigned:
         globals()["ALLOW_UNSIGNED"] = True
 

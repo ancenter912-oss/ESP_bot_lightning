@@ -1,6 +1,6 @@
 # ESP_bot_lightning — 220 V mains presence sensors (Korotych)
 
-**English** · [Русский](README.ru.md)
+**English** · [Українська](README.uk.md)
 
 Firmware, signed Pull-OTA, and flashing, diagnostics and auto-test tools for power sensors that report to `@KorotychLightbot` (`https://korotych-power-bot.onrender.com/api/meter`) and, optionally, to a personal Telegram bot.
 
@@ -133,7 +133,7 @@ On the **left** row, `D13` (3rd from the bottom) and `GND` (2nd from the bottom,
 
 ### 1. From the browser (Web Serial)
 
-`docs/index.html` uses `esp-web-tools`; with GitHub Pages enabled it is served at `https://ancenter912-oss.github.io/ESP_bot_lightning/`. Chrome or Edge on a PC → **ESP32** or **ESP8266** tab → "Flash from browser" → pick the COM port. The page installs the **stable** version listed in `docs/manifest-*.json`.
+`docs/index.html` uses `esp-web-tools`; with GitHub Pages enabled it is served at `https://ancenter912-oss.github.io/ESP_bot_lightning/`. Chrome or Edge on a PC → **ESP32** or **ESP8266** tab → "Flash from the browser" → pick the COM port. The page installs the **stable** version listed in `docs/manifest-*.json`. The page is in English and Ukrainian (EN / УКР switch at the top, or `?lang=en` / `?lang=uk`); the default follows the browser language.
 
 This is a **clean install**: the ESP32 image `firmware.merged.bin` is written at `0x0` and overwrites NVS, where Wi-Fi settings live. To update while keeping Wi-Fi, use the Windows flasher.
 
@@ -146,7 +146,10 @@ tools\flash_esp.bat
 tools\flash_esp.bat --cli --board esp32 --port COM5
 tools\flash_esp.bat --cli --board esp32 --port COM5 --keep-config
 python tools/esp_flasher.py --board esp32
+python tools/esp_flasher.py --lang uk
 ```
+
+The interface is in English and Ukrainian: pick the language in the top-right corner of the window or pass `--lang en|uk`. The choice is remembered; on first start the flasher uses Ukrainian on a Ukrainian or Russian Windows and English otherwise. `flash_esp.bat` installs `pyserial`, `cryptography` and `esptool` if they are missing.
 
 **Several boards through a USB hub (in parallel).** In the GUI: plug the boards into the hub → "Flash all USB boards" (or select rows → "Flash selected"). The "Automatically flash every new board" checkbox enables a pipeline: each plugged-in board is flashed right away. "Flash up to N boards at once" limits the load on the hub (default 8). Each board's status is shown in the "Status" column; log lines are tagged `[COMx]`.
 

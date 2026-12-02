@@ -1,6 +1,6 @@
 # LightBotESPFlasher
 
-**English** · [Русский](README.ru.md)
+**English** · [Українська](README.uk.md)
 
 A tool for flashing power sensors onto ESP8266 (NodeMCU v3 / D1 Mini) and ESP32 (DOIT DevKit V1) boards over USB. It always installs the latest signed stable firmware from this repository.
 
@@ -8,25 +8,25 @@ Download for Windows: https://github.com/ancenter912-oss/ESP_bot_lightning/relea
 
 No install needed to flash from a browser (Chrome or Edge): the `docs/index.html` page (web flasher) describes the same steps.
 
-> The program interface is in Russian. Button and option names are given below in English with the original Russian label in quotes.
+> The interface is available in English and Ukrainian. Choose the language in the top-right corner of the window (**Language**) or start with `--lang en|uk`. The choice is remembered; on first start the program uses Ukrainian on a Ukrainian or Russian Windows and English otherwise.
 
 ## Quick start
 
 1. Connect the board with a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 (WCH) or CP210x (Silicon Labs) driver.
 2. Close any serial monitor and the Arduino IDE: they hold the COM port.
 3. Run `LightBotESPFlasher.exe`. Choose the board: ESP8266 or ESP32.
-4. Choose the mode (see below) and press **Flash all USB boards** («Прошить все USB-платы»). You can connect several boards through a USB hub and flash them all at once.
+4. Choose the mode (see below) and press **Flash all USB boards**. You can connect several boards through a USB hub and flash them all at once.
 5. Wait for the "done" status and the firmware version in the log. Do not unplug the cable earlier.
 6. Then set up the board: Wi-Fi and bot connection (see [After flashing](#after-flashing)).
 
-The **Step-by-step guide** button («Пошаговая инструкция») shows the same steps. In a console: `python tools/esp_flasher.py --guide`.
+The **Step-by-step guide** button shows the same steps. In a console: `python tools/esp_flasher.py --guide`.
 
 ## Flashing modes
 
 | Mode | When to choose | What happens |
 |------|----------------|--------------|
 | Clean (default) | A new board or one with unknown firmware | Flash is erased and the firmware is installed from scratch. Wi-Fi, the sensor's personal key and tokens are lost. |
-| **Keep Wi-Fi and Telegram settings** («Сохранить настройки Wi-Fi и Telegram») | The board already works for you and only needs a new version | Erase is skipped; Wi-Fi and the sensor's personal key stay. On ESP32 only the application is written. |
+| **Keep Wi-Fi and Telegram settings** | The board already works for you and only needs a new version | Erase is skipped; Wi-Fi and the sensor's personal key stay. On ESP32 only the application is written. |
 
 In clean mode ESP32 gets the merged image `firmware.merged.bin` (bootloader, partition table, application).
 
@@ -38,7 +38,7 @@ If ESP32 is stuck at `Connecting...`: hold `BOOT`, press flash, and release `BOO
 2. The `firmware.bin.sig` signature is checked (RSA-2048, SHA-256 over the string `<version>\n` plus the image). The public key is built into the program. A tampered or corrupted image is never flashed. For ESP32 it also checks that the merged image contains exactly the signed application.
 3. If GitHub is unreachable or the signature does not match, the baseline firmware bundled in the `.exe` is used (also signature-checked). It may be older; after boot the board updates itself over the air (OTA).
 4. The bundled firmware stays current automatically: the `.exe` is rebuilt after every firmware publish to `main` and after every beta-to-stable promote.
-5. The program installs the stable channel. The **Test board: receive updates from the beta channel** checkbox («Тестовая плата: получать обновления из канала beta») or `--channel beta` moves the board to beta over-the-air updates.
+5. The program installs the stable channel. The **Test board: receive updates from the beta channel** checkbox or `--channel beta` moves the board to beta over-the-air updates.
 
 Flashing your own unsigned build (for example from a feature-branch CI run) is possible only in developer mode with `--allow-unsigned`.
 
@@ -48,7 +48,7 @@ Flashing your own unsigned build (for example from a feature-branch CI run) is p
 python tools/esp_flasher.py --cli --board esp8266 --port COM4
 python tools/esp_flasher.py --cli --board esp32 --all --max-parallel 4
 python tools/esp_flasher.py --cli --board esp8266 --port COM4 --keep-config
-python tools/esp_flasher.py --guide
+python tools/esp_flasher.py --guide --lang uk
 python tools/esp_flasher.py --self-test
 ```
 
@@ -66,7 +66,8 @@ python tools/esp_flasher.py --self-test
 | `--channel beta\|stable` | Over-the-air update channel |
 | `--guide` | Print the step-by-step guide |
 | `--allow-unsigned` | Developer only: flash an image without a signature |
-| `--self-test` | Checks without a board (signatures, formats, parallel flashing) |
+| `--lang en\|uk` | Interface, log and guide language (remembered for the next start) |
+| `--self-test` | Checks without a board (EN/UK strings, signatures, formats, parallel flashing) |
 
 Requires Python 3.11+ and the `esptool`, `pyserial`, `cryptography` packages.
 
@@ -114,4 +115,5 @@ ESP32 rolls back to the previous firmware if the new one cannot reach the update
 - Building the `.exe` and publishing the `flasher-latest` release: `.github/workflows/build-flasher-exe.yml` (runs on changes to `tools/esp_flasher.py` and after the firmware build and "Promote beta firmware to stable" workflows on `main`).
 - The signing key is created once: `python tools/ota_keys.py setup`. The private key is kept outside the repository (`~/.korotych-ota/`) and in the GitHub secret `OTA_SIGNING_KEY`. The script writes the public key into `ota_public.pem`, both `ota_pubkey.h` files and this flasher. Keep a copy of the private key: without it sensors can only be updated by cable.
 - CI on `main` refuses to publish firmware without the `OTA_SIGNING_KEY` secret.
+- UI strings live in `STRINGS` and `FLASH_GUIDE_STEPS` in `esp_flasher.py`; `--self-test` fails if a key or a `{placeholder}` is missing in one of the languages.
 - Other tools: `esp_auto_tester.py` (auto-test, `run_test.bat`) and `esp_log_grabber.py` (logs over USB) — see the [root README](../README.md#auto-tester).
