@@ -325,7 +325,7 @@ void diagLog(const char* tag, const char* fmt, ...) {
   char line[240];
   uint32_t upSec = millis() / 1000UL;
   snprintf(line, sizeof(line),
-           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% rssi=%d\n",
+           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% s=%u rssi=%d\n",
            static_cast<unsigned long>(upSec),
            tag,
            msg,
@@ -333,6 +333,7 @@ void diagLog(const char* tag, const char* fmt, ...) {
            ESP.getFreeHeap(),
            ESP.getMaxFreeBlockSize(),
            ESP.getHeapFragmentation(),
+           ESP.getFreeContStack(),
            (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0);
 
   Serial.print(line);
@@ -1221,7 +1222,7 @@ bool sendTelegramMessage(const char* htmlText) {
 
   prepareTlsClient(1024, 512);
 
-  char url[160];
+  static char url[160];
   snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
 
   HTTPClient http;
@@ -1245,7 +1246,7 @@ bool sendTelegramMessage(const char* htmlText) {
   doc["parse_mode"] = "HTML";
   doc["disable_web_page_preview"] = true;
 
-  char payload[512];
+  static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
@@ -1272,17 +1273,18 @@ bool sendTelegramMessage(const char* htmlText) {
 void notifyPersonalBoot(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char resetLine[128] = "";
+  static char resetLine[128];
+  resetLine[0] = '\0';
   if (isAbnormalReset()) {
-    char escReason[64];
+    static char escReason[64];
     escapeHtmlToBuf(g_bootResetReason, escReason, sizeof(escReason));
     snprintf(resetLine, sizeof(resetLine), "\n⚠️ Причина рестарта: <code>%s</code>", escReason);
   }
 
-  char msg[480];
+  static char msg[480];
   snprintf(msg, sizeof(msg),
            "🔌 <b>Датчик запущен</b>\n"
            "📍 Точка: <b>%s</b> (<code>%s</code>)\n"
@@ -1304,10 +1306,10 @@ void notifyPersonalBoot(bool online) {
 void notifyPersonalStatusChange(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char msg[320];
+  static char msg[320];
   snprintf(msg, sizeof(msg),
            "%s\n📍 Точка: <b>%s</b> (<code>%s</code>)",
            online ? "⚡ <b>Свет ПОЯВИЛСЯ</b>" : "🌑 <b>Свет ПРОПАЛ</b>",
@@ -1461,7 +1463,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  uint8_t otaSig[OTA_SIG_LEN];
+  static uint8_t otaSig[OTA_SIG_LEN];
   if (OTA_PUBKEY_PEM[0] == '\0') {
     diagLog("OTA", "Refused: no OTA public key in firmware");
     startDiagServer();
@@ -1478,7 +1480,8 @@ void checkAndApplyOta() {
   g_tlsClient.setTimeout(30000);
 
   int errCode = 0;
-  char errMsg[96] = "";
+  static char errMsg[96];
+  errMsg[0] = '\0';
   bool otaOk = false;
 
   BearSSL::HashSHA256 otaHash;
@@ -1507,7 +1510,7 @@ void checkAndApplyOta() {
         snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
       } else {
         WiFiClient* binStream = otaHttp.getStreamPtr();
-        uint8_t buf[1024];
+        static uint8_t buf[1024];
         int written = 0;
         uint32_t lastByteMs = millis();
 
@@ -1583,14 +1586,14 @@ void checkAndApplyOta() {
   }
 
   if (errCode != 0) {
-    char escapedErr[128];
+    static char escapedErr[128];
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
     setLed(g_mainsState);
 
     if (isTelegramConfigured()) {
-      char msg[320];
+      static char msg[320];
       snprintf(msg, sizeof(msg),
                "⚠️ <b>Ошибка OTA-обновления</b>\n"
                "Код: <code>%d</code>\n%s",
