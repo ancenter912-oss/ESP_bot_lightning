@@ -43,7 +43,7 @@ tools/
 .github/workflows/
 ├── build-esp32.yml                 # Сборка ESP32, merged-образ, публикация OTA в main
 ├── build-esp8266.yml               # Сборка ESP8266, публикация OTA в main
-└── build-flasher-exe.yml           # Сборка Korotych-ESP-Flasher.exe, релиз flasher-latest
+└── build-flasher-exe.yml           # Сборка LightBotESPFlasher.exe, релиз flasher-latest
 .agents/                            # Схемы, HTML/MD-гайды, наборы для передачи, HANDOFF.md
 ```
 
@@ -130,7 +130,7 @@ HTML и SVG открываются локально в браузере.
 
 ### 2. Программа для Windows
 
-[`Korotych-ESP-Flasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/Korotych-ESP-Flasher.exe) (Python не нужен) или из репозитория:
+[`LightBotESPFlasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe) (Python не нужен) или из репозитория:
 
 ```powershell
 tools\flash_esp.bat

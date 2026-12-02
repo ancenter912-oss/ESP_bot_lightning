@@ -216,7 +216,7 @@ def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
     req = urllib.request.Request(
         busted,
         headers={
-            "User-Agent": "Korotych-ESP-Flasher/1.0",
+            "User-Agent": "LightBotESPFlasher/1.0",
             "Cache-Control": "no-cache",
         },
     )
@@ -567,7 +567,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
     class EspFlasherApp(tk.Tk):
         def __init__(self) -> None:
             super().__init__()
-            self.title("Korotych ESP — Автопрошивальщик")
+            self.title("LightBotESPFlasher")
             self.geometry("760x760")
             self.minsize(680, 640)
             self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -602,7 +602,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             pad = {"padx": 14, "pady": 6}
             top = ttk.Frame(self)
             top.pack(fill="x", **pad)
-            ttk.Label(top, text="Korotych ESP — Автопрошивальщик", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+            ttk.Label(top, text="LightBotESPFlasher", font=("Segoe UI", 14, "bold")).pack(anchor="w")
             ttk.Label(top, textvariable=self.version_var, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
             ttk.Button(top, text="Пошаговая инструкция", command=self._show_guide).pack(anchor="e")
 
@@ -1274,7 +1274,7 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="Korotych ESP32 / ESP8266 Auto Flasher")
+    parser = argparse.ArgumentParser(description="LightBotESPFlasher (ESP32 / ESP8266)")
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
     parser.add_argument("--guide", action="store_true", help="Print the step-by-step flashing guide and exit")

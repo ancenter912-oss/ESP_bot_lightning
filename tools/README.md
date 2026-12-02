@@ -1,8 +1,8 @@
-# Автопрошивальщик Korotych ESP
+# LightBotESPFlasher
 
 Программа для прошивки датчиков света на плату ESP8266 (NodeMCU v3 / D1 Mini) и ESP32 (DOIT DevKit V1) по USB. Всегда ставит самую свежую подписанную прошивку из этого репозитория.
 
-Скачать для Windows: https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/Korotych-ESP-Flasher.exe
+Скачать для Windows: https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe
 
 Без установки можно прошить из браузера (Chrome или Edge): страница `docs/index.html` (веб-прошивальщик). Те же шаги описаны там.
 
@@ -10,7 +10,7 @@
 
 1. Подключите плату USB-кабелем, который передаёт данные (не только зарядку). Если плата не видна как COM-порт, поставьте драйвер CH340 (WCH) или CP210x (Silicon Labs).
 2. Закройте монитор порта и Arduino IDE, они занимают COM-порт.
-3. Запустите `Korotych-ESP-Flasher.exe`. Выберите плату: ESP8266 или ESP32.
+3. Запустите `LightBotESPFlasher.exe`. Выберите плату: ESP8266 или ESP32.
 4. Выберите режим (см. ниже) и нажмите «Прошить все USB-платы». Можно подключить несколько плат через USB-хаб и прошить сразу все.
 5. Дождитесь статуса «готово» и версии прошивки в журнале. Не отключайте кабель раньше.
 6. Дальше настройка платы: Wi-Fi, подключение к боту (раздел «После прошивки»).
