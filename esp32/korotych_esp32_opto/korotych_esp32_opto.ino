@@ -9,6 +9,8 @@
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
 #include <esp_system.h>
+#include <mbedtls/md.h>
+#include <mbedtls/pk.h>
 #include <rom/rtc.h>
 #if __has_include(<esp_mac.h>)
 #include <esp_mac.h>
@@ -19,11 +21,12 @@
 #else
 #error "Missing secrets.h! Copy secrets.h.example to secrets.h and set VILLAGE_TOKEN and OTA URLs."
 #endif
+#include "ota_pubkey.h"
 
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.4";
+static const char* FW_VERSION = "2.0.5";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -616,6 +619,10 @@ void handleHttpDiagDownload() {
 }
 
 void handleHttpClearLogs() {
+  if (!g_diagServer.hasHeader("X-Diag")) {
+    g_diagServer.send(403, "text/plain; charset=utf-8", "forbidden\n");
+    return;
+  }
   if (g_fsMounted) {
     LittleFS.remove(DIAG_PREV_PATH);
     LittleFS.remove(DIAG_LOG_PATH);
@@ -632,9 +639,11 @@ void startDiagServer() {
     g_diagServer.on("/", HTTP_GET, handleHttpStatus);
     g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
     g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
-    g_diagServer.on("/clear", HTTP_GET, handleHttpClearLogs);
+    g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
     routesRegistered = true;
   }
+  static const char* kDiagHeaders[] = {"X-Diag"};
+  g_diagServer.collectHeaders(kDiagHeaders, 1);
   g_diagServer.begin();
   g_diagServerRunning = true;
 }
@@ -801,6 +810,22 @@ void onSaveConfigCallback() {
   g_shouldSaveConfig = true;
 }
 
+void applySecretField(char* dst, size_t dstSize, const char* value) {
+  if (!value || value[0] == '\0') return;
+  if (strcmp(value, "-") == 0) {
+    dst[0] = '\0';
+    return;
+  }
+  strlcpy(dst, value, dstSize);
+}
+
+const char* portalPassword() {
+#ifdef PORTAL_PASSWORD
+  if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
+#endif
+  return nullptr;
+}
+
 void runConfigPortal(bool forcePortal) {
   stopDiagServer();
   releaseTlsClient();
@@ -879,8 +904,8 @@ void runConfigPortal(bool forcePortal) {
       "<div class='hint'>Оставьте пустым, если личные уведомления не нужны.</div>");
   WiFiManagerParameter pTgToken(
       "tg_bot_token",
-      "Токен личного бота (BotFather)",
-      g_cfg.tg_bot_token,
+      "Токен личного бота (пусто = не менять, «-» = удалить)",
+      "",
       sizeof(g_cfg.tg_bot_token) - 1);
   WiFiManagerParameter pTgChat(
       "tg_chat_id",
@@ -893,8 +918,8 @@ void runConfigPortal(bool forcePortal) {
       "<div class='hint'>Токен X-Meter-Token (хранится только в плате, не в прошивке).</div>");
   WiFiManagerParameter pVillageToken(
       "village_token",
-      "Токен посёлка (X-Meter-Token)",
-      g_cfg.village_token,
+      "Токен посёлка (пусто = не менять, «-» = удалить)",
+      "",
       sizeof(g_cfg.village_token) - 1);
 
   wm.addParameter(&pHeader);
@@ -911,17 +936,17 @@ void runConfigPortal(bool forcePortal) {
   bool connected = false;
   if (forcePortal) {
     diagLog("WIFI", "Starting forced config portal");
-    connected = wm.startConfigPortal(AP_NAME);
+    connected = wm.startConfigPortal(AP_NAME, portalPassword());
   } else {
     Serial.println(F("[WiFi] Running autoConnect..."));
-    connected = wm.autoConnect(AP_NAME);
+    connected = wm.autoConnect(AP_NAME, portalPassword());
   }
 
   if (g_shouldSaveConfig) {
     strlcpy(g_cfg.sensor_label, pLabel.getValue(), sizeof(g_cfg.sensor_label));
-    strlcpy(g_cfg.tg_bot_token, pTgToken.getValue(), sizeof(g_cfg.tg_bot_token));
+    applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
     strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
-    strlcpy(g_cfg.village_token, pVillageToken.getValue(), sizeof(g_cfg.village_token));
+    applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
     saveConfig();
   }
 
@@ -1338,6 +1363,45 @@ void onOtaProgress(int cur, int total) {
   (void)total;
 }
 
+static const size_t OTA_SIG_LEN = 256;
+
+bool fetchOtaSignature(uint8_t* sig) {
+  char url[160];
+  snprintf(url, sizeof(url), "%s.sig", OTA_BIN_URL);
+  prepareTlsClient();
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.useHTTP10(true);
+  http.setReuse(false);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  bool ok = false;
+  int code = 0;
+  if (http.begin(g_tlsClient, url)) {
+    code = http.GET();
+    if (code == HTTP_CODE_OK) {
+      WiFiClient* s = http.getStreamPtr();
+      if (s) {
+        s->setTimeout(5000);
+        ok = s->readBytes(sig, OTA_SIG_LEN) == OTA_SIG_LEN;
+      }
+    }
+    http.end();
+  }
+  releaseTlsClient();
+  if (!ok) diagLog("OTA", "Signature download failed (HTTP %d)", code);
+  return ok;
+}
+
+bool verifyOtaSignature(const uint8_t* hash32, const uint8_t* sig) {
+  if (OTA_PUBKEY_PEM[0] == '\0') return false;
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  bool ok = mbedtls_pk_parse_public_key(&pk, reinterpret_cast<const unsigned char*>(OTA_PUBKEY_PEM), strlen(OTA_PUBKEY_PEM) + 1) == 0 &&
+            mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash32, 32, sig, OTA_SIG_LEN) == 0;
+  mbedtls_pk_free(&pk);
+  return ok;
+}
+
 void checkAndApplyOta() {
   if (WiFi.status() != WL_CONNECTED) {
     diagLog("OTA", "Skip: WiFi down");
@@ -1426,12 +1490,30 @@ void checkAndApplyOta() {
     return;
   }
 
+  uint8_t otaSig[OTA_SIG_LEN];
+  if (OTA_PUBKEY_PEM[0] == '\0') {
+    diagLog("OTA", "Refused: no OTA public key in firmware");
+    startDiagServer();
+    return;
+  }
+  if (!fetchOtaSignature(otaSig)) {
+    startDiagServer();
+    return;
+  }
+
   WiFi.setSleep(false);
   prepareTlsClient();
 
   int errCode = 0;
   char errMsg[96] = "";
   bool otaOk = false;
+
+  mbedtls_md_context_t otaMd;
+  mbedtls_md_init(&otaMd);
+  mbedtls_md_setup(&otaMd, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+  mbedtls_md_starts(&otaMd);
+  mbedtls_md_update(&otaMd, reinterpret_cast<const unsigned char*>(remoteVer), strlen(remoteVer));
+  mbedtls_md_update(&otaMd, reinterpret_cast<const unsigned char*>("\n"), 1);
 
   HTTPClient otaHttp;
   otaHttp.setTimeout(30000);
@@ -1472,6 +1554,7 @@ void checkAndApplyOta() {
                 strlcpy(errMsg, "Flash write error", sizeof(errMsg));
                 break;
               }
+              mbedtls_md_update(&otaMd, buf, n);
               written += n;
               lastByteMs = millis();
               onOtaProgress(written, total);
@@ -1491,7 +1574,17 @@ void checkAndApplyOta() {
           delay(2);
         }
 
-        if (errCode == 0 && written == total && Update.end(true)) {
+        bool sigOk = false;
+        if (errCode == 0 && written == total) {
+          uint8_t digest[32];
+          mbedtls_md_finish(&otaMd, digest);
+          sigOk = verifyOtaSignature(digest, otaSig);
+          if (!sigOk) {
+            errCode = -7;
+            strlcpy(errMsg, "Signature invalid", sizeof(errMsg));
+          }
+        }
+        if (sigOk && Update.end(true)) {
           otaOk = true;
         } else if (errCode == 0) {
           errCode = -4;
@@ -1505,6 +1598,7 @@ void checkAndApplyOta() {
     otaHttp.end();
   }
 
+  mbedtls_md_free(&otaMd);
   releaseTlsClient();
   WiFi.setSleep(false);
 
