@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.26";
+static const char* FW_VERSION = "1.0.27";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -53,8 +53,9 @@ static const uint32_t STUCK_HOLD_MS = 30000;               // longer than this i
 static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the flasher to send SERVER/VILLAGE/CHANNEL
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
-static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
-static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
+static const uint32_t HEARTBEAT_MS = 10000;                // 10 sec village heartbeat (3x margin under the bot's 30s stale limit)
+static const uint32_t AUTH_BACKOFF_MS = 90000;             // 90 sec between pairing requests and after 401/403/429
+static const uint32_t RETRY_SEND_MS = 5000;                // 5 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
 static const uint32_t OFF_BURST_DURATION_MS = 60000;       // ...for 60 sec, so the bot gets consecutive OFF reports fast
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
@@ -1418,7 +1419,7 @@ void maybeUploadLogs() {
   if (!g_mainsState && g_mainsOffSinceMs != 0 &&
       (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) return;
   // Never let an upload push back the next heartbeat.
-  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS * 2) return;
+  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS) return;
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
 
   g_lastLogUploadMs = now;
@@ -2111,11 +2112,11 @@ void loop() {
     notifyPersonalStatusChange(g_mainsState);
   }
 
-  // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
+  // 2. Village bot immediate send / retry (5s, backoff 90s on 401/403/429) / heartbeat (10s)
   if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
-    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
+    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? RETRY_SEND_MS : HEARTBEAT_MS);
     if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
@@ -2129,7 +2130,7 @@ void loop() {
   } else {
     g_villagePendingSend = false;
     now = millis();
-    if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS) {
+    if ((uint32_t)(now - g_lastVillageAttemptMs) >= AUTH_BACKOFF_MS) {
       g_lastVillageAttemptMs = now;
       if (requestVillagePairing()) {
         g_villagePendingSend = true;
