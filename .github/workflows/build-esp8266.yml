@@ -47,6 +47,18 @@ jobs:
           name: esp8266-firmware-bin
           path: build/*.ino.bin
 
+      - name: Upload ELF for crash decoding
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp8266-firmware-elf
+          path: build/*.ino.elf
+
+      - name: Decode known crash addresses
+        run: |
+          A2L=$(find ~/.arduino15/packages/esp8266/tools -name 'xtensa-lx106-elf-addr2line*' -type f | head -1)
+          ELF=$(ls build/*.ino.elf | head -1)
+          "$A2L" -e "$ELF" -f -C -i 0x40211c5b 0x40211c99 0x40211c90 0x4021f005 0x4021f05d 0x4021f100 0x401002d3 0x401002c4 0x401002f0 0x40100312 0x4000dd2d 0x40000f68
+
       - name: Publish Pull-OTA firmware.bin and version.txt to main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
         env:
