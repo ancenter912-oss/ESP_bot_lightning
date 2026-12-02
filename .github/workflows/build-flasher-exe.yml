@@ -6,6 +6,10 @@ on:
     paths:
       - "tools/esp_flasher.py"
       - ".github/workflows/build-flasher-exe.yml"
+  workflow_run:
+    workflows: ["Build ESP8266 Firmware", "Build ESP32 Firmware"]
+    types: [completed]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -25,7 +29,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pyserial esptool pyinstaller
+          python -m pip install pyserial esptool pyinstaller cryptography
 
       - name: Run flasher self-test
         run: |
@@ -44,6 +48,13 @@ jobs:
             --add-data "$espDir\targets\stub_flasher\2\esp32.json;esptool\targets\stub_flasher\2" `
             --add-data "$espDir\targets\stub_flasher\1\esp8266.json;esptool\targets\stub_flasher\1" `
             --add-data "$espDir\targets\stub_flasher\2\esp8266.json;esptool\targets\stub_flasher\2" `
+            --add-data "esp8266\firmware.bin;esp8266" `
+            --add-data "esp8266\firmware.bin.sig;esp8266" `
+            --add-data "esp8266\version.txt;esp8266" `
+            --add-data "esp32\firmware.bin;esp32" `
+            --add-data "esp32\firmware.bin.sig;esp32" `
+            --add-data "esp32\firmware.merged.bin;esp32" `
+            --add-data "esp32\version.txt;esp32" `
             --exclude-module PIL --exclude-module pydoc --exclude-module doctest `
             --exclude-module sqlite3 --exclude-module xmlrpc --exclude-module ensurepip `
             --exclude-module venv --exclude-module distutils --exclude-module setuptools `
@@ -57,7 +68,7 @@ jobs:
           path: dist/Korotych-ESP-Flasher.exe
 
       - name: Publish EXE to flasher-latest release
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run') && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

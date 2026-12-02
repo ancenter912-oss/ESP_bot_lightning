@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import multiprocessing
 import queue
 import re
@@ -20,6 +21,7 @@ from serial.tools import list_ports
 
 DEFAULT_BOARD = "esp32"
 REPO_RAW_ROOT = "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main"
+REPO_COMMIT_API = "https://api.github.com/repos/ancenter912-oss/ESP_bot_lightning/commits/main"
 BOARD_PROFILES = {
     "esp32": {
         "name": "ESP32 (DOIT DevKit V1 / WROOM-32)",
@@ -74,6 +76,20 @@ ESP_IMAGE_MAGIC = 0xE9
 ESP32_BOOTLOADER_OFFSET = 0x1000
 ESP32_APP_OFFSET = 0x10000
 DEFAULT_MAX_PARALLEL = 8
+# OTA-PUBKEY-BEGIN
+OTA_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsVPGVQGn+rNswCnP18Q7
+qr69EFU5rGs0dmusfoHFjL27wvo81SB7mQuD/osn2tezhexRl8Qz8DmYlAQIn+tg
+Wh8zy5RP4sWBbBR+pob8scVsDJzqwTf9OnNDOMUFtjmfe/rv3mPIXzzH0Jy9A1Mw
+LJSu5EEw/+jeHocGpSf02gp5yP8evncYrpCCsQf3KXLt9JABMzHXNobE3Fkf1mop
+pGDMaPy0as1SoFVIMdIdh0WvXv27TWCQdmcVmbJfg0EY46UMWPnfSiYJU/qc2v35
+kpteDHB2jz6D7wvR1i9HMlnHQ/loWFlcgxgLKCwVh85k10P5lrLBZwGymD1D/HxP
+ZQIDAQAB
+-----END PUBLIC KEY-----"""
+# OTA-PUBKEY-END
+ALLOW_UNSIGNED = False
+SIGNATURE_NAME = "firmware.bin.sig"
+APP_BIN_NAME = "firmware.bin"
 FLASH_GUIDE_STEPS = (
     ('Подготовьте кабель и компьютер',
      'Нужен USB-кабель, который передаёт данные (не только зарядку). Если плата не видна как COM-порт, установите драйвер CH340 или CP210x. Закройте монитор порта, Arduino IDE и другие программы, которые держат COM-порт.'),
@@ -193,8 +209,9 @@ def _validate_firmware_bytes(data: bytes, board: str, keep_config: bool) -> None
 
 
 def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
+    busted = f"{url}{'&' if '?' in url else '?'}nocache={int(time.time())}"
     req = urllib.request.Request(
-        url,
+        busted,
         headers={
             "User-Agent": "Korotych-ESP-Flasher/1.0",
             "Cache-Control": "no-cache",
@@ -204,11 +221,53 @@ def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
         return resp.read()
 
 
-def fetch_remote_version(board: str = DEFAULT_BOARD, timeout: float = 8.0) -> str:
-    url = f"{BOARD_PROFILES[board]['raw_base']}/version.txt"
+def resolve_raw_base(board: str = DEFAULT_BOARD, timeout: float = 6.0) -> str:
+    fallback = BOARD_PROFILES[board]["raw_base"]
+    try:
+        sha = str(json.loads(_download_bytes(REPO_COMMIT_API, timeout=timeout).decode("utf-8")).get("sha", ""))
+    except Exception:
+        return fallback
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return fallback
+    root = REPO_RAW_ROOT.rsplit("/", 1)[0]
+    return f"{root}/{sha}/{BOARD_PROFILES[board]['local_dir']}"
+
+
+def fetch_remote_version(board: str = DEFAULT_BOARD, timeout: float = 8.0, base: Optional[str] = None) -> str:
+    url = f"{base or BOARD_PROFILES[board]['raw_base']}/version.txt"
     raw = _download_bytes(url, timeout=timeout).decode("utf-8", errors="replace").strip()
     match = re.search(r"[0-9]+\.[0-9]+\.[0-9]+", raw)
     return match.group(0) if match else raw[:24]
+
+
+def verify_firmware_signature(app: bytes, version: str, signature: bytes, pem: Optional[str] = None) -> None:
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError as exc:
+        raise ValueError("Не установлен модуль cryptography: подпись прошивки проверить нельзя") from exc
+    key_pem = (pem or OTA_PUBLIC_KEY_PEM).strip()
+    if not key_pem:
+        raise ValueError("В установщик не встроен публичный ключ подписи прошивок")
+    public_key = serialization.load_pem_public_key(key_pem.encode("utf-8"))
+    try:
+        public_key.verify(signature, f"{version}\n".encode("utf-8") + app, padding.PKCS1v15(), hashes.SHA256())
+    except InvalidSignature as exc:
+        raise ValueError("Подпись прошивки не совпала: файл повреждён или подделан") from exc
+
+
+def _verify_image_set(
+    data: bytes, app: bytes, version: str, signature: bytes, board: str, keep_config: bool
+) -> None:
+    _validate_firmware_bytes(data, board, keep_config)
+    if ALLOW_UNSIGNED:
+        return
+    if not signature:
+        raise ValueError(f"нет файла подписи {SIGNATURE_NAME}")
+    verify_firmware_signature(app, version, signature)
+    if board == "esp32" and not keep_config and data[ESP32_APP_OFFSET:ESP32_APP_OFFSET + len(app)] != app:
+        raise ValueError("объединённый образ ESP32 не содержит подписанное приложение")
 
 
 def fetch_latest_firmware(
@@ -221,18 +280,31 @@ def fetch_latest_firmware(
     dest_dir.mkdir(parents=True, exist_ok=True)
     bin_name = firmware_bin_name(board, keep_config)
     target_bin = dest_dir / bin_name
+    is_merged = board == "esp32" and not keep_config
 
-    try:
-        _emit(log_cb, f"Проверка актуальной версии {board.upper()} на GitHub...")
-        ver = fetch_remote_version(board, timeout=10.0)
-        _emit(log_cb, f"Скачивание {bin_name} v{ver}...")
-        data = _download_bytes(f"{BOARD_PROFILES[board]['raw_base']}/{bin_name}", timeout=60.0)
-        _validate_firmware_bytes(data, board, keep_config)
-        target_bin.write_bytes(data)
-        _emit(log_cb, f"Прошивка v{ver} загружена с GitHub ({len(data)} байт).")
-        return target_bin, ver, "GitHub"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        _emit(log_cb, f"Не удалось загрузить с GitHub ({exc}). Пробуем локальную копию...")
+    for attempt in (1, 2):
+        try:
+            _emit(log_cb, f"Проверка актуальной версии {board.upper()} на GitHub...")
+            raw_base = resolve_raw_base(board)
+            ver = fetch_remote_version(board, timeout=10.0, base=raw_base)
+            _emit(log_cb, f"Скачивание {bin_name} v{ver}...")
+            data = _download_bytes(f"{raw_base}/{bin_name}", timeout=60.0)
+            app = _download_bytes(f"{raw_base}/{APP_BIN_NAME}", timeout=60.0) if is_merged else data
+            try:
+                signature = _download_bytes(f"{raw_base}/{SIGNATURE_NAME}", timeout=20.0)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                signature = b""
+            _verify_image_set(data, app, ver, signature, board, keep_config)
+            target_bin.write_bytes(data)
+            _emit(log_cb, f"Прошивка v{ver} загружена с GitHub, подпись проверена ({len(data)} байт).")
+            return target_bin, ver, "GitHub"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if attempt == 1 and isinstance(exc, ValueError):
+                _emit(log_cb, f"Файлы на GitHub ещё обновляются ({exc}). Повтор через 3 с...")
+                time.sleep(3.0)
+                continue
+            _emit(log_cb, f"Не удалось загрузить с GitHub ({exc}). Пробуем встроенную копию...")
+            break
 
     fallback_dir = local_fallback_dir if local_fallback_dir is not None else get_local_fallback_dir(board, keep_config)
     if fallback_dir is not None:
@@ -240,16 +312,23 @@ def fetch_latest_firmware(
         local_ver_file = fallback_dir / "version.txt"
         if local_bin.is_file():
             data = local_bin.read_bytes()
-            _validate_firmware_bytes(data, board, keep_config)
-            target_bin.write_bytes(data)
+            app = (fallback_dir / APP_BIN_NAME).read_bytes() if is_merged and (fallback_dir / APP_BIN_NAME).is_file() else data
+            sig_file = fallback_dir / SIGNATURE_NAME
+            signature = sig_file.read_bytes() if sig_file.is_file() else b""
             ver = "local"
             if local_ver_file.is_file():
                 ver = local_ver_file.read_text(encoding="utf-8", errors="replace").strip() or "local"
-            _emit(log_cb, f"Используется локальная прошивка v{ver} ({len(data)} байт).")
+            _verify_image_set(data, app, ver, signature, board, keep_config)
+            target_bin.write_bytes(data)
+            _emit(
+                log_cb,
+                f"Используется встроенная прошивка v{ver} ({len(data)} байт). Она может быть старше версии на GitHub; "
+                "после запуска плата сама обновится по воздуху.",
+            )
             return target_bin, ver, "Local"
 
     raise RuntimeError(
-        f"Не удалось скачать прошивку с GitHub, и локальная копия "
+        f"Не удалось скачать прошивку с GitHub, и встроенная копия "
         f"{BOARD_PROFILES[board]['local_dir']}/{bin_name} не найдена."
     )
 
@@ -675,7 +754,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
 
             def worker() -> None:
                 try:
-                    ver = fetch_remote_version(board, timeout=8.0)
+                    ver = fetch_remote_version(board, timeout=8.0, base=resolve_raw_base(board))
                     text = f"Актуальная прошивка {short} на GitHub: v{ver}"
                 except Exception:
                     fb = get_local_fallback_dir(board, keep_config)
@@ -987,6 +1066,73 @@ def run_self_test() -> int:
             blob[offset] = ESP_IMAGE_MAGIC
         return bytes(blob)
 
+    from cryptography.hazmat.primitives import hashes as _hashes, serialization as _ser
+    from cryptography.hazmat.primitives.asymmetric import padding as _pad, rsa as _rsa
+
+    test_key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    test_pem = test_key.public_key().public_bytes(_ser.Encoding.PEM, _ser.PublicFormat.SubjectPublicKeyInfo).decode()
+    sig_app = bytes([ESP_IMAGE_MAGIC]) + b"\x11" * (MIN_FIRMWARE_BYTES + 32)
+    sig_ver = "1.2.3"
+    signature = test_key.sign(f"{sig_ver}\n".encode() + sig_app, _pad.PKCS1v15(), _hashes.SHA256())
+    assert len(signature) == 256
+    verify_firmware_signature(sig_app, sig_ver, signature, pem=test_pem)
+    for bad_app, bad_ver in ((sig_app[:-1] + b"\x00", sig_ver), (sig_app, "1.2.4")):
+        try:
+            verify_firmware_signature(bad_app, bad_ver, signature, pem=test_pem)
+            raise AssertionError("tampered image or wrong version was accepted")
+        except ValueError:
+            pass
+
+    sig_merged = bytearray(b"\xff" * (ESP32_APP_OFFSET + len(sig_app)))
+    sig_merged[ESP32_BOOTLOADER_OFFSET] = ESP_IMAGE_MAGIC
+    sig_merged[ESP32_APP_OFFSET:] = sig_app
+
+    def fake_download(url: str, timeout: float = 15.0) -> bytes:
+        if "api.github.com" in url:
+            return json.dumps({"sha": "a" * 40}).encode()
+        assert "/" + "a" * 40 + "/" in url or "api.github.com" in url, url
+        name = url.rsplit("/", 1)[-1]
+        files = {"version.txt": (sig_ver + "\n").encode(), "firmware.bin": sig_app, "firmware.bin.sig": signature,
+                 "firmware.merged.bin": bytes(sig_merged)}
+        return files[name]
+
+    with tempfile.TemporaryDirectory(prefix="korotych_sigtest_") as sig_tmp:
+        sig_path = Path(sig_tmp)
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=fake_download):
+            for board, keep in (("esp8266", False), ("esp32", True), ("esp32", False)):
+                out, ver, src = fetch_latest_firmware(sig_path / f"{board}{keep}", board=board, keep_config=keep)
+                assert src == "GitHub" and ver == sig_ver and out.is_file()
+
+        def tampered_download(url: str, timeout: float = 15.0) -> bytes:
+            data = fake_download(url, timeout)
+            return data[:-1] + b"\x00" if url.endswith("firmware.bin") else data
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=tampered_download), \
+                mock.patch.object(sys.modules[__name__], "get_local_fallback_dir", return_value=None), \
+                mock.patch.object(time, "sleep", lambda _s: None):
+            try:
+                fetch_latest_firmware(sig_path / "tampered", board="esp8266")
+                raise AssertionError("tampered download was flashed")
+            except RuntimeError:
+                pass
+
+        unsigned_dir = sig_path / "unsigned"
+        unsigned_dir.mkdir()
+        (unsigned_dir / "firmware.bin").write_bytes(sig_app)
+        (unsigned_dir / "version.txt").write_text(sig_ver + "\n", encoding="utf-8")
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=OSError("offline")):
+            try:
+                fetch_latest_firmware(sig_path / "unsigned_out", board="esp8266", local_fallback_dir=unsigned_dir)
+                raise AssertionError("unsigned local image was accepted")
+            except ValueError:
+                pass
+            (unsigned_dir / "firmware.bin.sig").write_bytes(signature)
+            out, ver, src = fetch_latest_firmware(sig_path / "signed_out", board="esp8266", local_fallback_dir=unsigned_dir)
+            assert src == "Local" and ver == sig_ver
+
     app_blob = make_blob(MIN_FIRMWARE_BYTES + 16, (0,))
     merged_blob = make_blob(
         ESP32_APP_OFFSET + MIN_FIRMWARE_BYTES + 16, (ESP32_BOOTLOADER_OFFSET, ESP32_APP_OFFSET)
@@ -1006,7 +1152,7 @@ def run_self_test() -> int:
             (fb_dir / bin_name).write_bytes(blob)
             (fb_dir / "version.txt").write_text("1.0.99\n", encoding="utf-8")
 
-            with mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=OSError("offline")):
+            with mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=OSError("offline")), mock.patch.object(sys.modules[__name__], "ALLOW_UNSIGNED", True):
                 bin_path, ver, src = fetch_latest_firmware(
                     tmp_path / f"out{index}",
                     board=board,
@@ -1046,7 +1192,7 @@ def run_self_test() -> int:
         bad_dir.mkdir()
         (bad_dir / "firmware.merged.bin").write_bytes(b"\x00" * len(merged_blob))
         failed = False
-        with mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=OSError("offline")):
+        with mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=OSError("offline")), mock.patch.object(sys.modules[__name__], "ALLOW_UNSIGNED", True):
             try:
                 fetch_latest_firmware(tmp_path / "out_bad", local_fallback_dir=bad_dir, log_cb=logs.append)
             except ValueError:
@@ -1126,6 +1272,7 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
     parser.add_argument("--guide", action="store_true", help="Print the step-by-step flashing guide and exit")
+    parser.add_argument("--allow-unsigned", action="store_true", help="Developer only: flash images without a valid signature")
     parser.add_argument(
         "--board", choices=["esp32", "esp8266"], default=DEFAULT_BOARD, help="Target board (default: esp32)"
     )
@@ -1142,6 +1289,8 @@ def main() -> int:
     parser.add_argument("--keep-config", action="store_true", help="Do not erase flash before writing")
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
     args = parser.parse_args()
+    if args.allow_unsigned:
+        globals()["ALLOW_UNSIGNED"] = True
 
     if args.guide:
         if hasattr(sys.stdout, "reconfigure"):
