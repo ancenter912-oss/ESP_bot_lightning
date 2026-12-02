@@ -52,6 +52,7 @@ DEFAULT_LANG = "en"
 LANG = DEFAULT_LANG
 SETTINGS_DIR_NAME = "LightBotESPFlasher"
 DETECT_BAUD = 115200
+UNSUPPORTED_CHIP_PREFIXES = ("ESP8285",)
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "board_label_esp32": "ESP32 (default)",
@@ -676,16 +677,22 @@ def run_esptool_args(args: list[str], log_cb: Optional[Callable[[str], None]] = 
 
 
 def parse_chip_board(lines: list[str]) -> tuple[str, str]:
-    chip = ""
+    family = ""
+    detail = ""
     for line in lines:
-        m = re.search(r"(?:Detecting chip type\.*|Chip is|Chip type:|Connected to)\s*(ESP[0-9A-Za-z-]+)", line)
+        m = re.search(r"(?:Chip is|Chip type:)\s*(ESP[0-9A-Za-z-]+)", line)
         if m:
-            chip = m.group(1).upper()
-            if not line.lstrip().startswith("Detecting"):
-                break
+            detail = m.group(1).upper()
+            break
+        m = re.search(r"(?:Detecting chip type\.*|Connected to)\s*(ESP[0-9A-Za-z-]+)", line)
+        if m:
+            family = m.group(1).upper()
+    chip = detail or family
     if not chip:
         return "", ""
-    if chip.startswith(("ESP8266", "ESP8285")):
+    if chip.startswith(UNSUPPORTED_CHIP_PREFIXES):
+        return "unsupported", chip
+    if chip.startswith("ESP8266"):
         return "esp8266", chip
     if re.fullmatch(r"ESP32(-(D0|D2|U4|PICO|SOLO)[0-9A-Z-]*)?", chip):
         return "esp32", chip
@@ -1733,7 +1740,12 @@ def run_self_test() -> int:
     v4 = ["Detecting chip type... ESP32", "Chip is ESP32-D0WD-V3 (revision v3.1)"]
     v5 = ["Connecting....", "Connected to ESP32 on COM5:", "Chip type:          ESP32-D0WD-V3 (revision v3.1)"]
     assert parse_chip_board(v4) == ("esp32", "ESP32-D0WD-V3")
-    assert parse_chip_board(v5) == ("esp32", "ESP32")
+    assert parse_chip_board(v5) == ("esp32", "ESP32-D0WD-V3")
+    v5_8285 = ["Connected to ESP8266 on COM7:", "Chip type:          ESP8285N08"]
+    assert parse_chip_board(v5_8285) == ("unsupported", "ESP8285N08")
+    assert parse_chip_board(["Detecting chip type... ESP8266", "Chip is ESP8285H16"])[0] == "unsupported"
+    assert parse_chip_board(["Connected to ESP8266 on COM7:", "Chip type:          ESP8266EX"]) == ("esp8266", "ESP8266EX")
+    assert parse_chip_board(["Connected to ESP8266 on COM7:"]) == ("esp8266", "ESP8266")
     assert parse_chip_board(["Detecting chip type... ESP8266", "Chip is ESP8266EX"]) == ("esp8266", "ESP8266EX")
     assert parse_chip_board(["Detecting chip type... ESP32-S3"])[0] == "unsupported"
     assert parse_chip_board(["Connecting......"]) == ("", "")
