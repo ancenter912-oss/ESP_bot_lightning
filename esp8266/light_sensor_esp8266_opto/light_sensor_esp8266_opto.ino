@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.28";
+static const char* FW_VERSION = "1.0.29";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -1339,8 +1339,12 @@ bool sendToVillageBot(bool online) {
   doc["fw_version"] = FW_VERSION;
   doc["glitch_count"] = g_mainsGlitchCount;
   doc["last_glitch_ms"] = g_lastGlitchMs;
+  doc["board"] = "esp8266";
+  doc["ota_channel"] = g_cfg.beta ? "beta" : "stable";
+  doc["uptime_sec"] = static_cast<uint32_t>(micros64() / 1000000ULL);
+  doc["reset_reason"] = g_bootResetReason;
 
-  char payload[384];
+  static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
