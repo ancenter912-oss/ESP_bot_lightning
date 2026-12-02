@@ -608,8 +608,7 @@ void startDiagServer() {
   g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
   g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
   g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
-  static const char* kDiagHeaders[] = {"X-Diag"};
-  g_diagServer.collectHeaders(kDiagHeaders, 1);
+  g_diagServer.collectHeaders("X-Diag");
   g_diagServer.begin();
   g_diagServerRunning = true;
 }
@@ -1549,8 +1548,11 @@ void checkAndApplyOta() {
           errCode = -4;
           snprintf(errMsg, sizeof(errMsg), "Update.end failed (%d/%d)", written, total);
         }
-        if (!otaOk) {
-          Update.abort();
+        if (errCode == -7) {
+          diagLog("OTA", "Signature invalid -> image discarded, rebooting");
+          Serial.flush();
+          delay(300);
+          ESP.restart();
         }
       }
     }
