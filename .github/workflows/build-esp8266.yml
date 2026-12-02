@@ -1,0 +1,88 @@
+name: Build ESP8266 Firmware
+
+on:
+  push:
+    branches: [ main, "feature/**", "fix/**", "feat/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: ota-signing
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare secrets.h for CI build
+        run: cp esp8266/light_sensor_esp8266_opto/secrets.h.example esp8266/light_sensor_esp8266_opto/secrets.h
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+
+      - name: Configure ESP8266 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp8266:esp8266@3.1.2
+          arduino-cli lib install "ArduinoJson@7.3.0"
+          arduino-cli lib install "WiFiManager@2.0.17"
+
+      - name: Compile sketch (LoLin NodeMCU v3 ESP-12E, 4MB FS:1MB OTA:~1019KB)
+        run: |
+          arduino-cli compile \
+            --fqbn esp8266:esp8266:nodemcuv2:eesz=4M1M \
+            --output-dir build \
+            esp8266/light_sensor_esp8266_opto
+
+      - name: Upload compiled firmware.bin artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: esp8266-firmware-bin
+          path: build/*.ino.bin
+
+      - name: Upload ELF for crash decoding
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: esp8266-firmware-elf
+          path: build/*.ino.elf
+
+      - name: Publish beta Pull-OTA firmware.bin and version.txt to main
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          FW_VER=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' esp8266/light_sensor_esp8266_opto/light_sensor_esp8266_opto.ino)
+          if [ -z "$FW_VER" ]; then
+            echo "ERROR: Could not extract FW_VERSION from .ino"
+            exit 1
+          fi
+          mkdir -p esp8266/beta
+          cp build/light_sensor_esp8266_opto.ino.bin esp8266/beta/firmware.bin
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            echo "ERROR: secret OTA_SIGNING_KEY is not set; refusing to publish an unsigned OTA image"
+            exit 1
+          fi
+          OTA_KEY_FILE="$RUNNER_TEMP/ota_signing.pem"
+          printf '%s\n' "$OTA_SIGNING_KEY" > "$OTA_KEY_FILE"
+          chmod 600 "$OTA_KEY_FILE"
+          { printf '%s\n' "$FW_VER"; cat esp8266/beta/firmware.bin; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out esp8266/beta/firmware.bin.sig
+          rm -f "$OTA_KEY_FILE"
+          { printf '%s\n' "$FW_VER"; cat esp8266/beta/firmware.bin; } | openssl dgst -sha256 -verify ota_public.pem -signature esp8266/beta/firmware.bin.sig
+          printf '%s\n' "$FW_VER" > esp8266/beta/version.txt
+          if git diff --quiet esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt && [ -z "$(git ls-files --others --exclude-standard esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt)" ]; then
+            echo "OTA files already up to date (v${FW_VER}), skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt
+          git commit -m "chore(ota): auto-publish beta v${FW_VER} firmware.bin and version.txt [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main

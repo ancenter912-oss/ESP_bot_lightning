@@ -1,0 +1,33 @@
+# Local secrets & environment
+secrets.h
+esp8266/light_sensor_esp8266_opto/secrets.h
+esp32/light_sensor_esp32_opto/secrets.h
+tools/tester_secrets.json
+.env
+.env.*
+.agents/
+logs/
+PLAN.md
+
+# Build artifacts (keep release OTA firmware.bin tracked when published)
+build/
+.pio/
+*.elf
+*.map
+*.bin
+!esp8266/firmware.bin
+!esp32/firmware.bin
+!esp32/firmware.merged.bin
+!esp8266/beta/firmware.bin
+!esp32/beta/firmware.bin
+!esp32/beta/firmware.merged.bin
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE & OS
+.vscode/
+.idea/
+*.DS_Store
+Thumbs.db

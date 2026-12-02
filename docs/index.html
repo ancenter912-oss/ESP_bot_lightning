@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Light Sensor ESP32 / ESP8266 web flasher</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      padding: 24px 16px;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.6rem; }
+    h2 { margin: 0 0 12px; font-size: 1.15rem; color: var(--accent); }
+    p { margin: 0 0 12px; color: var(--muted); }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .tab {
+      flex: 1 1 240px;
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tab small { display: block; font-weight: 500; font-size: 0.82rem; }
+    .tab:hover { border-color: var(--accent); }
+    .tab[aria-pressed="true"] {
+      background: #0c4a6e;
+      color: #bae6fd;
+      border-color: var(--accent);
+    }
+    .badge {
+      display: inline-block;
+      background: #0c4a6e;
+      color: #bae6fd;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    .btn-primary {
+      display: inline-block;
+      background: var(--ok);
+      color: #052e16;
+      border: none;
+      border-radius: 10px;
+      padding: 14px 24px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-secondary {
+      display: inline-block;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      text-decoration: none;
+      font-weight: 600;
+      margin-right: 10px;
+      margin-top: 8px;
+    }
+    .btn-secondary:hover { border-color: var(--accent); }
+    ol { margin: 0; padding-left: 20px; }
+    li { margin-bottom: 8px; }
+    code {
+      background: #0f172a;
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #e2e8f0;
+    }
+    .hint {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-top: 16px;
+    }
+    .hint p:last-child { margin-bottom: 0; }
+    [hidden] { display: none !important; }
+    .lang-switch {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .lang-switch button {
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font: inherit;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .lang-switch button[aria-pressed="true"] {
+      background: #0c4a6e;
+      color: #bae6fd;
+      border-color: var(--accent);
+    }
+    .warn {
+      background: #451a03;
+      border: 1px solid #b45309;
+      color: #fde68a;
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="lang-switch" role="group" aria-label="Language / Мова">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="uk" aria-pressed="false">УКР</button>
+    </div>
+    <div class="card">
+      <div class="tabs" role="group" data-i18n-aria="boardChoice" aria-label="Board">
+        <button type="button" class="tab" data-board="esp32" aria-pressed="true">
+          ESP32 <small>DOIT DevKit V1, 30-pin</small>
+        </button>
+        <button type="button" class="tab" data-board="esp8266" aria-pressed="false">
+          ESP8266 <small>LoLin NodeMCU v3 / D1 Mini</small>
+        </button>
+      </div>
+
+      <h1 data-i18n="title">Light Sensor: 220 V sensor flashing</h1>
+      <div class="badge" id="ver-badge"></div>
+      <p data-i18n="intro"></p>
+
+      <esp-web-install-button id="install" manifest="manifest-esp32.json">
+        <button slot="activate" class="btn-primary" id="install-btn"></button>
+        <div slot="unsupported" class="warn" data-i18n="unsupported"></div>
+        <div slot="not-allowed" class="warn" data-i18n="notAllowed"></div>
+      </esp-web-install-button>
+
+      <div class="hint" id="hint-esp32">
+        <p data-i18n="esp32Port"></p>
+        <p data-i18n="esp32Boot"></p>
+        <p data-i18n="esp32Test"></p>
+      </div>
+      <div class="hint" id="hint-esp8266" hidden>
+        <p data-i18n="esp8266Port"></p>
+        <p data-i18n="esp8266Test"></p>
+      </div>
+
+      <div style="margin-top: 16px;">
+        <a class="btn-secondary" data-i18n="downloadExe" href="https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe"></a>
+        <a class="btn-secondary" data-i18n="driverCp210x" href="https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers" target="_blank" rel="noopener"></a>
+        <a class="btn-secondary" data-i18n="driverCh340" href="https://www.wch-ic.com/downloads/CH341SER_EXE.html" target="_blank" rel="noopener"></a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="guideTitle"></h2>
+      <ol id="guide-steps"></ol>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="afterTitle"></h2>
+      <ol id="after-steps"></ol>
+    </div>
+  </div>
+  <script>
+    const BOARDS = {
+      esp32: { label: "ESP32", manifest: "manifest-esp32.json" },
+      esp8266: { label: "ESP8266", manifest: "manifest-esp8266.json" }
+    };
+    const I18N = {
+      en: {
+        pageTitle: "Light Sensor ESP32 / ESP8266 web flasher",
+        boardChoice: "Board",
+        title: "Light Sensor: 220 V sensor flashing",
+        version: "Latest version: ",
+        versionLoading: "Latest version: loading...",
+        versionFallback: "Latest version: GitHub main",
+        intro: "Connect the board to the computer over USB (a cable with data lines), press the button below and choose the COM port.",
+        install: "Flash {board} from the browser",
+        unsupported: "Your browser does not support Web Serial. Open this page in <b>Google Chrome</b> or <b>Microsoft Edge</b> on a PC, or download the Windows program below.",
+        notAllowed: "Web Serial works only over HTTPS (or on localhost).",
+        esp32Port: "The COM port is usually named <code>CP2102</code>, <code>CH340</code> or <code>CH9102</code>.",
+        esp32Boot: "If the connection hangs at <code>Connecting...</code>, hold the <b><code>BOOT</code></b> button for 2 seconds and release it when flashing starts.",
+        esp32Test: "No-solder check: short <b><code>D13</code> + <code>GND</code></b> (adjacent pins at the bottom left).",
+        esp8266Port: "The COM port is usually named <code>USB-SERIAL CH340</code>.",
+        esp8266Test: "No-solder check: short <b><code>D5</code> + <code>G</code></b>.",
+        downloadExe: "Download the Windows auto-flasher (.exe)",
+        driverCp210x: "CP210x driver (Silicon Labs)",
+        driverCh340: "CH340 / CH9102 driver (WCH)",
+        guideTitle: "Step-by-step flashing guide",
+        guide: [
+          "<b>Prepare the cable and the computer.</b> Use a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 or CP210x driver. Close the serial monitor, Arduino IDE and other programs that hold the COM port.",
+          "<b>Choose the board.</b> ESP8266: LoLin NodeMCU v3 or Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). The platform is selected with the buttons at the top of the window.",
+          "<b>Choose the flashing mode.</b> A new or unknown board: leave \"Keep settings\" unchecked, the flash will be erased. A board already working on your network: check \"Keep Wi-Fi and Telegram settings\" so Wi-Fi and the sensor's personal key stay.",
+          "<b>Connect the board and press Flash.</b> The board appears in the port list. Press \"Flash all USB boards\" or select one and press \"Flash selected\". ESP32: if it is stuck at Connecting, hold the BOOT button and release it once writing starts.",
+          "<b>Wait until it finishes.</b> Do not unplug the cable until the status shows done and the firmware version appears in the log. It usually takes less than a minute.",
+          "<b>First run: board Wi-Fi.</b> A new board opens the Light-Sensor-Setup access point. Connect to it from a phone (ESP8266 initial password: adminadmin), set your own setup password, choose your home Wi-Fi and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value.",
+          "<b>Connecting to the bot.</b> The sensor requests a connection to the shared bot by itself. The admin receives \"New sensor requests connection\" and has to press \"Approve\".",
+          "<b>If the sensor does not come online.</b> After a clean flash the sensor has a new personal key. If the bot does not accept it, open Admin, Sensors in the bot and press the 🔑 button next to that sensor (reset personal key), then reboot the board.",
+          "<b>Check that it works.</b> In the bot: Admin, Sensors. The sensor must be online. No-solder check: on ESP8266 short D5 and G, on ESP32 short D13 and GND; the bot shows \"power on\".",
+          "<b>Over-the-air updates from now on.</b> New versions install themselves (OTA), the firmware is signed. A cable is needed only if auto-update fails or the board was reset."
+        ],
+        afterTitle: "After flashing",
+        after: [
+          "For a <b>new board</b> keep the Erase device option checked: the firmware then opens the <code>Light-Sensor-Setup</code> access point by itself.",
+          "Connect a phone to the <code>Light-Sensor-Setup</code> Wi-Fi (ESP8266 initial password: <code>adminadmin</code>), set your own setup password, choose your home Wi-Fi and a location name (for example, a street).",
+          "The sensor requests a connection to the shared bot <code>@KorotychLightbot</code> by itself, and the admin receives a notification with an approve button. From then on the firmware updates over the air (OTA) automatically."
+        ]
+      },
+      uk: {
+        pageTitle: "Light Sensor ESP32 / ESP8266: веб-прошивальник",
+        boardChoice: "Вибір плати",
+        title: "Light Sensor: прошивка датчика 220 В",
+        version: "Актуальна версія: ",
+        versionLoading: "Актуальна версія: завантаження...",
+        versionFallback: "Актуальна версія: GitHub main",
+        intro: "Підключіть плату до комп'ютера по USB (кабель з передачею даних), натисніть кнопку нижче і виберіть COM-порт.",
+        install: "Прошити {board} з браузера",
+        unsupported: "Ваш браузер не підтримує Web Serial. Відкрийте цю сторінку в <b>Google Chrome</b> або <b>Microsoft Edge</b> на ПК чи завантажте програму для Windows нижче.",
+        notAllowed: "Web Serial працює лише через HTTPS (або на localhost).",
+        esp32Port: "COM-порт зазвичай називається <code>CP2102</code>, <code>CH340</code> або <code>CH9102</code>.",
+        esp32Boot: "Якщо підключення зависло на <code>Connecting...</code>, затисніть кнопку <b><code>BOOT</code></b> на 2 секунди і відпустіть, коли почнеться прошивка.",
+        esp32Test: "Перевірка без паяння: замкніть <b><code>D13</code> + <code>GND</code></b> (сусідні піни зліва внизу).",
+        esp8266Port: "COM-порт зазвичай називається <code>USB-SERIAL CH340</code>.",
+        esp8266Test: "Перевірка без паяння: замкніть <b><code>D5</code> + <code>G</code></b>.",
+        downloadExe: "Завантажити автопрошивальник для Windows (.exe)",
+        driverCp210x: "Драйвер CP210x (Silicon Labs)",
+        driverCh340: "Драйвер CH340 / CH9102 (WCH)",
+        guideTitle: "Покрокова інструкція з прошивки",
+        guide: [
+          "<b>Підготуйте кабель і комп'ютер.</b> Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата не видна як COM-порт, встановіть драйвер CH340 або CP210x. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт.",
+          "<b>Виберіть плату.</b> ESP8266: LoLin NodeMCU v3 або Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). Платформа вибирається кнопками вгорі вікна.",
+          "<b>Виберіть режим прошивки.</b> Нова або «чужа» плата: залиште галочку «Зберегти налаштування» вимкненою, пам'ять буде очищено. Плата вже працює в мережі: увімкніть «Зберегти налаштування Wi-Fi і Telegram», тоді Wi-Fi і особистий ключ датчика залишаться.",
+          "<b>Підключіть плату і натисніть «Прошити».</b> Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або виділіть потрібну і натисніть «Прошити виділені». ESP32: якщо зависло на Connecting, затисніть кнопку BOOT і відпустіть після початку запису.",
+          "<b>Дочекайтеся завершення.</b> Не від'єднуйте кабель, поки статус не стане «готово» і в журналі не з'явиться версія прошивки. Зазвичай це менше хвилини.",
+          "<b>Перший запуск: Wi-Fi плати.</b> Нова плата відкриє точку доступу Light-Sensor-Setup. Підключіться до неї з телефона (перший пароль ESP8266: adminadmin), задайте свій пароль налаштування, виберіть домашній Wi-Fi і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення.",
+          "<b>Підключення до бота.</b> Датчик сам запросить підключення до спільного бота. Адміністратор отримає повідомлення «Новий датчик просить підключення» і має натиснути «Схвалити».",
+          "<b>Якщо датчик не з'явився онлайн.</b> Після чистої прошивки у датчика новий особистий ключ. Якщо бот його не приймає, у боті відкрийте Адмінка, Датчики і натисніть кнопку 🔑 біля цього датчика (скидання особистого ключа), потім перезавантажте плату.",
+          "<b>Перевірте роботу.</b> У боті: Адмінка, Датчики. Датчик має бути онлайн. Перевірка без паяння: на ESP8266 замкніть D5 і G, на ESP32 замкніть D13 і GND, у боті з'явиться «світло є».",
+          "<b>Далі оновлення по повітрю.</b> Нові версії встановлюються самі (OTA), прошивка підписана. Кабель потрібен лише якщо автооновлення не проходить або плату скинуто."
+        ],
+        afterTitle: "Що робити після прошивки",
+        after: [
+          "Для <b>нової плати</b> залиште галочку очищення пам'яті (Erase device): прошивка сама відкриє точку доступу <code>Light-Sensor-Setup</code>.",
+          "Підключіться до Wi-Fi <code>Light-Sensor-Setup</code> з телефона (перший пароль ESP8266: <code>adminadmin</code>), задайте свій пароль налаштування, виберіть домашній Wi-Fi і назву точки (наприклад, <code>Миру</code>).",
+          "Датчик сам запросить підключення до спільного бота <code>@KorotychLightbot</code>, адміністратору прийде сповіщення з кнопкою схвалення. Далі прошивка оновлюється по повітрю (OTA) автоматично."
+        ]
+      }
+    };
+    const tabs = document.querySelectorAll(".tab");
+    const langButtons = document.querySelectorAll(".lang-switch button");
+    const badge = document.getElementById("ver-badge");
+    let current = "esp32";
+    let lang = pickLang();
+    let versionText = null;
+
+    function pickLang() {
+      const fromUrl = new URLSearchParams(location.search).get("lang");
+      if (fromUrl && I18N[fromUrl]) return fromUrl;
+      try {
+        const saved = localStorage.getItem("flasher-lang");
+        if (saved && I18N[saved]) return saved;
+      } catch (e) {}
+      const prefs = navigator.languages || [navigator.language || ""];
+      return prefs.some(l => /^(uk|ru)\b/i.test(l)) ? "uk" : "en";
+    }
+
+    function fillList(id, items) {
+      const list = document.getElementById(id);
+      list.innerHTML = "";
+      items.forEach(html => {
+        const li = document.createElement("li");
+        li.innerHTML = html;
+        list.appendChild(li);
+      });
+    }
+
+    function renderBadge() {
+      const t = I18N[lang];
+      if (versionText === null) badge.textContent = t.versionLoading;
+      else if (versionText === "") badge.textContent = t.versionFallback;
+      else badge.textContent = t.version + "v" + versionText;
+    }
+
+    function applyLang(next) {
+      lang = next;
+      const t = I18N[lang];
+      document.documentElement.lang = lang;
+      document.title = t.pageTitle;
+      document.querySelectorAll("[data-i18n]").forEach(el => { el.innerHTML = t[el.dataset.i18n]; });
+      document.querySelectorAll("[data-i18n-aria]").forEach(el => el.setAttribute("aria-label", t[el.dataset.i18nAria]));
+      langButtons.forEach(b => b.setAttribute("aria-pressed", String(b.dataset.lang === lang)));
+      fillList("guide-steps", t.guide);
+      fillList("after-steps", t.after);
+      document.getElementById("install-btn").textContent = t.install.replace("{board}", BOARDS[current].label);
+      renderBadge();
+    }
+
+    function selectBoard(id) {
+      current = id;
+      const board = BOARDS[id];
+      tabs.forEach(t => t.setAttribute("aria-pressed", String(t.dataset.board === id)));
+      document.getElementById("install").setAttribute("manifest", board.manifest);
+      document.getElementById("install-btn").textContent = I18N[lang].install.replace("{board}", board.label);
+      Object.keys(BOARDS).forEach(key => {
+        document.getElementById("hint-" + key).hidden = key !== id;
+      });
+      versionText = null;
+      renderBadge();
+      fetch(board.manifest + "?t=" + Date.now())
+        .then(r => {
+          if (!r.ok) throw new Error(r.status);
+          return r.json();
+        })
+        .then(m => {
+          if (current === id) { versionText = m.version || "?"; renderBadge(); }
+        })
+        .catch(() => {
+          if (current === id) { versionText = ""; renderBadge(); }
+        });
+    }
+
+    langButtons.forEach(b => b.addEventListener("click", () => {
+      try { localStorage.setItem("flasher-lang", b.dataset.lang); } catch (e) {}
+      applyLang(b.dataset.lang);
+    }));
+    tabs.forEach(t => t.addEventListener("click", () => selectBoard(t.dataset.board)));
+    applyLang(lang);
+    selectBoard(current);
+  </script>
+</body>
+</html>

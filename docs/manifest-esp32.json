@@ -1,0 +1,16 @@
+{
+  "name": "Light Sensor ESP32",
+  "version": "2.0.5",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        {
+          "path": "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main/esp32/firmware.merged.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}
