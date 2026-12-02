@@ -10,6 +10,8 @@
 
 #if __has_include("secrets.h")
 #include "secrets.h"
+#include "tls_roots.h"
+#include <time.h>
 #else
 #error "Missing secrets.h! Copy secrets.h.example to secrets.h and set VILLAGE_TOKEN and OTA URLs."
 #endif
@@ -18,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.23";
+static const char* FW_VERSION = "1.0.24";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -68,6 +70,18 @@ static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without Wi
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
 static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
+
+static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP before a certificate check
+static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
+static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
+static const char* NTP_SERVER_SECONDARY = "time.google.com";
+
+// RSA suites only: the server then sends its RSA chain. Verifying the ECDSA P-384 chain is far heavier on the ESP8266.
+static const uint16_t TLS_CIPHERS[] PROGMEM = {
+    BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+};
 
 static const char* CONFIG_PATH = "/config.json";
 static const char* DIAG_LOG_PATH = "/diag.log";
@@ -367,10 +381,42 @@ void diagLog(const char* tag, const char* fmt, ...) {
   }
 }
 
-void prepareTlsClient(uint16_t rxBuf, uint16_t txBuf) {
+// Parsed roots live only for one connection, so they do not shrink the block available to the OTA download.
+BearSSL::X509List* g_tlsTrust = nullptr;
+
+void resetTlsClient(uint16_t rxBuf, uint16_t txBuf) {
   g_tlsClient.stop();
-  g_tlsClient.setInsecure();
+  delete g_tlsTrust;
+  g_tlsTrust = nullptr;
   g_tlsClient.setBufferSizes(rxBuf, txBuf);
+  g_tlsClient.setCiphers(TLS_CIPHERS, sizeof(TLS_CIPHERS) / sizeof(TLS_CIPHERS[0]));
+}
+
+bool waitForClock() {
+  uint32_t startMs = millis();
+  while (time(nullptr) < TLS_MIN_VALID_EPOCH) {
+    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return false;
+    delay(100);
+  }
+  return true;
+}
+
+// On false the client must not be used: it still carries the settings of the previous connection.
+bool prepareTlsClient(const char* rootsPem, uint16_t rxBuf, uint16_t txBuf) {
+  resetTlsClient(rxBuf, txBuf);
+  if (!waitForClock()) return false;
+  g_tlsTrust = new BearSSL::X509List(rootsPem);
+  if (!g_tlsTrust || g_tlsTrust->getCount() == 0) return false;
+  g_tlsClient.setTrustAnchors(g_tlsTrust);
+  g_tlsClient.setX509Time(time(nullptr));
+  return true;
+}
+
+// GitHub stays unpinned on purpose: images are RSA-signed, the requests carry no secrets,
+// and this is the way to deliver new roots if a pinned one is replaced.
+void prepareOtaTlsClient(uint16_t rxBuf, uint16_t txBuf) {
+  resetTlsClient(rxBuf, txBuf);
+  g_tlsClient.setInsecure();
 }
 
 void captureTlsError(char* dst, size_t dstSize) {
@@ -384,6 +430,8 @@ void captureTlsError(char* dst, size_t dstSize) {
 
 void releaseTlsClient() {
   g_tlsClient.stop();
+  delete g_tlsTrust;
+  g_tlsTrust = nullptr;
   yield();
 }
 
@@ -968,7 +1016,14 @@ bool sendToVillageBot(bool online) {
     return false;
   }
 
-  prepareTlsClient(1024, 512);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    g_villageFailCount++;
+    g_lastVillageHttpCode = -102;
+    strlcpy(g_lastVillageSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastVillageSslErr));
+    releaseTlsClient();
+    diagLog("VLG", "FAIL ssl='%s'", g_lastVillageSslErr);
+    return false;
+  }
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1094,7 +1149,10 @@ size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
 }
 
 bool postLogChunk() {
-  prepareTlsClient(1024, 512);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    releaseTlsClient();
+    return false;
+  }
   HTTPClient http;
   http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
   http.setReuse(false);
@@ -1164,7 +1222,10 @@ bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
-  prepareTlsClient(1024, 512);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    releaseTlsClient();
+    return false;
+  }
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
@@ -1224,7 +1285,14 @@ bool sendTelegramMessage(const char* htmlText) {
     return false;
   }
 
-  prepareTlsClient(1024, 512);
+  if (!prepareTlsClient(TELEGRAM_ROOTS_PEM, 1024, 512)) {
+    g_tgFailCount++;
+    g_lastTgHttpCode = -102;
+    strlcpy(g_lastTgSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastTgSslErr));
+    releaseTlsClient();
+    diagLog("TG", "FAIL ssl='%s'", g_lastTgSslErr);
+    return false;
+  }
 
   static char url[160];
   snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
@@ -1345,7 +1413,7 @@ static const size_t OTA_SIG_LEN = 256;
 bool fetchOtaSignature(uint8_t* sig) {
   char url[160];
   snprintf(url, sizeof(url), "%s.sig", OTA_BIN_URL);
-  prepareTlsClient(1024, 512);
+  prepareOtaTlsClient(1024, 512);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.useHTTP10(true);
@@ -1399,7 +1467,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  prepareTlsClient(1024, 512);
+  prepareOtaTlsClient(1024, 512);
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1485,7 +1553,7 @@ void checkAndApplyOta() {
                        ? OTA_RX_BUF_LARGE
                        : OTA_RX_BUF_SMALL;
   diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
-  prepareTlsClient(rxBuf, 512);
+  prepareOtaTlsClient(rxBuf, 512);
   g_tlsClient.setTimeout(30000);
 
   int errCode = 0;
@@ -1725,6 +1793,14 @@ void setup() {
     diagLog("CFG", "Reset pin LOW at boot -> forcing portal");
   }
   runConfigPortal(forcePortalOnBoot);
+  configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
+
+  // After a crash look for an update before the first pinned handshake, so a crash there cannot lock the board out of OTA.
+  uint32_t resetCode = ESP.getResetInfoPtr()->reason;
+  if (resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST || resetCode == REASON_EXCEPTION_RST) {
+    diagLog("OTA", "Crash reset -> early update check");
+    checkAndApplyOta();
+  }
 
   // Initial mains measurement
   g_mainsState = sampleMains50Hz();

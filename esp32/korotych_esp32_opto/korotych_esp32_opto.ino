@@ -21,12 +21,13 @@
 #else
 #error "Missing secrets.h! Copy secrets.h.example to secrets.h and set VILLAGE_TOKEN and OTA URLs."
 #endif
+#include "tls_roots.h"
 #include "ota_pubkey.h"
 
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.5";
+static const char* FW_VERSION = "2.0.6";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -374,7 +375,14 @@ void diagLog(const char* tag, const char* fmt, ...) {
   }
 }
 
-void prepareTlsClient() {
+void prepareTlsClient(const char* rootsPem) {
+  g_tlsClient.stop();
+  g_tlsClient.setCACert(rootsPem);
+}
+
+// GitHub stays unpinned on purpose: images are RSA-signed, the requests carry no secrets,
+// and this is the way to deliver new roots if a pinned one is replaced.
+void prepareOtaTlsClient() {
   g_tlsClient.stop();
   g_tlsClient.setInsecure();
 }
@@ -993,7 +1001,7 @@ bool sendToVillageBot(bool online) {
     return false;
   }
 
-  prepareTlsClient();
+  prepareTlsClient(RENDER_ROOTS_PEM);
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1119,7 +1127,7 @@ size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
 }
 
 bool postLogChunk() {
-  prepareTlsClient();
+  prepareTlsClient(RENDER_ROOTS_PEM);
   HTTPClient http;
   http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
   http.setReuse(false);
@@ -1189,7 +1197,7 @@ bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
-  prepareTlsClient();
+  prepareTlsClient(RENDER_ROOTS_PEM);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
@@ -1249,7 +1257,7 @@ bool sendTelegramMessage(const char* htmlText) {
     return false;
   }
 
-  prepareTlsClient();
+  prepareTlsClient(TELEGRAM_ROOTS_PEM);
 
   char url[160];
   snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
@@ -1368,7 +1376,7 @@ static const size_t OTA_SIG_LEN = 256;
 bool fetchOtaSignature(uint8_t* sig) {
   char url[160];
   snprintf(url, sizeof(url), "%s.sig", OTA_BIN_URL);
-  prepareTlsClient();
+  prepareOtaTlsClient();
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.useHTTP10(true);
@@ -1421,7 +1429,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  prepareTlsClient();
+  prepareOtaTlsClient();
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1502,7 +1510,7 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleep(false);
-  prepareTlsClient();
+  prepareOtaTlsClient();
 
   int errCode = 0;
   char errMsg[96] = "";
