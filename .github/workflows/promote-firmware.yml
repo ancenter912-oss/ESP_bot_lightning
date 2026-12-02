@@ -8,6 +8,11 @@ on:
         required: true
         type: choice
         options: [esp8266, esp32]
+      expected_version:
+        description: "Promote only if beta is still this version (empty = any)"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   promote:
@@ -24,9 +29,14 @@ jobs:
       - name: Verify the beta signature and copy it to the stable channel
         env:
           BOARD: ${{ inputs.board }}
+          EXPECTED: ${{ inputs.expected_version }}
         run: |
           SRC="$BOARD/beta"
           VER=$(tr -d '\r\n' < "$SRC/version.txt")
+          if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$VER" ]; then
+            echo "ERROR: beta is v$VER, but v$EXPECTED was requested; refusing to promote an unverified build"
+            exit 1
+          fi
           { printf '%s\n' "$VER"; cat "$SRC/firmware.bin"; } | openssl dgst -sha256 -verify ota_public.pem -signature "$SRC/firmware.bin.sig"
           FILES="$BOARD/version.txt $BOARD/firmware.bin $BOARD/firmware.bin.sig"
           cp "$SRC/version.txt" "$SRC/firmware.bin" "$SRC/firmware.bin.sig" "$BOARD/"
