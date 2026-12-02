@@ -22,7 +22,7 @@ jobs:
         env:
           PORTAL_PASSWORD: ${{ secrets.PORTAL_PASSWORD }}
         run: |
-          SECRETS=esp32/korotych_esp32_opto/secrets.h
+          SECRETS=esp32/light_sensor_esp32_opto/secrets.h
           cp "$SECRETS.example" "$SECRETS"
           if [ -n "$PORTAL_PASSWORD" ]; then
             if ! printf '%s' "$PORTAL_PASSWORD" | LC_ALL=C grep -Eq '^[A-Za-z0-9._!@#%+=-]{8,63}$'; then
@@ -60,7 +60,7 @@ jobs:
           arduino-cli compile \
             --fqbn esp32:esp32:esp32:PartitionScheme=default \
             --output-dir build \
-            esp32/korotych_esp32_opto
+            esp32/light_sensor_esp32_opto
 
       - name: Build merged flash image (offset 0x0)
         run: |
@@ -70,33 +70,33 @@ jobs:
             exit 1
           fi
           python -m esptool --chip esp32 merge-bin --target-offset 0x0 \
-            -o build/korotych_esp32_opto.ino.merged.bin \
+            -o build/light_sensor_esp32_opto.ino.merged.bin \
             --flash-mode dio --flash-freq 40m --flash-size 4MB \
-            0x1000 build/korotych_esp32_opto.ino.bootloader.bin \
-            0x8000 build/korotych_esp32_opto.ino.partitions.bin \
+            0x1000 build/light_sensor_esp32_opto.ino.bootloader.bin \
+            0x8000 build/light_sensor_esp32_opto.ino.partitions.bin \
             0xe000 "$BOOT_APP0" \
-            0x10000 build/korotych_esp32_opto.ino.bin
+            0x10000 build/light_sensor_esp32_opto.ino.bin
 
       - name: Upload compiled firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: esp32-firmware-bin
           path: |
-            build/korotych_esp32_opto.ino.bin
-            build/korotych_esp32_opto.ino.merged.bin
+            build/light_sensor_esp32_opto.ino.bin
+            build/light_sensor_esp32_opto.ino.merged.bin
 
       - name: Publish beta Pull-OTA firmware binaries and version.txt to main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
-          FW_VER=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' esp32/korotych_esp32_opto/korotych_esp32_opto.ino)
+          FW_VER=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' esp32/light_sensor_esp32_opto/light_sensor_esp32_opto.ino)
           if [ -z "$FW_VER" ]; then
             echo "ERROR: Could not extract FW_VERSION from .ino"
             exit 1
           fi
           mkdir -p esp32/beta
-          cp build/korotych_esp32_opto.ino.bin esp32/beta/firmware.bin
+          cp build/light_sensor_esp32_opto.ino.bin esp32/beta/firmware.bin
           if [ -z "$OTA_SIGNING_KEY" ]; then
             echo "ERROR: secret OTA_SIGNING_KEY is not set; refusing to publish an unsigned OTA image"
             exit 1
@@ -107,7 +107,7 @@ jobs:
           { printf '%s\n' "$FW_VER"; cat esp32/beta/firmware.bin; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out esp32/beta/firmware.bin.sig
           rm -f "$OTA_KEY_FILE"
           { printf '%s\n' "$FW_VER"; cat esp32/beta/firmware.bin; } | openssl dgst -sha256 -verify ota_public.pem -signature esp32/beta/firmware.bin.sig
-          cp build/korotych_esp32_opto.ino.merged.bin esp32/beta/firmware.merged.bin
+          cp build/light_sensor_esp32_opto.ino.merged.bin esp32/beta/firmware.merged.bin
           printf '%s\n' "$FW_VER" > esp32/beta/version.txt
           FILES="esp32/beta/firmware.bin esp32/beta/firmware.bin.sig esp32/beta/firmware.merged.bin esp32/beta/version.txt"
           if git diff --quiet -- $FILES && [ -z "$(git ls-files --others --exclude-standard -- $FILES)" ]; then

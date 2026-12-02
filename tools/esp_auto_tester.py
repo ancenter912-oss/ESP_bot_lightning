@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive Step-by-Step Automated Tester for Korotych ESP32 / ESP8266 Opto Sensor (v1.0.2+)
+Interactive Step-by-Step Automated Tester for Light Sensor ESP32 / ESP8266 (v1.0.2+)
 Supports automatic report upload to @korotych_dev_bot via Telegram Bot API.
 
 Usage:
@@ -57,7 +57,8 @@ BOARD_FAMILIES = {
         "pins": "G (7-й справа) и D5 (8-й справа)",
     },
 }
-STATUS_HEADERS = tuple(f"=== Korotych {family} Diagnostics ===" for family in BOARD_FAMILIES)
+PRODUCT_NAMES = ("Light Sensor", "Korotych")
+STATUS_HEADERS = tuple(f"=== {product} {family} Diagnostics ===" for product in PRODUCT_NAMES for family in BOARD_FAMILIES)
 DUMP_END_MARKERS = tuple(f"----- END {family} DIAG DUMP -----" for family in BOARD_FAMILIES)
 
 RE_WIFI = re.compile(
@@ -443,7 +444,7 @@ class EspTester:
 
     def run_all(self, stress_cycles: int = 3):
         print("\n============================================================")
-        print("  АВТОМАТИЧЕСКИЙ ТЕСТЕР ПЛАТЫ ESP32 / ESP8266 (Korotych v1.0.2+)")
+        print("  АВТОМАТИЧЕСКИЙ ТЕСТЕР ПЛАТЫ ESP32 / ESP8266 (Light Sensor v1.0.2+)")
         print("============================================================")
 
         # STEP 1: Handshake & STATUS
@@ -501,7 +502,7 @@ class EspTester:
                     body1 = r1.read().decode("utf-8", errors="replace")
                 with urllib.request.urlopen(f"http://{ip}/diag", timeout=8) as r2:
                     body2 = r2.read().decode("utf-8", errors="replace")
-                if any(f"Korotych {name} Diagnostics" in body1 for name in BOARD_FAMILIES) and "PERSISTED LOGS" in body2:
+                if any(f"{product} {name} Diagnostics" in body1 for product in PRODUCT_NAMES for name in BOARD_FAMILIES) and "PERSISTED LOGS" in body2:
                     self.record("Шаг 2 — HTTP /status и /diag", "PASS", f"http://{ip}/diag доступен ({len(body2)} байт)")
                 else:
                     self.record("Шаг 2 — HTTP /status и /diag", "WARN", "Ответ получен, но формат неполный")
@@ -662,7 +663,7 @@ class EspTester:
 
 
 def run_self_test():
-    sample_status = """=== Korotych ESP8266 Diagnostics ===
+    sample_status = """=== Light Sensor ESP8266 Diagnostics ===
 fw_version: 1.0.2
 sensor_id: esp_a1b2c3
 sensor_label: Test Bench
@@ -693,7 +694,7 @@ endpoints: /status | /diag (download full log) | /clear
     st_fail, iss_fail = evaluate_memory(11500, 14000, 42, board="ESP8266")
     assert st_fail == "FAIL" and len(iss_fail) == 3, (st_fail, iss_fail)
 
-    sample_esp32 = sample_status.replace("Korotych ESP8266 Diagnostics", "Korotych ESP32 Diagnostics").replace(
+    sample_esp32 = sample_status.replace("Light Sensor ESP8266 Diagnostics", "Light Sensor ESP32 Diagnostics").replace(
         "sensor_id:", "board: ESP32 DevKit V1\nsensor_id:"
     )
     sample_esp32 = (

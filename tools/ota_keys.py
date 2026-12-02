@@ -21,8 +21,8 @@ KEY_DIR = Path.home() / ".korotych-ota"
 PRIVATE_KEY = KEY_DIR / "ota_signing_private.pem"
 PUBLIC_KEY = REPO_ROOT / "ota_public.pem"
 HEADERS = (
-    REPO_ROOT / "esp8266" / "korotych_esp8266_opto" / "ota_pubkey.h",
-    REPO_ROOT / "esp32" / "korotych_esp32_opto" / "ota_pubkey.h",
+    REPO_ROOT / "esp8266" / "light_sensor_esp8266_opto" / "ota_pubkey.h",
+    REPO_ROOT / "esp32" / "light_sensor_esp32_opto" / "ota_pubkey.h",
 )
 DEFAULT_REPO = "ancenter912-oss/ESP_bot_lightning"
 

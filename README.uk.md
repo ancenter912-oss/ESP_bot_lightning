@@ -1,4 +1,4 @@
-# ESP_bot_lightning — датчики наявності 220 В (Коротич)
+# ESP_bot_lightning — датчики наявності 220 В
 
 [English](README.md) · **Українська**
 
@@ -17,8 +17,8 @@
 
 ```text
 esp32/
-├── korotych_esp32_opto/
-│   ├── korotych_esp32_opto.ino     # Прошивка ESP32 (FW_VERSION)
+├── light_sensor_esp32_opto/
+│   ├── light_sensor_esp32_opto.ino     # Прошивка ESP32 (FW_VERSION)
 │   ├── ota_pubkey.h                # Публічний ключ для перевірки підпису OTA
 │   ├── tls_roots.h                 # Закріплені кореневі сертифікати (Render, Telegram)
 │   ├── secrets.h.example           # Шаблон локальних секретів (скопіювати в secrets.h)
@@ -28,8 +28,8 @@ esp32/
 ├── firmware.merged.bin             # Повний образ stable (0x0)
 └── beta/                           # Канал beta: той самий набір файлів, публікує CI
 esp8266/
-├── korotych_esp8266_opto/
-│   ├── korotych_esp8266_opto.ino   # Прошивка ESP8266
+├── light_sensor_esp8266_opto/
+│   ├── light_sensor_esp8266_opto.ino   # Прошивка ESP8266
 │   ├── ota_pubkey.h
 │   ├── tls_roots.h
 │   └── secrets.h.example
@@ -149,7 +149,7 @@ python tools/esp_flasher.py --board esp32
 python tools/esp_flasher.py --lang uk
 ```
 
-Інтерфейс англійською та українською: мову можна вибрати в правому верхньому куті вікна або параметром `--lang en|uk`. Вибір запам'ятовується; під час першого запуску програма вмикає українську на українській або російській Windows, інакше — англійську. `flash_esp.bat` сам встановлює `pyserial`, `cryptography` і `esptool`, якщо їх немає.
+Інтерфейс англійською та українською: мову можна вибрати в правому верхньому куті вікна або параметром `--lang en|uk`. Вибір зберігається у `LightBotESPFlasher.settings.json` поруч з exe (портативно, нічого не встановлюється; `%APPDATA%` — лише якщо папка exe лише для читання); під час першого запуску програма вмикає українську на українській або російській Windows, інакше — англійську. `flash_esp.bat` сам встановлює `pyserial`, `cryptography` і `esptool`, якщо їх немає.
 
 **Кілька плат через USB-хаб (паралельно).** У програмі: підключіть плати до хаба → «Прошити всі USB-плати» (або виділіть рядки в таблиці → «Прошити виділені»). Галочка «Автоматично прошивати кожну нову підключену плату» вмикає конвеєр: кожна підключена плата прошивається одразу. Поле «Одночасно прошивати до N плат» обмежує навантаження на хаб (за замовчуванням 8). Статус кожної плати — у колонці «Статус», рядки журналу позначені `[COMx]`.
 
@@ -188,15 +188,15 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 3. Прошийте його напряму через `esptool` (програма завжди віддає перевагу підписаній stable-збірці з `main`):
 
 ```powershell
-python -m esptool --chip esp32 --port COM5 write_flash 0x0 korotych_esp32_opto.ino.merged.bin
-python -m esptool --chip esp8266 --port COM4 write_flash 0x0 korotych_esp8266_opto.ino.bin
+python -m esptool --chip esp32 --port COM5 write_flash 0x0 light_sensor_esp32_opto.ino.merged.bin
+python -m esptool --chip esp8266 --port COM4 write_flash 0x0 light_sensor_esp8266_opto.ino.bin
 ```
 
 Інший шлях: злити гілку в `main` і перевести тестову плату на канал beta (`CHANNEL beta` у монітор порту або `--channel beta` у програмі) — вона отримає підписану beta-збірку по повітрю.
 
 ### 3. Arduino IDE 2.x
 
-1. Скопіюйте `esp32/korotych_esp32_opto/secrets.h.example` → `secrets.h`.
+1. Скопіюйте `esp32/light_sensor_esp32_opto/secrets.h.example` → `secrets.h`.
 2. Additional boards manager URL: `https://espressif.github.io/arduino-esp32/package_esp32_index.json`.
 
 | Параметр | Значення |
@@ -212,13 +212,13 @@ python -m esptool --chip esp8266 --port COM4 write_flash 0x0 korotych_esp8266_op
 
 ## Первинне налаштування: Captive Portal
 
-1. Нова (чиста) плата піднімає мережу **`Korotych-Light-Setup`** (тайм-аут 300 с, потім перезавантаження).
+1. Нова (чиста) плата піднімає мережу **`Light-Sensor-Setup`** (тайм-аут 300 с, потім перезавантаження).
    - **ESP8266:** перший пароль мережі — `adminadmin`, портал вимагає задати свій (від 8 символів). Повне скидання повертає `adminadmin`. Бот цей пароль не отримує і не змінює.
    - **ESP32:** пароль мережі — надісланий ботом, інакше секрет репозиторію `PORTAL_PASSWORD`, вшитий CI (`secrets.h` для локальної збірки).
 2. Підключіться з телефона; якщо сторінка не відкрилася — `http://192.168.4.1`.
 3. **Configure WiFi** → мережа **2,4 ГГц** → пароль.
 4. Заповніть поля:
-   - вулиця / точка датчика;
+   - **вулиця (обов'язково)**, без номера будинку: прошивка сама прибирає номер будинку чи квартири в кінці, тож адміністратор бачить лише вулицю. Поле з поточним значенням показується щоразу, коли портал відкривається знову;
    - токен особистого бота і Chat ID (за бажанням);
    - токен селища `X-Meter-Token` (за бажанням).
 

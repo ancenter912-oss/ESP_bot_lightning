@@ -1,5 +1,5 @@
 {
-  "name": "Korotych Opto Sensor",
+  "name": "Light Sensor",
   "version": "2.0.5",
   "new_install_prompt_erase": true,
   "builds": [

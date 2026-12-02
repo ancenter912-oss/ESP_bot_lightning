@@ -14,7 +14,7 @@ No install needed to flash from a browser (Chrome or Edge): the `docs/index.html
 
 1. Connect the board with a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 (WCH) or CP210x (Silicon Labs) driver.
 2. Close any serial monitor and the Arduino IDE: they hold the COM port.
-3. Run `LightBotESPFlasher.exe`. Choose the board: ESP8266 or ESP32.
+3. Run `LightBotESPFlasher.exe` (a single portable file, no installation). Choose the board: ESP8266 or ESP32. Before erasing, the flasher reads the chip on every COM port and stops that port if the connected board differs from the selected one, so a wrong choice writes nothing.
 4. Choose the mode (see below) and press **Flash all USB boards**. You can connect several boards through a USB hub and flash them all at once.
 5. Wait for the "done" status and the firmware version in the log. Do not unplug the cable earlier.
 6. Then set up the board: Wi-Fi and bot connection (see [After flashing](#after-flashing)).
@@ -61,7 +61,7 @@ python tools/esp_flasher.py --self-test
 | `--max-parallel N` | How many boards at once (default 8) |
 | `--keep-config` | Do not erase flash, keep Wi-Fi and the key |
 | `--baud N` | Speed (default 460800) |
-| `--server https://...` | Bot address stored on the board (default: the Korotych bot). Changing it clears the token, personal key and portal password |
+| `--server https://...` | Bot address stored on the board (default: the shared bot). Changing it clears the token, personal key and portal password |
 | `--village "Name"` | Village label stored on the board |
 | `--channel beta\|stable` | Over-the-air update channel |
 | `--guide` | Print the step-by-step guide |
@@ -73,7 +73,7 @@ Requires Python 3.11+ and the `esptool`, `pyserial`, `cryptography` packages.
 
 ## After flashing
 
-1. A new board opens the `Korotych-Light-Setup` Wi-Fi network. Connect from a phone, choose your home Wi-Fi, enter its password and a location name (for example, a street).
+1. A new board opens the `Light-Sensor-Setup` Wi-Fi network. Connect from a phone, choose your home Wi-Fi, enter its password and the street (required, without a house number).
 2. Leave the token fields empty: an empty field means "keep", a `-` clears the value. ESP8266: the initial access point password is `adminadmin`, and the portal requires you to set your own (8+ characters). ESP32 uses the password pushed by the bot, otherwise `PORTAL_PASSWORD` from the repository secret or `secrets.h`.
 3. The sensor requests a connection to the shared bot by itself. The admin receives "New sensor requests connection" and has to press "Approve".
 4. Check: in the bot open Admin → Sensors; the sensor must be online. Without soldering you can short `D5` and `G` (ESP8266) or `D13` and `GND` (ESP32): the bot shows "power on".
@@ -108,7 +108,7 @@ ESP32 rolls back to the previous firmware if the new one cannot reach the update
 | `Connecting...` never passes (ESP32) | Hold `BOOT`, release once writing starts |
 | "Firmware signature mismatch" | Files on GitHub were being updated during the download: retry in a minute. If it repeats, do not flash: the image is corrupted or tampered with |
 | "Could not download from GitHub" | No internet: the bundled firmware will be used |
-| After flashing the LED blinks and the board is offline | Connect to `Korotych-Light-Setup` and enter Wi-Fi again |
+| After flashing the LED blinks and the board is offline | Connect to `Light-Sensor-Setup` and enter Wi-Fi again |
 
 ## For developers
 
