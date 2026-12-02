@@ -143,18 +143,20 @@ This is a **clean install**: the ESP32 image `firmware.merged.bin` is written at
 
 ```powershell
 tools\flash_esp.bat
-tools\flash_esp.bat --cli --board esp32 --port COM5
-tools\flash_esp.bat --cli --board esp32 --port COM5 --keep-config
+tools\flash_esp.bat --cli --port COM5
+tools\flash_esp.bat --cli --port COM5 --keep-config
 python tools/esp_flasher.py --board esp32
 python tools/esp_flasher.py --lang uk
 ```
+
+The board type is detected on each port automatically (`--board auto`, the default; **Auto** in the GUI), so ESP32 and ESP8266 boards can be mixed in one batch. `--board esp32|esp8266` forces one type and refuses a port with a different chip; ESP8285 and other chips are always refused.
 
 The interface is in English and Ukrainian: pick the language in the top-right corner of the window or pass `--lang en|uk`. The choice is remembered in `LightBotESPFlasher.settings.json` next to the exe (portable: nothing is installed; `%APPDATA%` is used only if the exe folder is read-only); on first start the flasher uses Ukrainian on a Ukrainian or Russian Windows and English otherwise. `flash_esp.bat` installs `pyserial`, `cryptography` and `esptool` if they are missing.
 
 **Several boards through a USB hub (in parallel).** In the GUI: plug the boards into the hub → "Flash all USB boards" (or select rows → "Flash selected"). The "Automatically flash every new board" checkbox enables a pipeline: each plugged-in board is flashed right away. "Flash up to N boards at once" limits the load on the hub (default 8). Each board's status is shown in the "Status" column; log lines are tagged `[COMx]`.
 
 ```powershell
-tools\flash_esp.bat --cli --board esp32 --all
+tools\flash_esp.bat --cli --all
 tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 ```
 

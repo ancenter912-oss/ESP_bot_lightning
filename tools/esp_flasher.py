@@ -23,6 +23,7 @@ import serial
 from serial.tools import list_ports
 
 DEFAULT_BOARD = "esp32"
+AUTO_BOARD = "auto"
 REPO_RAW_ROOT = "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main"
 REPO_COMMIT_API = "https://api.github.com/repos/ancenter912-oss/ESP_bot_lightning/commits/main"
 BOARD_PROFILES = {
@@ -55,7 +56,12 @@ DETECT_BAUD = 115200
 UNSUPPORTED_CHIP_PREFIXES = ("ESP8285",)
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
-        "board_label_esp32": "ESP32 (default)",
+        "board_label_auto": "Auto (detect board)",
+        "board_label_esp32": "ESP32",
+        "board_hint_auto": "Detects ESP32 or ESP8266 on each port and writes the matching firmware. Mixed boards in one batch are fine.",
+        "board_name_auto": "Auto-detect (ESP32 / ESP8266)",
+        "board_firmware_missing": "{board} firmware is unavailable, {board} boards will be skipped: {error}",
+        "no_board_firmware": "{port}: {board} firmware is unavailable; nothing was written.",
         "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
         "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. If flashing does not start, hold the BOOT button.",
         "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
@@ -82,6 +88,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "github_failed": "Could not download from GitHub ({error}). Trying the bundled copy...",
         "using_bundled": "Using bundled firmware v{ver} ({size} bytes). It may be older than the version on GitHub; the board updates itself over the air after boot.",
         "no_firmware": "Could not download the firmware from GitHub, and the bundled copy {path} was not found.",
+        "sig_hard_stop": "STOP: firmware signature check failed ({error}). Flashing is cancelled; the bundled copy is NOT used after a signature failure. Do not flash this firmware: download the flasher again from the official source.",
+        "local_downgrade": "STOP: the bundled firmware v{local} is older than the current version v{remote} on GitHub. Downgrade is refused. Check your internet connection and try again, or download a newer flasher.",
         "esptool_exit": "esptool exited with code {code}",
         "no_port": "No COM port selected",
         "file_missing": "Firmware file not found: {path}",
@@ -155,7 +163,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "cli_total": "[INFO] Succeeded {ok}/{total}",
     },
     "uk": {
-        "board_label_esp32": "ESP32 (за замовчуванням)",
+        "board_label_auto": "Авто (визначити плату)",
+        "board_label_esp32": "ESP32",
+        "board_hint_auto": "Визначає ESP32 чи ESP8266 на кожному порту і записує відповідну прошивку. Різні плати в одній партії — без проблем.",
+        "board_name_auto": "Автовизначення (ESP32 / ESP8266)",
+        "board_firmware_missing": "Прошивка {board} недоступна, плати {board} буде пропущено: {error}",
+        "no_board_firmware": "{port}: прошивка {board} недоступна; нічого не записано.",
         "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
         "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. Якщо прошивка не стартує, утримуйте кнопку BOOT.",
         "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
@@ -182,6 +195,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "github_failed": "Не вдалося завантажити з GitHub ({error}). Пробуємо вбудовану копію...",
         "using_bundled": "Використовується вбудована прошивка v{ver} ({size} байт). Вона може бути старішою за версію на GitHub; після запуску плата сама оновиться по повітрю.",
         "no_firmware": "Не вдалося завантажити прошивку з GitHub, а вбудовану копію {path} не знайдено.",
+        "sig_hard_stop": "СТОП: перевірка підпису прошивки не пройшла ({error}). Прошивку скасовано; вбудовану копію після збою підпису НЕ використовуємо. Не прошивайте цей файл: завантажте прошивальник знову з офіційного джерела.",
+        "local_downgrade": "СТОП: вбудована прошивка v{local} старіша за актуальну v{remote} на GitHub. Пониження версії заборонено. Перевірте інтернет і повторіть спробу або завантажте новіший прошивальник.",
         "esptool_exit": "esptool завершився з кодом {code}",
         "no_port": "Не вибрано COM-порт",
         "file_missing": "Файл прошивки не знайдено: {path}",
@@ -377,6 +392,14 @@ def board_ui_hint(board: str) -> str:
     return tr(f"board_hint_{board}")
 
 
+def board_short(board: str) -> str:
+    return " / ".join(b.upper() for b in BOARD_PROFILES) if board == AUTO_BOARD else board.upper()
+
+
+def board_name(board: str) -> str:
+    return tr("board_name_auto") if board == AUTO_BOARD else BOARD_PROFILES[board]["name"]
+
+
 USB_UART_HINTS = (
     "ch340",
     "ch341",
@@ -544,15 +567,28 @@ def verify_firmware_signature(app: bytes, version: str, signature: bytes, pem: O
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import padding
     except ImportError as exc:
-        raise ValueError(tr("no_cryptography")) from exc
+        raise SignatureError(tr("no_cryptography")) from exc
     key_pem = (pem or OTA_PUBLIC_KEY_PEM).strip()
     if not key_pem:
-        raise ValueError(tr("no_pubkey"))
+        raise SignatureError(tr("no_pubkey"))
     public_key = serialization.load_pem_public_key(key_pem.encode("utf-8"))
     try:
         public_key.verify(signature, f"{version}\n".encode("utf-8") + app, padding.PKCS1v15(), hashes.SHA256())
     except InvalidSignature as exc:
-        raise ValueError(tr("bad_signature")) from exc
+        raise SignatureError(tr("bad_signature")) from exc
+
+
+class SignatureError(ValueError):
+    pass
+
+
+class SecurityStopError(RuntimeError):
+    pass
+
+
+def _version_tuple(text: str) -> Optional[tuple[int, ...]]:
+    match = re.search(r"[0-9]+(?:\.[0-9]+)*", text or "")
+    return tuple(int(x) for x in match.group(0).split(".")) if match else None
 
 
 def _verify_image_set(
@@ -562,10 +598,10 @@ def _verify_image_set(
     if ALLOW_UNSIGNED:
         return
     if not signature:
-        raise ValueError(tr("no_sig_file", name=SIGNATURE_NAME))
+        raise SignatureError(tr("no_sig_file", name=SIGNATURE_NAME))
     verify_firmware_signature(app, version, signature)
     if board == "esp32" and not keep_config and data[ESP32_APP_OFFSET:ESP32_APP_OFFSET + len(app)] != app:
-        raise ValueError(tr("merged_unsigned_app"))
+        raise SignatureError(tr("merged_unsigned_app"))
 
 
 def fetch_latest_firmware(
@@ -580,11 +616,13 @@ def fetch_latest_firmware(
     target_bin = dest_dir / bin_name
     is_merged = board == "esp32" and not keep_config
 
+    remote_ver: Optional[str] = None
     for attempt in (1, 2):
         try:
             _emit(log_cb, tr("check_version", board=board.upper()))
             raw_base = resolve_raw_base(board)
             ver = fetch_remote_version(board, timeout=10.0, base=raw_base)
+            remote_ver = ver
             _emit(log_cb, tr("downloading", name=bin_name, ver=ver))
             data = _download_bytes(f"{raw_base}/{bin_name}", timeout=60.0)
             app = _download_bytes(f"{raw_base}/{APP_BIN_NAME}", timeout=60.0) if is_merged else data
@@ -601,6 +639,8 @@ def fetch_latest_firmware(
                 _emit(log_cb, tr("github_updating", error=exc))
                 time.sleep(3.0)
                 continue
+            if isinstance(exc, SignatureError):
+                raise SecurityStopError(tr("sig_hard_stop", error=exc)) from exc
             _emit(log_cb, tr("github_failed", error=exc))
             break
 
@@ -616,12 +656,57 @@ def fetch_latest_firmware(
             ver = "local"
             if local_ver_file.is_file():
                 ver = local_ver_file.read_text(encoding="utf-8", errors="replace").strip() or "local"
-            _verify_image_set(data, app, ver, signature, board, keep_config)
+            remote_t = _version_tuple(remote_ver) if remote_ver else None
+            local_t = _version_tuple(ver)
+            if remote_t is not None and (local_t is None or local_t < remote_t):
+                raise SecurityStopError(tr("local_downgrade", local=ver, remote=remote_ver))
+            try:
+                _verify_image_set(data, app, ver, signature, board, keep_config)
+            except SignatureError as exc:
+                raise SecurityStopError(tr("sig_hard_stop", error=exc)) from exc
             target_bin.write_bytes(data)
             _emit(log_cb, tr("using_bundled", ver=ver, size=len(data)))
             return target_bin, ver, "Local"
 
     raise RuntimeError(tr("no_firmware", path=f"{BOARD_PROFILES[board]['local_dir']}/{bin_name}"))
+
+
+def fetch_firmware_set(
+    dest_dir: Path,
+    keep_config: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[dict[str, str], str, str]:
+    bins: dict[str, str] = {}
+    versions: list[str] = []
+    sources: list[str] = []
+    errors: list[str] = []
+    for board in BOARD_PROFILES:
+        try:
+            path, ver, src = fetch_latest_firmware(dest_dir / board, board=board, keep_config=keep_config, log_cb=log_cb)
+        except SecurityStopError:
+            raise
+        except Exception as exc:
+            errors.append(f"{board.upper()}: {exc}")
+            _emit(log_cb, tr("board_firmware_missing", board=board.upper(), error=exc))
+            continue
+        bins[board] = str(path)
+        versions.append(f"{ver} ({board.upper()})")
+        if src not in sources:
+            sources.append(src)
+    if not bins:
+        raise RuntimeError("; ".join(errors))
+    return bins, " / ".join(versions), "+".join(sources)
+
+
+def prepare_firmware(
+    dest_dir: Path,
+    board: str,
+    keep_config: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[Path | dict[str, str], str, str]:
+    if board == AUTO_BOARD:
+        return fetch_firmware_set(dest_dir, keep_config=keep_config, log_cb=log_cb)
+    return fetch_latest_firmware(dest_dir, board=board, keep_config=keep_config, log_cb=log_cb)
 
 
 class _LineCaptureStream(io.TextIOBase):
@@ -711,13 +796,18 @@ def detect_board(port: str, log_cb: Optional[Callable[[str], None]] = None) -> t
     return parse_chip_board(lines)
 
 
-def ensure_board_matches(port: str, board: str, log_cb: Optional[Callable[[str], None]] = None) -> None:
+def resolve_board(port: str, log_cb: Optional[Callable[[str], None]] = None) -> str:
     found, chip = detect_board(port, log_cb=log_cb)
     if not found:
         raise ValueError(tr("board_unknown", port=port))
     if found == "unsupported":
         raise ValueError(tr("board_unsupported", port=port, chip=chip))
     _emit(log_cb, tr("detected", port=port, board=board_ui_label(found), chip=chip))
+    return found
+
+
+def ensure_board_matches(port: str, board: str, log_cb: Optional[Callable[[str], None]] = None) -> None:
+    found = resolve_board(port, log_cb=log_cb)
     if found != board:
         raise ValueError(tr("board_mismatch", port=port, found=board_ui_label(found), selected=board_ui_label(board)))
 
@@ -729,6 +819,7 @@ def flash_firmware(
     keep_config: bool = False,
     baud: int = 460800,
     log_cb: Optional[Callable[[str], None]] = None,
+    check_board: bool = True,
 ) -> None:
     if not port:
         raise ValueError(tr("no_port"))
@@ -739,7 +830,8 @@ def flash_firmware(
     offset = firmware_offset(board, keep_config)
 
     try:
-        ensure_board_matches(port, board, log_cb=log_cb)
+        if check_board:
+            ensure_board_matches(port, board, log_cb=log_cb)
         if not keep_config:
             _emit(log_cb, tr("erasing", port=port))
             run_esptool_args(base_args + ["erase-flash"], log_cb=log_cb)
@@ -859,7 +951,7 @@ def provision_board(
 
 
 def _flash_job_worker(
-    port: str, bin_path: str, board: str, keep_config: bool, baud: int, events, setup: tuple = (),
+    port: str, bin_path: str | dict[str, str], board: str, keep_config: bool, baud: int, events, setup: tuple = (),
     lang: str = DEFAULT_LANG,
 ) -> None:
     set_lang(lang)
@@ -868,7 +960,14 @@ def _flash_job_worker(
         events.put(("log", port, msg))
 
     try:
-        flash_firmware(port, Path(bin_path), board=board, keep_config=keep_config, baud=baud, log_cb=log)
+        if board == AUTO_BOARD:
+            board = resolve_board(port, log_cb=log)
+            path = bin_path.get(board, "") if isinstance(bin_path, dict) else ""
+            if not path:
+                raise ValueError(tr("no_board_firmware", port=port, board=board_ui_label(board)))
+            flash_firmware(port, Path(path), board=board, keep_config=keep_config, baud=baud, log_cb=log, check_board=False)
+        else:
+            flash_firmware(port, Path(bin_path), board=board, keep_config=keep_config, baud=baud, log_cb=log)
         if setup:
             provision_board(port, list(setup), log_cb=log)
         status = verify_boot_status(port, log_cb=log)
@@ -883,7 +982,7 @@ def _start_process_job(
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=_flash_job_worker,
-        args=(port, str(bin_path), board, keep_config, baud, events, setup, LANG),
+        args=(port, bin_path if isinstance(bin_path, dict) else str(bin_path), board, keep_config, baud, events, setup, LANG),
         daemon=True,
     )
     proc.start()
@@ -892,7 +991,7 @@ def _start_process_job(
 
 def flash_many(
     ports: list[str],
-    bin_path: Path,
+    bin_path: Path | dict[str, str],
     board: str = DEFAULT_BOARD,
     keep_config: bool = False,
     baud: int = 460800,
@@ -1001,7 +1100,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.geometry(f"{max(760, self.winfo_width())}x{height}")
 
         def _idle_banner_text(self) -> str:
-            return tr("idle_banner", board=self.board_var.get().upper())
+            return tr("idle_banner", board=board_short(self.board_var.get()))
 
         def _build_ui(self) -> None:
             pad = {"padx": 14, "pady": 6}
@@ -1024,7 +1123,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             board_row = ttk.Frame(board_box)
             board_row.pack(fill="x", padx=10, pady=(6, 2))
             self.board_buttons = []
-            for key in BOARD_PROFILES:
+            for key in (AUTO_BOARD, *BOARD_PROFILES):
                 btn = ttk.Radiobutton(
                     board_row,
                     text=board_ui_label(key),
@@ -1200,20 +1299,23 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
         def _start_version_check(self) -> None:
             board = self.board_var.get()
             keep_config = self.keep_config_var.get()
-            short = board.upper()
-            self.version_var.set(tr("version_checking_board", board=short))
+            targets = list(BOARD_PROFILES) if board == AUTO_BOARD else [board]
+            self.version_var.set(tr("version_checking_board", board=board_short(board)))
 
-            def worker() -> None:
+            def check(target: str) -> str:
+                short = target.upper()
                 try:
-                    ver = fetch_remote_version(board, timeout=8.0, base=resolve_raw_base(board))
-                    text = tr("version_remote", board=short, ver=ver)
+                    ver = fetch_remote_version(target, timeout=8.0, base=resolve_raw_base(target))
+                    return tr("version_remote", board=short, ver=ver)
                 except Exception:
-                    fb = get_local_fallback_dir(board, keep_config)
+                    fb = get_local_fallback_dir(target, keep_config)
                     if fb is not None and (fb / "version.txt").is_file():
                         lv = (fb / "version.txt").read_text(encoding="utf-8", errors="replace").strip()
-                        text = tr("version_offline", board=short, ver=lv)
-                    else:
-                        text = tr("version_unreachable", board=short)
+                        return tr("version_offline", board=short, ver=lv)
+                    return tr("version_unreachable", board=short)
+
+            def worker() -> None:
+                text = "\n".join(check(target) for target in targets)
                 self._queue.put(("version", (board, keep_config, text)))
 
             threading.Thread(target=worker, daemon=True).start()
@@ -1262,7 +1364,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             elif ports:
                 self.port_status_var.set(tr("ports_other"))
             else:
-                self.port_status_var.set(tr("ports_none", board=self.board_var.get().upper()))
+                self.port_status_var.set(tr("ports_none", board=board_short(self.board_var.get())))
 
             self._known_ports = current_devs
             if self._initial_scan_done and self.auto_flash_var.get() and new_usb_devs:
@@ -1299,7 +1401,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             ports = sorted({p for p in ports if p and p not in self._active_ports})
             if not ports:
                 if not self._active_ports:
-                    self._set_banner(tr("no_free_ports", board=board.upper()), "err")
+                    self._set_banner(tr("no_free_ports", board=board_short(board)), "err")
                 return
             keep_config = self.keep_config_var.get()
             try:
@@ -1320,12 +1422,12 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 self._render_port_row(port)
             self._update_busy_state()
             self._set_banner(
-                tr("flashing_banner", board=board.upper(), count=len(ports), ports=", ".join(ports)), "info"
+                tr("flashing_banner", board=board_short(board), count=len(ports), ports=", ".join(ports)), "info"
             )
             self._append_log(
                 tr(
                     "batch_start_log",
-                    name=BOARD_PROFILES[board]["name"],
+                    name=board_name(board),
                     ports=", ".join(ports),
                     erase=not keep_config,
                     limit=limit,
@@ -1343,12 +1445,12 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 results: dict[str, dict] = {}
                 try:
                     with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
-                        bin_path, ver, src = fetch_latest_firmware(
-                            Path(tmp), board=board, keep_config=keep_config, log_cb=log
+                        firmware, ver, src = prepare_firmware(
+                            Path(tmp), board, keep_config=keep_config, log_cb=log
                         )
                         results = flash_many(
                             ports,
-                            bin_path,
+                            firmware,
                             board=board,
                             keep_config=keep_config,
                             baud=baud,
@@ -1441,12 +1543,12 @@ def run_cli_flash(
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     setup: tuple = (),
 ) -> int:
-    print(tr("cli_platform", name=BOARD_PROFILES[board]["name"]))
+    print(tr("cli_platform", name=board_name(board)))
     ports = [p for p in (ports or []) if p]
     if not ports:
         detected = detect_esp_ports()
         if not detected:
-            print(tr("cli_no_ports", board=board.upper()))
+            print(tr("cli_no_ports", board=board_short(board)))
             return 1
         if flash_all:
             ports = [p["device"] for p in detected if p["score"] > 0]
@@ -1467,10 +1569,10 @@ def run_cli_flash(
 
     try:
         with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
-            bin_path, ver, src = fetch_latest_firmware(Path(tmp), board=board, keep_config=keep_config)
+            firmware, ver, src = prepare_firmware(Path(tmp), board, keep_config=keep_config)
             results = flash_many(
                 ports,
-                bin_path,
+                firmware,
                 board=board,
                 keep_config=keep_config,
                 baud=baud,
@@ -1605,11 +1707,46 @@ def run_self_test() -> int:
             try:
                 fetch_latest_firmware(sig_path / "unsigned_out", board="esp8266", local_fallback_dir=unsigned_dir)
                 raise AssertionError("unsigned local image was accepted")
-            except ValueError:
+            except RuntimeError:
                 pass
             (unsigned_dir / "firmware.bin.sig").write_bytes(signature)
             out, ver, src = fetch_latest_firmware(sig_path / "signed_out", board="esp8266", local_fallback_dir=unsigned_dir)
             assert src == "Local" and ver == sig_ver
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=tampered_download), \
+                mock.patch.object(time, "sleep", lambda _s: None):
+            try:
+                fetch_latest_firmware(sig_path / "tampered_with_local", board="esp8266", local_fallback_dir=unsigned_dir)
+                raise AssertionError("bundled copy used after GitHub signature failure")
+            except SecurityStopError:
+                pass
+            assert not (sig_path / "tampered_with_local" / "firmware.bin").exists()
+
+        def newer_remote_offline_bin(url: str, timeout: float = 15.0) -> bytes:
+            if url.endswith("version.txt"):
+                return b"9.9.9\n"
+            if "api.github.com" in url:
+                return fake_download(url, timeout)
+            raise OSError("bin unavailable")
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=newer_remote_offline_bin):
+            try:
+                fetch_latest_firmware(sig_path / "downgrade", board="esp8266", local_fallback_dir=unsigned_dir)
+                raise AssertionError("local downgrade was accepted")
+            except SecurityStopError as exc:
+                assert "9.9.9" in str(exc)
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=tampered_download), \
+                mock.patch.object(sys.modules[__name__], "get_local_fallback_dir", return_value=None), \
+                mock.patch.object(time, "sleep", lambda _s: None):
+            try:
+                fetch_firmware_set(sig_path / "auto_set")
+                raise AssertionError("auto mode swallowed a security stop")
+            except SecurityStopError:
+                pass
 
     app_blob = make_blob(MIN_FIRMWARE_BYTES + 16, (0,))
     merged_blob = make_blob(
@@ -1768,6 +1905,48 @@ def run_self_test() -> int:
             pass
         assert calls == [], calls
 
+    assert board_short(AUTO_BOARD) == "ESP32 / ESP8266" and board_short("esp8266") == "ESP8266"
+    assert board_name("esp32") == BOARD_PROFILES["esp32"]["name"]
+    assert board_ui_label(AUTO_BOARD) and board_ui_hint(AUTO_BOARD) and board_name(AUTO_BOARD)
+
+    def run_auto_job(detected: tuple[str, str], bins: dict[str, str]) -> tuple:
+        events_q: queue.Queue = queue.Queue()
+        calls.clear()
+        boot = {"responded": True, "fw_version": "1.0.29", "sensor_id": "s"}
+        with mock.patch.object(sys.modules[__name__], "detect_board", return_value=detected), \
+                mock.patch.object(esptool, "main", side_effect=record_call), \
+                mock.patch.object(sys.modules[__name__], "verify_boot_status", return_value=boot):
+            _flash_job_worker("COM9", bins, AUTO_BOARD, False, 460800, events_q)
+        while True:
+            ev = events_q.get_nowait()
+            if ev[0] == "done":
+                return ev
+
+    ev = run_auto_job(("esp8266", "ESP8266EX"), {"esp32": "missing.bin", "esp8266": __file__})
+    assert ev[2] is True, ev
+    base8266 = ["--chip", "esp8266", "--port", "COM9", "--baud", "460800"]
+    assert calls == [base8266 + ["erase-flash"], base8266 + ["write-flash", "-z", "0x0", __file__]], calls
+    ev = run_auto_job(("esp32", "ESP32-D0WD-V3"), {"esp8266": __file__})
+    assert ev[2] is False and "COM9" in ev[3] and calls == [], ev
+    ev = run_auto_job(("unsupported", "ESP32-S3"), {"esp32": __file__, "esp8266": __file__})
+    assert ev[2] is False and "ESP32-S3" in ev[3] and calls == [], ev
+    set_lang("en")
+
+    def half_offline_fetch(dest_dir, board=DEFAULT_BOARD, keep_config=False, local_fallback_dir=None, log_cb=None):
+        if board == "esp8266":
+            raise RuntimeError("offline")
+        return Path(__file__), "2.0.9", "GitHub"
+
+    with mock.patch.object(sys.modules[__name__], "fetch_latest_firmware", side_effect=half_offline_fetch):
+        bins, ver, src = prepare_firmware(Path(tempfile.gettempdir()), AUTO_BOARD, log_cb=logs.append)
+    assert bins == {"esp32": str(Path(__file__))} and ver == "2.0.9 (ESP32)" and src == "GitHub", (bins, ver, src)
+    with mock.patch.object(sys.modules[__name__], "fetch_latest_firmware", side_effect=RuntimeError("offline")):
+        try:
+            prepare_firmware(Path(tempfile.gettempdir()), AUTO_BOARD)
+            raise AssertionError("auto mode without any firmware did not fail")
+        except RuntimeError as exc:
+            assert "ESP32" in str(exc) and "ESP8266" in str(exc), exc
+
     captured: list[str] = []
     with mock.patch.object(esptool, "main", side_effect=record_call):
         run_esptool_args(["version"], log_cb=captured.append)
@@ -1806,7 +1985,7 @@ def run_self_test() -> int:
         provision_board("COM9", build_setup_commands("https://bot.example.com", "Село"), timeout_sec=5)
 
     set_lang(saved_lang)
-    print("[SELF-TEST] PASS: EN/UK strings, port scoring, ESP32/ESP8266 validation, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
+    print("[SELF-TEST] PASS: EN/UK strings, port scoring, ESP32/ESP8266 validation, auto board detection, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
     return 0
 
 
@@ -1821,7 +2000,8 @@ def main() -> int:
     parser.add_argument("--guide", action="store_true", help="Print the step-by-step flashing guide and exit")
     parser.add_argument("--allow-unsigned", action="store_true", help="Developer only: flash images without a valid signature")
     parser.add_argument(
-        "--board", choices=["esp32", "esp8266"], default=DEFAULT_BOARD, help="Target board (default: esp32)"
+        "--board", choices=[AUTO_BOARD, *BOARD_PROFILES], default=AUTO_BOARD,
+        help="Target board; auto detects ESP32 or ESP8266 on each port (default: auto)",
     )
     parser.add_argument(
         "--port", nargs="+", help="One or more COM ports flashed in parallel (auto-detected if omitted)"
