@@ -20,11 +20,9 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.24";
+static const char* FW_VERSION = "1.0.25";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
-static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
-static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
-static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
+static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
 
 // ============================================================================
@@ -50,6 +48,9 @@ static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
+static const uint32_t FACTORY_HOLD_MS = 15000;             // 15 sec hold and release -> factory reset
+static const uint32_t STUCK_HOLD_MS = 30000;               // longer than this is a stuck contact, not a person
+static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the flasher to send SERVER/VILLAGE/CHANNEL
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
@@ -75,6 +76,7 @@ static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP befor
 static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
 static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
 static const char* NTP_SERVER_SECONDARY = "time.google.com";
+static const char* TIME_FALLBACK_URL = "http://connectivitycheck.gstatic.com/generate_204";  // when NTP is blocked
 
 // RSA suites only: the server then sends its RSA chain. Verifying the ECDSA P-384 chain is far heavier on the ESP8266.
 static const uint16_t TLS_CIPHERS[] PROGMEM = {
@@ -199,10 +201,20 @@ struct UserConfig {
   char tg_chat_id[32] = "";
   char village_token[96] = "";
   char sensor_secret[40] = "";
+  char server[96] = "";           // empty = DEFAULT_SERVER
+  char village[48] = "";
+  char portal_password[64] = "";  // pushed by the bot, empty = built-in default
+  bool beta = false;              // beta OTA channel
 };
 
 UserConfig g_cfg;
 char g_sensorId[16] = "";
+char g_villageUrl[128] = "";
+char g_villageLogUrl[128] = "";
+char g_villagePairUrl[128] = "";
+char g_otaVersionUrl[160] = "";
+char g_otaBinUrl[160] = "";
+uint8_t g_resetStage = 0;
 bool g_shouldSaveConfig = false;
 bool g_fsMounted = false;
 
@@ -388,14 +400,49 @@ void resetTlsClient(uint16_t rxBuf, uint16_t txBuf) {
   g_tlsClient.stop();
   delete g_tlsTrust;
   g_tlsTrust = nullptr;
+  g_tlsClient = BearSSL::WiFiClientSecure();  // drops the previous trust settings and cipher list
   g_tlsClient.setBufferSizes(rxBuf, txBuf);
-  g_tlsClient.setCiphers(TLS_CIPHERS, sizeof(TLS_CIPHERS) / sizeof(TLS_CIPHERS[0]));
+}
+
+time_t parseHttpDate(const char* text) {
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0;
+  char monthName[4] = "";
+  if (sscanf(text, "%*3s, %d %3s %d %d:%d:%d", &day, monthName, &year, &hour, &minute, &second) != 6) return 0;
+  const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* found = strstr(months, monthName);
+  if (!found || strlen(monthName) != 3) return 0;
+  int month = static_cast<int>(found - months) / 3 + 1;
+  int y = year - (month <= 2 ? 1 : 0);
+  int era = y / 400;
+  int yoe = y - era * 400;
+  int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = static_cast<long>(era) * 146097L + doe - 719468L;
+  return static_cast<time_t>(days) * 86400 + hour * 3600 + minute * 60 + second;
+}
+
+bool syncClockFromHttp() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFiClient plain;
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (!http.begin(plain, TIME_FALLBACK_URL)) return false;
+  const char* wanted[] = {"Date"};
+  http.collectHeaders(wanted, 1);
+  int code = http.GET();
+  time_t now = code > 0 ? parseHttpDate(http.header("Date").c_str()) : 0;
+  http.end();
+  if (now < TLS_MIN_VALID_EPOCH) return false;
+  timeval tv = {now, 0};
+  settimeofday(&tv, nullptr);
+  diagLog("TIME", "NTP silent -> clock taken from HTTP Date");
+  return true;
 }
 
 bool waitForClock() {
   uint32_t startMs = millis();
   while (time(nullptr) < TLS_MIN_VALID_EPOCH) {
-    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return false;
+    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return syncClockFromHttp();
     delay(100);
   }
   return true;
@@ -407,6 +454,7 @@ bool prepareTlsClient(const char* rootsPem, uint16_t rxBuf, uint16_t txBuf) {
   if (!waitForClock()) return false;
   g_tlsTrust = new BearSSL::X509List(rootsPem);
   if (!g_tlsTrust || g_tlsTrust->getCount() == 0) return false;
+  g_tlsClient.setCiphers(TLS_CIPHERS, sizeof(TLS_CIPHERS) / sizeof(TLS_CIPHERS[0]));
   g_tlsClient.setTrustAnchors(g_tlsTrust);
   g_tlsClient.setX509Time(time(nullptr));
   return true;
@@ -493,7 +541,8 @@ const char* activeVillageToken() {
   if (strlen(g_cfg.village_token) > 0) {
     return g_cfg.village_token;
   }
-  if (VILLAGE_TOKEN != nullptr &&
+  if (g_cfg.server[0] == '\0' &&
+      VILLAGE_TOKEN != nullptr &&
       VILLAGE_TOKEN[0] != '\0' &&
       strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0) {
     return VILLAGE_TOKEN;
@@ -674,7 +723,7 @@ void stopDiagServer() {
 }
 
 void handleSerialCommands() {
-  static char cmdBuf[24];
+  static char cmdBuf[128];
   static size_t cmdLen = 0;
 
   while (Serial.available()) {
@@ -703,6 +752,8 @@ void handleSerialCommands() {
           Serial.flush();
           delay(150);
           ESP.restart();
+        } else {
+          handleProvisionCommand(cmdBuf);
         }
       }
     } else if (cmdLen < sizeof(cmdBuf) - 1) {
@@ -789,6 +840,10 @@ bool loadConfig() {
   strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
   strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
   strlcpy(g_cfg.sensor_secret, doc["sensor_secret"] | "", sizeof(g_cfg.sensor_secret));
+  strlcpy(g_cfg.server, doc["server"] | "", sizeof(g_cfg.server));
+  strlcpy(g_cfg.village, doc["village"] | "", sizeof(g_cfg.village));
+  strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
+  g_cfg.beta = doc["beta"] | false;
 
   Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
@@ -806,6 +861,10 @@ bool saveConfig() {
   doc["tg_chat_id"] = g_cfg.tg_chat_id;
   doc["village_token"] = g_cfg.village_token;
   doc["sensor_secret"] = g_cfg.sensor_secret;
+  doc["server"] = g_cfg.server;
+  doc["village"] = g_cfg.village;
+  doc["portal_password"] = g_cfg.portal_password;
+  doc["beta"] = g_cfg.beta;
 
   File file = LittleFS.open(CONFIG_PATH, "w");
   if (!file) {
@@ -825,6 +884,127 @@ bool saveConfig() {
 }
 
 // ============================================================================
+// Server selection, OTA channel, provisioning and factory reset
+// ============================================================================
+void buildOtaUrl(char* dst, size_t size, const char* base) {
+  const char* slash = strrchr(base, '/');
+  if (!g_cfg.beta || !slash) {
+    strlcpy(dst, base, size);
+    return;
+  }
+  snprintf(dst, size, "%.*s/beta%s", static_cast<int>(slash - base), base, slash);
+}
+
+void applyEndpoints() {
+  const char* server = g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER;
+  snprintf(g_villageUrl, sizeof(g_villageUrl), "%s/api/meter", server);
+  snprintf(g_villageLogUrl, sizeof(g_villageLogUrl), "%s/api/sensor-log", server);
+  snprintf(g_villagePairUrl, sizeof(g_villagePairUrl), "%s/api/sensor/pair", server);
+  buildOtaUrl(g_otaVersionUrl, sizeof(g_otaVersionUrl), OTA_VERSION_URL);
+  buildOtaUrl(g_otaBinUrl, sizeof(g_otaBinUrl), OTA_BIN_URL);
+}
+
+bool isValidServerUrl(const char* url) {
+  size_t len = strlen(url);
+  if (strncmp(url, "https://", 8) != 0 || len < 12 || len >= sizeof(g_cfg.server)) return false;
+  for (const char* p = url + 8; *p; p++) {
+    if (!isalnum(static_cast<unsigned char>(*p)) && *p != '.' && *p != '-' && *p != ':') return false;
+  }
+  return true;
+}
+
+// Tokens and keys belong to one bot: moving a board to another server must not leak them there.
+bool setServer(const char* value) {
+  char url[sizeof(g_cfg.server) + 1] = "";
+  if (strcasecmp(value, "default") != 0) {
+    strlcpy(url, value, sizeof(url));
+    size_t len = strlen(url);
+    while (len > 0 && url[len - 1] == '/') url[--len] = '\0';
+    if (!isValidServerUrl(url)) return false;
+    if (strcmp(url, DEFAULT_SERVER) == 0) url[0] = '\0';
+  }
+  if (strcmp(url, g_cfg.server) == 0) return true;
+  strlcpy(g_cfg.server, url, sizeof(g_cfg.server));
+  g_cfg.village_token[0] = '\0';
+  g_cfg.sensor_secret[0] = '\0';
+  g_cfg.portal_password[0] = '\0';
+  g_needRepair = false;
+  ensureSensorSecret();
+  applyEndpoints();
+  return saveConfig();
+}
+
+void handleProvisionCommand(const char* cmd) {
+  if (strncasecmp(cmd, "SERVER ", 7) == 0) {
+    bool ok = setServer(cmd + 7);
+    Serial.printf("[CFG] %s SERVER %s\n", ok ? "OK" : "ERR", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER);
+  } else if (strncasecmp(cmd, "VILLAGE ", 8) == 0) {
+    strlcpy(g_cfg.village, cmd + 8, sizeof(g_cfg.village));
+    bool ok = saveConfig();
+    Serial.printf("[CFG] %s VILLAGE %s\n", ok ? "OK" : "ERR", g_cfg.village);
+  } else if (strcasecmp(cmd, "CHANNEL beta") == 0 || strcasecmp(cmd, "CHANNEL stable") == 0) {
+    g_cfg.beta = strcasecmp(cmd, "CHANNEL beta") == 0;
+    applyEndpoints();
+    bool ok = saveConfig();
+    Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
+  }
+}
+
+void applyPortalPassword(const char* value) {
+  size_t len = strlen(value);
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0) return;
+  strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
+  saveConfig();
+  diagLog("CFG", "Portal password updated by the bot");
+}
+
+void factoryReset() {
+  diagLog("CFG", "Factory reset: Wi-Fi, tokens, keys and settings are erased");
+  stopDiagServer();
+  releaseTlsClient();
+  LittleFS.format();
+  WiFi.persistent(true);
+  WiFi.disconnect(true);
+  ESP.eraseConfig();
+  Serial.flush();
+  delay(500);
+  ESP.restart();
+}
+
+// Returns 1 for "open the portal", 2 for "factory reset". Acts on release, so a stuck contact never wipes the board.
+uint8_t pollResetButton() {
+  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                 (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
+  uint32_t now = millis();
+  if (pressed) {
+    if (!g_resetHolding) {
+      g_resetHolding = true;
+      g_resetStage = 0;
+      g_resetHoldStartMs = now;
+      Serial.println(F("[CFG] Reset button pressed..."));
+      return 0;
+    }
+    uint32_t held = now - g_resetHoldStartMs;
+    if (g_resetStage == 0 && held >= RESET_HOLD_MS) {
+      g_resetStage = 1;
+      Serial.println(F("[CFG] Release now to open the config portal"));
+      blinkLed(2, 200, 200);
+    } else if (g_resetStage == 1 && held >= FACTORY_HOLD_MS) {
+      g_resetStage = 2;
+      Serial.println(F("[CFG] Release now for a factory reset"));
+      blinkLed(12, 60, 60);
+    }
+    return 0;
+  }
+  if (!g_resetHolding) return 0;
+  g_resetHolding = false;
+  setLed(g_mainsState);
+  uint32_t held = now - g_resetHoldStartMs;
+  if (held >= STUCK_HOLD_MS || held < RESET_HOLD_MS) return 0;
+  return held >= FACTORY_HOLD_MS ? 2 : 1;
+}
+
+// ============================================================================
 // WiFiManager Captive Portal
 // ============================================================================
 void onSaveConfigCallback() {
@@ -841,6 +1021,7 @@ void applySecretField(char* dst, size_t dstSize, const char* value) {
 }
 
 const char* portalPassword() {
+  if (strlen(g_cfg.portal_password) >= 8) return g_cfg.portal_password;
 #ifdef PORTAL_PASSWORD
   if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
 #endif
@@ -858,19 +1039,14 @@ void runConfigPortal(bool forcePortal) {
     WiFi.setSleepMode(WIFI_NONE_SLEEP);
     WiFi.begin();
     uint32_t startMs = millis();
-    uint32_t holdStartMs = 0;
-    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) {
-      bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
-                     (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
-      if (pressed) {
-        if (holdStartMs == 0) holdStartMs = millis();
-        else if ((uint32_t)(millis() - holdStartMs) >= RESET_HOLD_MS) {
-          forcePortal = true;
-          diagLog("CFG", "5s hold during boot connect -> opening config portal");
-          break;
-        }
-      } else {
-        holdStartMs = 0;
+    while ((WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) ||
+           (g_resetHolding && (uint32_t)(millis() - g_resetHoldStartMs) < STUCK_HOLD_MS)) {
+      uint8_t action = pollResetButton();
+      if (action == 2) factoryReset();
+      if (action == 1) {
+        forcePortal = true;
+        diagLog("CFG", "Button released during boot connect -> opening config portal");
+        break;
       }
       delay(100);
       yield();
@@ -1029,7 +1205,7 @@ bool sendToVillageBot(bool online) {
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
 
-  if (!http.begin(g_tlsClient, VILLAGE_URL)) {
+  if (!http.begin(g_tlsClient, g_villageUrl)) {
     g_villageFailCount++;
     g_lastVillageHttpCode = -101;
     strlcpy(g_lastVillageSslErr, "http_begin_failed", sizeof(g_lastVillageSslErr));
@@ -1081,6 +1257,7 @@ bool sendToVillageBot(bool online) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
         g_logUploadAllowed = respDoc["log_upload"] | false;
+        applyPortalPassword(respDoc["portal_password"] | "");
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
@@ -1156,7 +1333,7 @@ bool postLogChunk() {
   HTTPClient http;
   http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
   http.setReuse(false);
-  if (!http.begin(g_tlsClient, VILLAGE_LOG_URL)) {
+  if (!http.begin(g_tlsClient, g_villageLogUrl)) {
     releaseTlsClient();
     return false;
   }
@@ -1230,7 +1407,7 @@ bool requestVillagePairing() {
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
 
-  if (!http.begin(g_tlsClient, VILLAGE_PAIR_URL)) {
+  if (!http.begin(g_tlsClient, g_villagePairUrl)) {
     releaseTlsClient();
     return false;
   }
@@ -1411,8 +1588,8 @@ void onOtaProgress(int cur, int total) {
 static const size_t OTA_SIG_LEN = 256;
 
 bool fetchOtaSignature(uint8_t* sig) {
-  char url[160];
-  snprintf(url, sizeof(url), "%s.sig", OTA_BIN_URL);
+  char url[176];
+  snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
   prepareOtaTlsClient(1024, 512);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1474,7 +1651,7 @@ void checkAndApplyOta() {
   http.setReuse(false);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  if (!http.begin(g_tlsClient, OTA_VERSION_URL)) {
+  if (!http.begin(g_tlsClient, g_otaVersionUrl)) {
     diagLog("OTA", "Version http.begin failed");
     releaseTlsClient();
     startDiagServer();
@@ -1572,7 +1749,7 @@ void checkAndApplyOta() {
   otaHttp.setReuse(false);
   otaHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  if (!otaHttp.begin(g_tlsClient, OTA_BIN_URL)) {
+  if (!otaHttp.begin(g_tlsClient, g_otaBinUrl)) {
     errCode = -1;
     strlcpy(errMsg, "http.begin failed", sizeof(errMsg));
   } else {
@@ -1723,26 +1900,16 @@ void checkSystemHealth() {
 }
 
 // ============================================================================
-// Reset Config Button Check (5 sec hold on D6->GND or built-in FLASH button)
+// Reset button: hold 5 sec and release -> portal, hold 15 sec and release -> factory reset
 // ============================================================================
 void handleResetButton() {
-  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
-                 (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
-  uint32_t now = millis();
-
-  if (pressed) {
-    if (!g_resetHolding) {
-      g_resetHolding = true;
-      g_resetHoldStartMs = now;
-      Serial.println(F("[CFG] Reset/FLASH button pressed..."));
-    } else if ((uint32_t)(now - g_resetHoldStartMs) >= RESET_HOLD_MS) {
-      g_resetHolding = false;
-      diagLog("CFG", "5s hold -> opening config portal");
-      runConfigPortal(true);
-      g_villagePendingSend = true;
-    }
-  } else {
-    g_resetHolding = false;
+  uint8_t action = pollResetButton();
+  if (action == 2) {
+    factoryReset();
+  } else if (action == 1) {
+    diagLog("CFG", "5s hold -> opening config portal");
+    runConfigPortal(true);
+    g_villagePendingSend = true;
   }
 }
 
@@ -1769,9 +1936,12 @@ void setup() {
   g_bootTag = static_cast<uint16_t>(ESP.random());
   loadConfig();
   ensureSensorSecret();
+  applyEndpoints();
   loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
+  diagLog("CFG", "server=%s village='%s' channel=%s", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER,
+          g_cfg.village, g_cfg.beta ? "beta" : "stable");
 
   g_wifiDiscHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& evt) {
     g_lastWifiDiscReason = evt.reason;
@@ -1791,6 +1961,11 @@ void setup() {
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
   if (forcePortalOnBoot) {
     diagLog("CFG", "Reset pin LOW at boot -> forcing portal");
+  }
+  uint32_t provisionStartMs = millis();
+  while ((uint32_t)(millis() - provisionStartMs) < SERIAL_PROVISION_MS) {
+    handleSerialCommands();
+    delay(10);
   }
   runConfigPortal(forcePortalOnBoot);
   configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);

@@ -7,7 +7,7 @@ on:
       - "tools/esp_flasher.py"
       - ".github/workflows/build-flasher-exe.yml"
   workflow_run:
-    workflows: ["Build ESP8266 Firmware", "Build ESP32 Firmware"]
+    workflows: ["Build ESP8266 Firmware", "Build ESP32 Firmware", "Promote beta firmware to stable"]
     types: [completed]
     branches: [ main ]
   workflow_dispatch:

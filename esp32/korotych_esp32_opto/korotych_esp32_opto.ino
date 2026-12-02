@@ -9,6 +9,8 @@
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include <Preferences.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
 #include <rom/rtc.h>
@@ -27,11 +29,9 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.6";
+static const char* FW_VERSION = "2.0.7";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
-static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
-static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
-static const char* VILLAGE_PAIR_URL = "https://korotych-power-bot.onrender.com/api/sensor/pair";
+static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-Opto";
 
 // ============================================================================
@@ -57,6 +57,9 @@ static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
+static const uint32_t FACTORY_HOLD_MS = 15000;             // 15 sec hold and release -> factory reset
+static const uint32_t STUCK_HOLD_MS = 30000;               // longer than this is a stuck contact, not a person
+static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the flasher to send SERVER/VILLAGE/CHANNEL
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
@@ -73,6 +76,10 @@ static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without Wi
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
 static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
+static const uint32_t OTA_VERIFY_DELAY_MS = 5000;          // first self-check of a freshly updated image
+static const uint32_t OTA_VERIFY_RETRY_MS = 60000;         // repeat until the update server answers
+static const uint32_t OTA_CONFIRM_DEADLINE_MS = 900000UL;  // 15 min without a working OTA path -> roll back
+static const uint8_t OTA_MAX_ATTEMPTS = 3;                 // give up on a version that keeps rolling back
 
 static const char* CONFIG_PATH = "/config.json";
 static const char* DIAG_LOG_PATH = "/diag.log";
@@ -190,10 +197,20 @@ struct UserConfig {
   char tg_chat_id[32] = "";
   char village_token[96] = "";
   char sensor_secret[40] = "";
+  char server[96] = "";           // empty = DEFAULT_SERVER
+  char village[48] = "";
+  char portal_password[64] = "";  // pushed by the bot, empty = built-in default
+  bool beta = false;              // beta OTA channel
 };
 
 UserConfig g_cfg;
 char g_sensorId[16] = "";
+char g_villageUrl[128] = "";
+char g_villageLogUrl[128] = "";
+char g_villagePairUrl[128] = "";
+char g_otaVersionUrl[160] = "";
+char g_otaBinUrl[160] = "";
+uint8_t g_resetStage = 0;
 bool g_shouldSaveConfig = false;
 bool g_fsMounted = false;
 
@@ -459,7 +476,8 @@ const char* activeVillageToken() {
   if (strlen(g_cfg.village_token) > 0) {
     return g_cfg.village_token;
   }
-  if (VILLAGE_TOKEN != nullptr &&
+  if (g_cfg.server[0] == '\0' &&
+      VILLAGE_TOKEN != nullptr &&
       VILLAGE_TOKEN[0] != '\0' &&
       strcmp(VILLAGE_TOKEN, "REPLACE_WITH_SENSOR_PUSH_TOKEN") != 0) {
     return VILLAGE_TOKEN;
@@ -664,7 +682,7 @@ void stopDiagServer() {
 }
 
 void handleSerialCommands() {
-  static char cmdBuf[24];
+  static char cmdBuf[128];
   static size_t cmdLen = 0;
 
   while (Serial.available()) {
@@ -693,6 +711,8 @@ void handleSerialCommands() {
           Serial.flush();
           delay(150);
           ESP.restart();
+        } else {
+          handleProvisionCommand(cmdBuf);
         }
       }
     } else if (cmdLen < sizeof(cmdBuf) - 1) {
@@ -776,6 +796,10 @@ bool loadConfig() {
   strlcpy(g_cfg.tg_chat_id, doc["tg_chat_id"] | "", sizeof(g_cfg.tg_chat_id));
   strlcpy(g_cfg.village_token, doc["village_token"] | "", sizeof(g_cfg.village_token));
   strlcpy(g_cfg.sensor_secret, doc["sensor_secret"] | "", sizeof(g_cfg.sensor_secret));
+  strlcpy(g_cfg.server, doc["server"] | "", sizeof(g_cfg.server));
+  strlcpy(g_cfg.village, doc["village"] | "", sizeof(g_cfg.village));
+  strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
+  g_cfg.beta = doc["beta"] | false;
 
   Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
@@ -793,6 +817,10 @@ bool saveConfig() {
   doc["tg_chat_id"] = g_cfg.tg_chat_id;
   doc["village_token"] = g_cfg.village_token;
   doc["sensor_secret"] = g_cfg.sensor_secret;
+  doc["server"] = g_cfg.server;
+  doc["village"] = g_cfg.village;
+  doc["portal_password"] = g_cfg.portal_password;
+  doc["beta"] = g_cfg.beta;
 
   File file = LittleFS.open(CONFIG_PATH, "w");
   if (!file) {
@@ -812,6 +840,130 @@ bool saveConfig() {
 }
 
 // ============================================================================
+// Server selection, OTA channel, provisioning and factory reset
+// ============================================================================
+void buildOtaUrl(char* dst, size_t size, const char* base) {
+  const char* slash = strrchr(base, '/');
+  if (!g_cfg.beta || !slash) {
+    strlcpy(dst, base, size);
+    return;
+  }
+  snprintf(dst, size, "%.*s/beta%s", static_cast<int>(slash - base), base, slash);
+}
+
+void applyEndpoints() {
+  const char* server = g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER;
+  snprintf(g_villageUrl, sizeof(g_villageUrl), "%s/api/meter", server);
+  snprintf(g_villageLogUrl, sizeof(g_villageLogUrl), "%s/api/sensor-log", server);
+  snprintf(g_villagePairUrl, sizeof(g_villagePairUrl), "%s/api/sensor/pair", server);
+  buildOtaUrl(g_otaVersionUrl, sizeof(g_otaVersionUrl), OTA_VERSION_URL);
+  buildOtaUrl(g_otaBinUrl, sizeof(g_otaBinUrl), OTA_BIN_URL);
+}
+
+bool isValidServerUrl(const char* url) {
+  size_t len = strlen(url);
+  if (strncmp(url, "https://", 8) != 0 || len < 12 || len >= sizeof(g_cfg.server)) return false;
+  for (const char* p = url + 8; *p; p++) {
+    if (!isalnum(static_cast<unsigned char>(*p)) && *p != '.' && *p != '-' && *p != ':') return false;
+  }
+  return true;
+}
+
+// Tokens and keys belong to one bot: moving a board to another server must not leak them there.
+bool setServer(const char* value) {
+  char url[sizeof(g_cfg.server) + 1] = "";
+  if (strcasecmp(value, "default") != 0) {
+    strlcpy(url, value, sizeof(url));
+    size_t len = strlen(url);
+    while (len > 0 && url[len - 1] == '/') url[--len] = '\0';
+    if (!isValidServerUrl(url)) return false;
+    if (strcmp(url, DEFAULT_SERVER) == 0) url[0] = '\0';
+  }
+  if (strcmp(url, g_cfg.server) == 0) return true;
+  strlcpy(g_cfg.server, url, sizeof(g_cfg.server));
+  g_cfg.village_token[0] = '\0';
+  g_cfg.sensor_secret[0] = '\0';
+  g_cfg.portal_password[0] = '\0';
+  g_needRepair = false;
+  ensureSensorSecret();
+  applyEndpoints();
+  return saveConfig();
+}
+
+void handleProvisionCommand(const char* cmd) {
+  if (strncasecmp(cmd, "SERVER ", 7) == 0) {
+    bool ok = setServer(cmd + 7);
+    Serial.printf("[CFG] %s SERVER %s\n", ok ? "OK" : "ERR", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER);
+  } else if (strncasecmp(cmd, "VILLAGE ", 8) == 0) {
+    strlcpy(g_cfg.village, cmd + 8, sizeof(g_cfg.village));
+    bool ok = saveConfig();
+    Serial.printf("[CFG] %s VILLAGE %s\n", ok ? "OK" : "ERR", g_cfg.village);
+  } else if (strcasecmp(cmd, "CHANNEL beta") == 0 || strcasecmp(cmd, "CHANNEL stable") == 0) {
+    g_cfg.beta = strcasecmp(cmd, "CHANNEL beta") == 0;
+    applyEndpoints();
+    bool ok = saveConfig();
+    Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
+  }
+}
+
+void applyPortalPassword(const char* value) {
+  size_t len = strlen(value);
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0) return;
+  strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
+  saveConfig();
+  diagLog("CFG", "Portal password updated by the bot");
+}
+
+void factoryReset() {
+  diagLog("CFG", "Factory reset: Wi-Fi, tokens, keys and settings are erased");
+  stopDiagServer();
+  releaseTlsClient();
+  LittleFS.format();
+  Preferences prefs;
+  if (prefs.begin("ota", false)) {
+    prefs.clear();
+    prefs.end();
+  }
+  WiFi.disconnect(true, true);
+  Serial.flush();
+  delay(500);
+  ESP.restart();
+}
+
+// Returns 1 for "open the portal", 2 for "factory reset". Acts on release, so a stuck contact never wipes the board.
+uint8_t pollResetButton() {
+  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
+                 (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
+  uint32_t now = millis();
+  if (pressed) {
+    if (!g_resetHolding) {
+      g_resetHolding = true;
+      g_resetStage = 0;
+      g_resetHoldStartMs = now;
+      Serial.println(F("[CFG] Reset button pressed..."));
+      return 0;
+    }
+    uint32_t held = now - g_resetHoldStartMs;
+    if (g_resetStage == 0 && held >= RESET_HOLD_MS) {
+      g_resetStage = 1;
+      Serial.println(F("[CFG] Release now to open the config portal"));
+      blinkLed(2, 200, 200);
+    } else if (g_resetStage == 1 && held >= FACTORY_HOLD_MS) {
+      g_resetStage = 2;
+      Serial.println(F("[CFG] Release now for a factory reset"));
+      blinkLed(12, 60, 60);
+    }
+    return 0;
+  }
+  if (!g_resetHolding) return 0;
+  g_resetHolding = false;
+  setLed(g_mainsState);
+  uint32_t held = now - g_resetHoldStartMs;
+  if (held >= STUCK_HOLD_MS || held < RESET_HOLD_MS) return 0;
+  return held >= FACTORY_HOLD_MS ? 2 : 1;
+}
+
+// ============================================================================
 // WiFiManager Captive Portal
 // ============================================================================
 void onSaveConfigCallback() {
@@ -828,6 +980,7 @@ void applySecretField(char* dst, size_t dstSize, const char* value) {
 }
 
 const char* portalPassword() {
+  if (strlen(g_cfg.portal_password) >= 8) return g_cfg.portal_password;
 #ifdef PORTAL_PASSWORD
   if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
 #endif
@@ -849,19 +1002,14 @@ void runConfigPortal(bool forcePortal) {
     WiFi.setSleep(false);
     WiFi.begin();
     uint32_t startMs = millis();
-    uint32_t holdStartMs = 0;
-    while (WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) {
-      bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
-                     (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
-      if (pressed) {
-        if (holdStartMs == 0) holdStartMs = millis();
-        else if ((uint32_t)(millis() - holdStartMs) >= RESET_HOLD_MS) {
-          forcePortal = true;
-          diagLog("CFG", "5s hold during boot connect -> opening config portal");
-          break;
-        }
-      } else {
-        holdStartMs = 0;
+    while ((WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) ||
+           (g_resetHolding && (uint32_t)(millis() - g_resetHoldStartMs) < STUCK_HOLD_MS)) {
+      uint8_t action = pollResetButton();
+      if (action == 2) factoryReset();
+      if (action == 1) {
+        forcePortal = true;
+        diagLog("CFG", "Button released during boot connect -> opening config portal");
+        break;
       }
       delay(100);
       yield();
@@ -1007,7 +1155,7 @@ bool sendToVillageBot(bool online) {
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
 
-  if (!http.begin(g_tlsClient, VILLAGE_URL)) {
+  if (!http.begin(g_tlsClient, g_villageUrl)) {
     g_villageFailCount++;
     g_lastVillageHttpCode = -101;
     strlcpy(g_lastVillageSslErr, "http_begin_failed", sizeof(g_lastVillageSslErr));
@@ -1059,6 +1207,7 @@ bool sendToVillageBot(bool online) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
         g_logUploadAllowed = respDoc["log_upload"] | false;
+        applyPortalPassword(respDoc["portal_password"] | "");
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
@@ -1131,7 +1280,7 @@ bool postLogChunk() {
   HTTPClient http;
   http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
   http.setReuse(false);
-  if (!http.begin(g_tlsClient, VILLAGE_LOG_URL)) {
+  if (!http.begin(g_tlsClient, g_villageLogUrl)) {
     releaseTlsClient();
     return false;
   }
@@ -1202,7 +1351,7 @@ bool requestVillagePairing() {
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
 
-  if (!http.begin(g_tlsClient, VILLAGE_PAIR_URL)) {
+  if (!http.begin(g_tlsClient, g_villagePairUrl)) {
     releaseTlsClient();
     return false;
   }
@@ -1374,8 +1523,8 @@ void onOtaProgress(int cur, int total) {
 static const size_t OTA_SIG_LEN = 256;
 
 bool fetchOtaSignature(uint8_t* sig) {
-  char url[160];
-  snprintf(url, sizeof(url), "%s.sig", OTA_BIN_URL);
+  char url[176];
+  snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
   prepareOtaTlsClient();
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1410,6 +1559,48 @@ bool verifyOtaSignature(const uint8_t* hash32, const uint8_t* sig) {
   return ok;
 }
 
+// Keep a new image unconfirmed until it proves it can fetch the next update; any reset before that restores the old one.
+extern "C" bool verifyRollbackLater() {
+  return true;
+}
+
+bool g_otaPendingVerify = false;
+
+void detectPendingImage() {
+  esp_ota_img_states_t state;
+  g_otaPendingVerify = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+                       state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+void confirmRunningImage() {
+  if (!g_otaPendingVerify) return;
+  if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return;
+  g_otaPendingVerify = false;
+  Preferences prefs;
+  if (prefs.begin("ota", false)) {
+    prefs.clear();
+    prefs.end();
+  }
+  diagLog("OTA", "Image v%s confirmed", FW_VERSION);
+}
+
+uint8_t otaAttempts(const char* version) {
+  Preferences prefs;
+  if (!prefs.begin("ota", false)) return 0;
+  uint8_t n = prefs.getString("ver", "") == version ? prefs.getUChar("n", 0) : 0;
+  prefs.end();
+  return n;
+}
+
+void rememberOtaAttempt(const char* version) {
+  uint8_t n = otaAttempts(version);
+  Preferences prefs;
+  if (!prefs.begin("ota", false)) return;
+  prefs.putString("ver", version);
+  prefs.putUChar("n", n + 1);
+  prefs.end();
+}
+
 void checkAndApplyOta() {
   if (WiFi.status() != WL_CONNECTED) {
     diagLog("OTA", "Skip: WiFi down");
@@ -1436,7 +1627,7 @@ void checkAndApplyOta() {
   http.setReuse(false);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  if (!http.begin(g_tlsClient, OTA_VERSION_URL)) {
+  if (!http.begin(g_tlsClient, g_otaVersionUrl)) {
     diagLog("OTA", "Version http.begin failed");
     releaseTlsClient();
     startDiagServer();
@@ -1481,6 +1672,8 @@ void checkAndApplyOta() {
     return;
   }
 
+  confirmRunningImage();
+
   if (!isNewerVersion(remoteVer, FW_VERSION)) {
     diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
     startDiagServer();
@@ -1488,6 +1681,11 @@ void checkAndApplyOta() {
   }
 
   diagLog("OTA", "New version v%s -> v%s", FW_VERSION, remoteVer);
+  if (otaAttempts(remoteVer) >= OTA_MAX_ATTEMPTS) {
+    diagLog("OTA", "Skip v%s: it was rolled back %u times", remoteVer, static_cast<unsigned int>(OTA_MAX_ATTEMPTS));
+    startDiagServer();
+    return;
+  }
 
   releaseTlsClient();
 
@@ -1529,7 +1727,7 @@ void checkAndApplyOta() {
   otaHttp.setReuse(false);
   otaHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  if (!otaHttp.begin(g_tlsClient, OTA_BIN_URL)) {
+  if (!otaHttp.begin(g_tlsClient, g_otaBinUrl)) {
     errCode = -1;
     strlcpy(errMsg, "http.begin failed", sizeof(errMsg));
   } else {
@@ -1612,6 +1810,7 @@ void checkAndApplyOta() {
 
   if (otaOk) {
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
+    rememberOtaAttempt(remoteVer);
     Serial.flush();
     delay(500);
     ESP.restart();
@@ -1642,6 +1841,12 @@ void checkAndApplyOta() {
 // Software Watchdog (Heap & Village Delivery Health)
 // ============================================================================
 void checkSystemHealth() {
+  if (g_otaPendingVerify && millis() >= OTA_CONFIRM_DEADLINE_MS) {
+    diagLog("OTA", "Image not confirmed in time -> restart to roll back");
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+  }
   updateHeapStats();
   uint32_t freeHeap = ESP.getFreeHeap();
 
@@ -1680,26 +1885,16 @@ void checkSystemHealth() {
 }
 
 // ============================================================================
-// Reset Config Button Check (5 sec hold on D4->GND or built-in BOOT button)
+// Reset button: hold 5 sec and release -> portal, hold 15 sec and release -> factory reset
 // ============================================================================
 void handleResetButton() {
-  bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
-                 (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
-  uint32_t now = millis();
-
-  if (pressed) {
-    if (!g_resetHolding) {
-      g_resetHolding = true;
-      g_resetHoldStartMs = now;
-      Serial.println(F("[CFG] Reset/BOOT button pressed..."));
-    } else if ((uint32_t)(now - g_resetHoldStartMs) >= RESET_HOLD_MS) {
-      g_resetHolding = false;
-      diagLog("CFG", "5s hold -> opening config portal");
-      runConfigPortal(true);
-      g_villagePendingSend = true;
-    }
-  } else {
-    g_resetHolding = false;
+  uint8_t action = pollResetButton();
+  if (action == 2) {
+    factoryReset();
+  } else if (action == 1) {
+    diagLog("CFG", "5s hold -> opening config portal");
+    runConfigPortal(true);
+    g_villagePendingSend = true;
   }
 }
 
@@ -1732,9 +1927,14 @@ void setup() {
   g_bootTag = static_cast<uint16_t>(esp_random());
   loadConfig();
   ensureSensorSecret();
+  applyEndpoints();
   loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
+  detectPendingImage();
+  if (g_otaPendingVerify) diagLog("OTA", "New image awaits confirmation");
+  diagLog("CFG", "server=%s village='%s' channel=%s", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER,
+          g_cfg.village, g_cfg.beta ? "beta" : "stable");
 
   WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
@@ -1753,6 +1953,11 @@ void setup() {
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
   if (forcePortalOnBoot) {
     diagLog("CFG", "Reset pin LOW at boot -> forcing portal");
+  }
+  uint32_t provisionStartMs = millis();
+  while ((uint32_t)(millis() - provisionStartMs) < SERIAL_PROVISION_MS) {
+    handleSerialCommands();
+    delay(10);
   }
   runConfigPortal(forcePortalOnBoot);
 
@@ -1856,11 +2061,13 @@ void loop() {
       g_lastForcedOtaAttemptMs = now;
       checkAndApplyOta();
     }
-  } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
+  } else if (!g_otaInitialDone &&
+             (uint32_t)(now - g_bootMs) >= (g_otaPendingVerify ? OTA_VERIFY_DELAY_MS : OTA_INITIAL_DELAY_MS)) {
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
-  } else if (g_otaInitialDone && (uint32_t)(now - g_lastOtaCheckMs) >= OTA_INTERVAL_MS) {
+  } else if (g_otaInitialDone &&
+             (uint32_t)(now - g_lastOtaCheckMs) >= (g_otaPendingVerify ? OTA_VERIFY_RETRY_MS : OTA_INTERVAL_MS)) {
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
   }

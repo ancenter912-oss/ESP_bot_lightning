@@ -18,6 +18,9 @@ build/
 !esp8266/firmware.bin
 !esp32/firmware.bin
 !esp32/firmware.merged.bin
+!esp8266/beta/firmware.bin
+!esp32/beta/firmware.bin
+!esp32/beta/firmware.merged.bin
 
 # Python
 __pycache__/

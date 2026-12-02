@@ -1,0 +1,55 @@
+name: Promote beta firmware to stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Which firmware to promote"
+        required: true
+        type: choice
+        options: [esp8266, esp32]
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify the beta signature and copy it to the stable channel
+        env:
+          BOARD: ${{ inputs.board }}
+        run: |
+          SRC="$BOARD/beta"
+          VER=$(tr -d '\r\n' < "$SRC/version.txt")
+          { printf '%s\n' "$VER"; cat "$SRC/firmware.bin"; } | openssl dgst -sha256 -verify ota_public.pem -signature "$SRC/firmware.bin.sig"
+          FILES="$BOARD/version.txt $BOARD/firmware.bin $BOARD/firmware.bin.sig"
+          cp "$SRC/version.txt" "$SRC/firmware.bin" "$SRC/firmware.bin.sig" "$BOARD/"
+          if [ "$BOARD" = "esp32" ]; then
+            cp "$SRC/firmware.merged.bin" "$BOARD/"
+            FILES="$FILES $BOARD/firmware.merged.bin"
+            MANIFESTS="docs/manifest-esp32.json docs/manifest.json"
+          else
+            MANIFESTS="docs/manifest-esp8266.json"
+          fi
+          for MANIFEST in $MANIFESTS; do
+            if [ -f "$MANIFEST" ]; then
+              python3 -c 'import json, sys; p=sys.argv[1]; d=json.load(open(p, encoding="utf-8")); d["version"]=sys.argv[2]; json.dump(d, open(p, "w", encoding="utf-8"), indent=2); open(p, "a", encoding="utf-8").write("\n")' "$MANIFEST" "$VER"
+              FILES="$FILES $MANIFEST"
+            fi
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- $FILES
+          if git diff --cached --quiet; then
+            echo "Stable already matches beta v$VER"
+            exit 0
+          fi
+          git commit -m "chore(ota): promote $BOARD v$VER to stable [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
