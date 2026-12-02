@@ -123,7 +123,10 @@ def _emit(log_cb: Optional[Callable[[str], None]], msg: str) -> None:
     if log_cb is not None:
         log_cb(msg)
     elif sys.stdout is not None:
-        print(msg, flush=True)
+        try:
+            print(msg, flush=True)
+        except UnicodeEncodeError:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
 
 
 def firmware_bin_name(board: str, keep_config: bool) -> str:
@@ -1268,6 +1271,9 @@ def run_self_test() -> int:
 
 def main() -> int:
     multiprocessing.freeze_support()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Korotych ESP32 / ESP8266 Auto Flasher")
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
@@ -1293,8 +1299,6 @@ def main() -> int:
         globals()["ALLOW_UNSIGNED"] = True
 
     if args.guide:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")
         print(guide_text())
         return 0
     if args.self_test:
