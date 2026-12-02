@@ -143,18 +143,20 @@ ota_public.pem                      # Публічний ключ підпису
 
 ```powershell
 tools\flash_esp.bat
-tools\flash_esp.bat --cli --board esp32 --port COM5
-tools\flash_esp.bat --cli --board esp32 --port COM5 --keep-config
+tools\flash_esp.bat --cli --port COM5
+tools\flash_esp.bat --cli --port COM5 --keep-config
 python tools/esp_flasher.py --board esp32
 python tools/esp_flasher.py --lang uk
 ```
+
+Тип плати визначається на кожному порту автоматично (`--board auto`, за замовчуванням; варіант **Авто** у програмі), тож ESP32 і ESP8266 можна прошивати в одній партії. `--board esp32|esp8266` фіксує тип і відмовляє на порту з іншим чипом; ESP8285 та інші чипи відхиляються завжди.
 
 Інтерфейс англійською та українською: мову можна вибрати в правому верхньому куті вікна або параметром `--lang en|uk`. Вибір зберігається у `LightBotESPFlasher.settings.json` поруч з exe (портативно, нічого не встановлюється; `%APPDATA%` — лише якщо папка exe лише для читання); під час першого запуску програма вмикає українську на українській або російській Windows, інакше — англійську. `flash_esp.bat` сам встановлює `pyserial`, `cryptography` і `esptool`, якщо їх немає.
 
 **Кілька плат через USB-хаб (паралельно).** У програмі: підключіть плати до хаба → «Прошити всі USB-плати» (або виділіть рядки в таблиці → «Прошити виділені»). Галочка «Автоматично прошивати кожну нову підключену плату» вмикає конвеєр: кожна підключена плата прошивається одразу. Поле «Одночасно прошивати до N плат» обмежує навантаження на хаб (за замовчуванням 8). Статус кожної плати — у колонці «Статус», рядки журналу позначені `[COMx]`.
 
 ```powershell
-tools\flash_esp.bat --cli --board esp32 --all
+tools\flash_esp.bat --cli --all
 tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 ```
 
