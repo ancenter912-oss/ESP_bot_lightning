@@ -7,7 +7,7 @@
 | **ESP32** | **Основная** | 30-pin ESP32 DOIT DevKit V1 (`ESP-WROOM-32`) | `v2.0.0` | `esp32/` |
 | ESP8266 | Legacy (поддерживается) | LoLin NodeMCU v3 (ESP-12E) / Wemos D1 Mini | `v1.0.15` | `esp8266/` |
 
-> **Важно до слияния в `main`:** Pull-OTA, веб-прошивальщик и скачивание прошивки программой берут файлы из ветки `main`. `esp32/firmware.bin`, `esp32/firmware.merged.bin` и релиз `flasher-latest` создаёт CI **только на `main`**. Из ветки `feature/**` файлы доступны лишь как артефакты GitHub Actions (см. [«Прошивка до релиза в `main`»](#прошивка-до-релиза-в-main)).
+> **Важно до слияния в `main`:** новая прошивка попадает сначала в канал `beta`. Pull-OTA, веб-прошивальщик и скачивание прошивки программой берут файлы из ветки `main`. `esp32/firmware.bin`, `esp32/firmware.merged.bin` и релиз `flasher-latest` создаёт CI **только на `main`**. Из ветки `feature/**` файлы доступны лишь как артефакты GitHub Actions (см. [«Прошивка до релиза в `main`»](#прошивка-до-релиза-в-main)).
 
 ---
 
@@ -43,7 +43,7 @@ tools/
 .github/workflows/
 ├── build-esp32.yml                 # Сборка ESP32, merged-образ, публикация OTA в main
 ├── build-esp8266.yml               # Сборка ESP8266, публикация OTA в main
-└── build-flasher-exe.yml           # Сборка Korotych-ESP-Flasher.exe, релиз flasher-latest
+└── build-flasher-exe.yml           # Сборка LightBotESPFlasher.exe, релиз flasher-latest
 .agents/                            # Схемы, HTML/MD-гайды, наборы для передачи, HANDOFF.md
 ```
 
@@ -130,7 +130,7 @@ HTML и SVG открываются локально в браузере.
 
 ### 2. Программа для Windows
 
-[`Korotych-ESP-Flasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/Korotych-ESP-Flasher.exe) (Python не нужен) или из репозитория:
+[`LightBotESPFlasher.exe`](https://github.com/ancenter912-oss/ESP_bot_lightning/releases/download/flasher-latest/LightBotESPFlasher.exe) (Python не нужен) или из репозитория:
 
 ```powershell
 tools\flash_esp.bat
@@ -199,7 +199,7 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 
 ## Первичная настройка: Captive Portal
 
-1. Новая (чистая) плата поднимает открытую сеть **`Korotych-Light-Setup`** (таймаут 300 сек, затем перезагрузка).
+1. Новая (чистая) плата поднимает сеть **`Korotych-Light-Setup`** (таймаут 300 сек, затем перезагрузка). ESP8266: первый пароль сети — `adminadmin`, при настройке нужно задать свой (от 8 символов); полный сброс возвращает `adminadmin`. ESP32 пока использует `PORTAL_PASSWORD` из секрета репозитория.
 2. Подключитесь с телефона; если страница не открылась — `http://192.168.4.1`.
 3. **Configure WiFi** → сеть **2.4 ГГц** → пароль.
 4. Заполните поля:
@@ -210,7 +210,7 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 
 Без токена посёлка датчик раз в 90 сек запрашивает сопряжение (`/api/sensor/pair`) и получает токен после одобрения администратором в `@KorotychLightbot`.
 
-**Открыть портал повторно:** на работающей плате удерживайте `BOOT` или замкните `D4 ↔ GND` на 5+ сек. Замкнутый при старте `D4` тоже открывает портал. Не держите `BOOT` в момент подачи питания — это режим загрузчика. Если Wi-Fi уже сохранён, а роутер недоступен при старте, плата не открывает портал, а переподключается сама.
+**Открыть портал повторно:** на работающей плате удерживайте `BOOT` или замкните `D4 ↔ GND` на 5 сек и отпустите. Кнопку или перемычку нужно отпустить после 5–15 сек; отпускание после 15 сек делает полный сброс (Wi-Fi, токены, ключ, адрес бота). Замкнутый при старте `D4` тоже открывает портал. Не держите `BOOT` в момент подачи питания — это режим загрузчика. Если Wi-Fi уже сохранён, а роутер недоступен при старте, плата не открывает портал, а переподключается сама.
 
 ---
 
@@ -219,7 +219,7 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 | Канал | Команды |
 | :--- | :--- |
 | HTTP (та же сеть) | `http://<IP>/status` — сводка, `http://<IP>/diag` — файл `<sensor_id>_diag.txt`, `http://<IP>/clear` — очистка |
-| Serial `115200` | `STATUS`, `DUMP`, `CLEAR`, `REBOOT` |
+| Serial `115200` | `STATUS`, `DUMP`, `CLEAR`, `REBOOT`, `SERVER <https://…\|default>`, `VILLAGE <название>`, `CHANNEL beta\|stable` |
 | USB в файл | `python tools/esp_log_grabber.py --port COM5` (`--live` — непрерывная запись) |
 
 Логи хранятся в LittleFS: `/diag.log` + `/diag.prev.log`, по 32 КБ.
@@ -232,7 +232,7 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 
 Между PASS и FAIL — `WARN`. Это пороги автотестера; на реальной плате `v2.0.0` они пока не откалиброваны.
 
-**Pull-OTA:** проверка через 60 сек после старта, затем каждые 6 часов, а также по запросу сервера. Источник — `main/<платформа>/version.txt` и `firmware.bin`; устанавливается только более новая версия.
+**Pull-OTA:** проверка через 60 сек после старта, затем каждые 6 часов, а также по запросу сервера. Источник — `main/<платформа>/version.txt` и `firmware.bin`; устанавливается только более новая версия. CI на `main` публикует сборку в `<платформа>/beta/`; в основной канал её переносит ручной workflow «Promote beta firmware to stable». ESP32 откатывается, если новая прошивка не смогла связаться с сервером обновлений.
 
 **Software WDT:** перезагрузка при свободной куче < 32 000 Б, при отсутствии Wi-Fi 5 минут или без успешной отправки в посёлок 10 минут (при подключённом Wi-Fi и настроенном токене).
 
@@ -255,7 +255,7 @@ python tools/esp_auto_tester.py --self-test
 | Сигнал | NodeMCU / D1 Mini |
 | :--- | :--- |
 | Выход оптопары | `D5` (`GPIO14`), активный `LOW` |
-| Портал Wi-Fi | `D6` (`GPIO12`) или `FLASH`, ≥ 5 сек |
+| Портал Wi-Fi | `D6` (`GPIO12`) или `FLASH`: отпустить после 5 сек; после 15 сек — полный сброс |
 | LED | `D4` (`GPIO2`), активный `LOW` |
 | Тест без пайки (NodeMCU v3) | `D5` ↔ `G` — 8-й и 7-й сверху в правом ряду; не задевайте `3V` |
 

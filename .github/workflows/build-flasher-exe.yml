@@ -7,7 +7,7 @@ on:
       - "tools/esp_flasher.py"
       - ".github/workflows/build-flasher-exe.yml"
   workflow_run:
-    workflows: ["Build ESP8266 Firmware", "Build ESP32 Firmware"]
+    workflows: ["Build ESP8266 Firmware", "Build ESP32 Firmware", "Promote beta firmware to stable"]
     types: [completed]
     branches: [ main ]
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           $espDir = python -c "import pathlib, esptool; print(pathlib.Path(esptool.__file__).parent)"
-          pyinstaller --noconfirm --onefile --noconsole --name Korotych-ESP-Flasher `
+          pyinstaller --noconfirm --onefile --noconsole --name LightBotESPFlasher `
             --hidden-import serial.tools.list_ports `
             --hidden-import esptool.targets.esp32 `
             --hidden-import esptool.targets.esp8266 `
@@ -64,8 +64,8 @@ jobs:
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Korotych-ESP-Flasher-exe
-          path: dist/Korotych-ESP-Flasher.exe
+          name: LightBotESPFlasher-exe
+          path: dist/LightBotESPFlasher.exe
 
       - name: Publish EXE to flasher-latest release
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run') && github.ref == 'refs/heads/main'
@@ -73,7 +73,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (gh release view flasher-latest 2>$null) {
-            gh release upload flasher-latest dist/Korotych-ESP-Flasher.exe --clobber
+            gh release upload flasher-latest dist/LightBotESPFlasher.exe --clobber
+            gh release edit flasher-latest --title "LightBotESPFlasher (Windows)"
           } else {
-            gh release create flasher-latest dist/Korotych-ESP-Flasher.exe --title "Korotych ESP Flasher (Windows)" --notes "Standalone Windows auto-flasher for Korotych ESP32 and ESP8266 Opto Sensors. Always downloads the latest firmware from main."
+            gh release create flasher-latest dist/LightBotESPFlasher.exe --title "LightBotESPFlasher (Windows)" --notes "Standalone Windows auto-flasher for Korotych ESP32 and ESP8266 Opto Sensors. Always downloads the latest firmware from main."
           }

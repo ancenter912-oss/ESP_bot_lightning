@@ -1,9 +1,9 @@
 @echo off
 chcp 65001 >nul
-echo === Korotych ESP Auto Flasher (ESP32 / ESP8266) ===
+echo === LightBotESPFlasher (ESP32 / ESP8266) ===
 where python >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Python не найден. Установите Python 3 или используйте Korotych-ESP-Flasher.exe / Web-прошивальщик.
+    echo [ERROR] Python не найден. Установите Python 3 или используйте LightBotESPFlasher.exe / Web-прошивальщик.
     pause
     exit /b 1
 )

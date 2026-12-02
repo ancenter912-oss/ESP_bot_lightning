@@ -19,8 +19,7 @@ jobs:
           fetch-depth: 0
 
       - name: Prepare secrets.h for CI build
-        run: |
-          cp esp8266/korotych_esp8266_opto/secrets.h.example esp8266/korotych_esp8266_opto/secrets.h
+        run: cp esp8266/korotych_esp8266_opto/secrets.h.example esp8266/korotych_esp8266_opto/secrets.h
 
       - name: Install arduino-cli
         uses: arduino/setup-arduino-cli@v2
@@ -53,13 +52,7 @@ jobs:
           name: esp8266-firmware-elf
           path: build/*.ino.elf
 
-      - name: Decode known crash addresses
-        run: |
-          A2L=$(find ~/.arduino15/packages/esp8266/tools -name 'xtensa-lx106-elf-addr2line*' -type f | head -1)
-          ELF=$(ls build/*.ino.elf | head -1)
-          "$A2L" -e "$ELF" -f -C -i 0x40211c5b 0x40211c99 0x40211c90 0x4021f005 0x4021f05d 0x4021f100 0x401002d3 0x401002c4 0x401002f0 0x40100312 0x4000dd2d 0x40000f68
-
-      - name: Publish Pull-OTA firmware.bin and version.txt to main
+      - name: Publish beta Pull-OTA firmware.bin and version.txt to main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
@@ -69,7 +62,8 @@ jobs:
             echo "ERROR: Could not extract FW_VERSION from .ino"
             exit 1
           fi
-          cp build/korotych_esp8266_opto.ino.bin esp8266/firmware.bin
+          mkdir -p esp8266/beta
+          cp build/korotych_esp8266_opto.ino.bin esp8266/beta/firmware.bin
           if [ -z "$OTA_SIGNING_KEY" ]; then
             echo "ERROR: secret OTA_SIGNING_KEY is not set; refusing to publish an unsigned OTA image"
             exit 1
@@ -77,20 +71,17 @@ jobs:
           OTA_KEY_FILE="$RUNNER_TEMP/ota_signing.pem"
           printf '%s\n' "$OTA_SIGNING_KEY" > "$OTA_KEY_FILE"
           chmod 600 "$OTA_KEY_FILE"
-          { printf '%s\n' "$FW_VER"; cat esp8266/firmware.bin; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out esp8266/firmware.bin.sig
+          { printf '%s\n' "$FW_VER"; cat esp8266/beta/firmware.bin; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out esp8266/beta/firmware.bin.sig
           rm -f "$OTA_KEY_FILE"
-          { printf '%s\n' "$FW_VER"; cat esp8266/firmware.bin; } | openssl dgst -sha256 -verify ota_public.pem -signature esp8266/firmware.bin.sig
-          printf '%s\n' "$FW_VER" > esp8266/version.txt
-          if [ -f docs/manifest-esp8266.json ]; then
-            python3 -c 'import json, sys; p="docs/manifest-esp8266.json"; d=json.load(open(p, encoding="utf-8")); d["version"]=sys.argv[1]; json.dump(d, open(p, "w", encoding="utf-8"), indent=2); open(p, "a", encoding="utf-8").write("\n")' "$FW_VER"
-          fi
-          if git diff --quiet esp8266/firmware.bin esp8266/firmware.bin.sig esp8266/version.txt docs/manifest-esp8266.json && [ -z "$(git ls-files --others --exclude-standard esp8266/firmware.bin esp8266/firmware.bin.sig esp8266/version.txt docs/manifest-esp8266.json)" ]; then
+          { printf '%s\n' "$FW_VER"; cat esp8266/beta/firmware.bin; } | openssl dgst -sha256 -verify ota_public.pem -signature esp8266/beta/firmware.bin.sig
+          printf '%s\n' "$FW_VER" > esp8266/beta/version.txt
+          if git diff --quiet esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt && [ -z "$(git ls-files --others --exclude-standard esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt)" ]; then
             echo "OTA files already up to date (v${FW_VER}), skipping commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add esp8266/firmware.bin esp8266/firmware.bin.sig esp8266/version.txt docs/manifest-esp8266.json
-          git commit -m "chore(ota): auto-publish v${FW_VER} firmware.bin and version.txt [skip ci]"
+          git add esp8266/beta/firmware.bin esp8266/beta/firmware.bin.sig esp8266/beta/version.txt
+          git commit -m "chore(ota): auto-publish beta v${FW_VER} firmware.bin and version.txt [skip ci]"
           git pull --rebase origin main
           git push origin HEAD:main

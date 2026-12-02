@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import io
 import json
 import multiprocessing
@@ -216,7 +217,7 @@ def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
     req = urllib.request.Request(
         busted,
         headers={
-            "User-Agent": "Korotych-ESP-Flasher/1.0",
+            "User-Agent": "LightBotESPFlasher/1.0",
             "Cache-Control": "no-cache",
         },
     )
@@ -470,23 +471,84 @@ def verify_boot_status(
     }
 
 
-def _flash_job_worker(port: str, bin_path: str, board: str, keep_config: bool, baud: int, events) -> None:
+def build_setup_commands(server: str = "", village: str = "", channel: str = "") -> list[str]:
+    commands: list[str] = []
+    server = (server or "").strip().rstrip("/")
+    village = (village or "").strip()
+    if server:
+        if len(server) > 95 or not re.fullmatch(r"https://[A-Za-z0-9.:-]{4,}", server):
+            raise ValueError("Адрес бота: нужен вид https://имя-сервиса.onrender.com без пути")
+        commands.append(f"SERVER {server}")
+    if village:
+        if len(village.encode("utf-8")) > 47 or not village.isprintable():
+            raise ValueError("Название посёлка слишком длинное (до 23 русских букв)")
+        commands.append(f"VILLAGE {village}")
+    if channel:
+        commands.append(f"CHANNEL {channel}")
+    return commands
+
+
+def provision_board(
+    port: str,
+    commands: list[str],
+    timeout_sec: float = 25.0,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> None:
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = 115200
+    ser.timeout = 0.1
+    ser.dtr = False
+    ser.rts = False
+    pending = list(commands)
+    try:
+        ser.open()
+        # Reset the board so the commands land in its boot-time provisioning window.
+        ser.rts = True
+        time.sleep(0.2)
+        ser.rts = False
+        deadline = time.time() + timeout_sec
+        received = b""
+        while pending and time.time() < deadline:
+            ser.write((pending[0] + "\n").encode("utf-8"))
+            time.sleep(0.4)
+            received = (received + ser.read(4096))[-8192:]
+            expected = f"[CFG] OK {pending[0]}".encode("utf-8")
+            if expected + b"\r" in received or expected + b"\n" in received:
+                _emit(log_cb, f"Настройка принята: {pending.pop(0)}")
+                received = b""
+    finally:
+        if ser.is_open:
+            ser.close()
+    if pending:
+        raise RuntimeError(
+            f"Плата не подтвердила настройку «{pending[0]}». Нужна прошивка 1.0.25 (ESP8266) или 2.0.7 (ESP32) и новее."
+        )
+
+
+def _flash_job_worker(
+    port: str, bin_path: str, board: str, keep_config: bool, baud: int, events, setup: tuple = ()
+) -> None:
     def log(msg: str) -> None:
         events.put(("log", port, msg))
 
     try:
         flash_firmware(port, Path(bin_path), board=board, keep_config=keep_config, baud=baud, log_cb=log)
+        if setup:
+            provision_board(port, list(setup), log_cb=log)
         status = verify_boot_status(port, log_cb=log)
         events.put(("done", port, True, "", status))
     except Exception as exc:
         events.put(("done", port, False, str(exc), {}))
 
 
-def _start_process_job(port: str, bin_path: Path, board: str, keep_config: bool, baud: int, events):
+def _start_process_job(
+    port: str, bin_path: Path, board: str, keep_config: bool, baud: int, events, setup: tuple = ()
+):
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=_flash_job_worker,
-        args=(port, str(bin_path), board, keep_config, baud, events),
+        args=(port, str(bin_path), board, keep_config, baud, events, setup),
         daemon=True,
     )
     proc.start()
@@ -502,10 +564,11 @@ def flash_many(
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     on_event: Optional[Callable[[tuple], None]] = None,
     start_job: Optional[Callable] = None,
+    setup: tuple = (),
 ) -> dict[str, dict]:
     if start_job is None:
         events = multiprocessing.get_context("spawn").Queue()
-        starter = _start_process_job
+        starter = functools.partial(_start_process_job, setup=tuple(setup))
     else:
         events = queue.Queue()
         starter = start_job
@@ -567,7 +630,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
     class EspFlasherApp(tk.Tk):
         def __init__(self) -> None:
             super().__init__()
-            self.title("Korotych ESP — Автопрошивальщик")
+            self.title("LightBotESPFlasher")
             self.geometry("760x760")
             self.minsize(680, 640)
             self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -584,6 +647,9 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.port_status_var = tk.StringVar(value="Поиск USB-портов плат...")
             self.keep_config_var = tk.BooleanVar(value=False)
             self.auto_flash_var = tk.BooleanVar(value=False)
+            self.server_var = tk.StringVar(value="")
+            self.village_var = tk.StringVar(value="")
+            self.beta_var = tk.BooleanVar(value=False)
             self.max_parallel_var = tk.IntVar(value=max(1, int(max_parallel)))
             self.banner_var = tk.StringVar(value=self._idle_banner_text())
 
@@ -602,7 +668,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             pad = {"padx": 14, "pady": 6}
             top = ttk.Frame(self)
             top.pack(fill="x", **pad)
-            ttk.Label(top, text="Korotych ESP — Автопрошивальщик", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+            ttk.Label(top, text="LightBotESPFlasher", font=("Segoe UI", 14, "bold")).pack(anchor="w")
             ttk.Label(top, textvariable=self.version_var, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
             ttk.Button(top, text="Пошаговая инструкция", command=self._show_guide).pack(anchor="e")
 
@@ -665,6 +731,19 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 opts,
                 text="Автоматически прошивать каждую новую подключённую плату (конвейер)",
                 variable=self.auto_flash_var,
+            ).pack(anchor="w", padx=10, pady=(2, 2))
+            for caption, variable in (
+                ("Адрес бота (пусто = бот Коротича)", self.server_var),
+                ("Посёлок (метка платы, по желанию)", self.village_var),
+            ):
+                field_row = ttk.Frame(opts)
+                field_row.pack(fill="x", padx=10, pady=(2, 2))
+                ttk.Label(field_row, text=caption, width=36).pack(side="left")
+                ttk.Entry(field_row, textvariable=variable).pack(side="left", fill="x", expand=True)
+            ttk.Checkbutton(
+                opts,
+                text="Тестовая плата: получать обновления из канала beta",
+                variable=self.beta_var,
             ).pack(anchor="w", padx=10, pady=(2, 2))
             par_row = ttk.Frame(opts)
             par_row.pack(anchor="w", padx=10, pady=(2, 8))
@@ -859,6 +938,13 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 return
             keep_config = self.keep_config_var.get()
             try:
+                setup = tuple(build_setup_commands(
+                    self.server_var.get(), self.village_var.get(), "beta" if self.beta_var.get() else ""
+                ))
+            except ValueError as exc:
+                self._set_banner(str(exc), "err")
+                return
+            try:
                 limit = max(1, int(self.max_parallel_var.get()))
             except (tk.TclError, ValueError):
                 limit = DEFAULT_MAX_PARALLEL
@@ -899,6 +985,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                             baud=baud,
                             max_parallel=limit,
                             on_event=on_event,
+                            setup=setup,
                         )
                 except Exception as exc:
                     for port in ports:
@@ -986,6 +1073,7 @@ def run_cli_flash(
     board: str = DEFAULT_BOARD,
     flash_all: bool = False,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
+    setup: tuple = (),
 ) -> int:
     print(f"[INFO] Платформа: {BOARD_PROFILES[board]['name']}")
     ports = [p for p in (ports or []) if p]
@@ -1022,6 +1110,7 @@ def run_cli_flash(
                 baud=baud,
                 max_parallel=max_parallel,
                 on_event=on_event,
+                setup=setup,
             )
     except Exception as exc:
         print(f"[ERROR] {exc}")
@@ -1265,6 +1354,38 @@ def run_self_test() -> int:
         run_esptool_args(["version"], log_cb=captured.append)
     assert any("Hash of data verified." in line for line in captured)
 
+    assert build_setup_commands() == []
+    assert build_setup_commands("https://bot.example.com/", "Село", "beta") == [
+        "SERVER https://bot.example.com", "VILLAGE Село", "CHANNEL beta"
+    ]
+    for bad in ("http://bot.example.com", "https://bot.example.com/api"):
+        try:
+            build_setup_commands(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted bad server {bad}")
+
+    class FakeSerial:
+        def __init__(self):
+            self.is_open = False
+            self.reply = b""
+
+        def open(self):
+            self.is_open = True
+
+        def close(self):
+            self.is_open = False
+
+        def write(self, data):
+            self.reply = b"noise\r\n[CFG] OK " + data.strip() + b"\r\n"
+
+        def read(self, _size):
+            out, self.reply = self.reply, b""
+            return out
+
+    with mock.patch.object(serial, "Serial", FakeSerial):
+        provision_board("COM9", build_setup_commands("https://bot.example.com", "Село"), timeout_sec=5)
+
     print("[SELF-TEST] PASS: port scoring, ESP32/ESP8266 validation, fallback, flash args, parallel multi-port flashing and esptool capture verified.")
     return 0
 
@@ -1274,7 +1395,7 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="Korotych ESP32 / ESP8266 Auto Flasher")
+    parser = argparse.ArgumentParser(description="LightBotESPFlasher (ESP32 / ESP8266)")
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
     parser.add_argument("--guide", action="store_true", help="Print the step-by-step flashing guide and exit")
@@ -1294,6 +1415,9 @@ def main() -> int:
     )
     parser.add_argument("--keep-config", action="store_true", help="Do not erase flash before writing")
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
+    parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://name.onrender.com")
+    parser.add_argument("--village", default="", help="Village label stored on the board")
+    parser.add_argument("--channel", choices=["beta", "stable"], default="", help="OTA update channel of the board")
     args = parser.parse_args()
     if args.allow_unsigned:
         globals()["ALLOW_UNSIGNED"] = True
@@ -1304,7 +1428,12 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
     if args.cli:
-        return run_cli_flash(args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel)
+        try:
+            setup = tuple(build_setup_commands(args.server, args.village, args.channel))
+        except ValueError as exc:
+            print(f"[ERROR] {exc}")
+            return 1
+        return run_cli_flash(args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel, setup)
 
     app_cls = _build_gui_class(args.board, args.max_parallel, args.baud)
     app = app_cls()
