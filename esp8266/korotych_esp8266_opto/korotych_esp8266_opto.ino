@@ -65,6 +65,8 @@ static const uint16_t OTA_RX_BUF_LARGE = 16384;            // TLS RX buffer for 
 static const uint16_t OTA_RX_BUF_SMALL = 4096;             // fallback RX buffer (relies on server MFLN, slow)
 static const uint32_t OTA_LARGE_RX_MIN_BLOCK = 17408;      // 16384 + 325 BearSSL RX overhead + margin, one contiguous block
 static const uint32_t OTA_LARGE_RX_MIN_HEAP = 26624;       // RX block + TX + SSL context + 4 KB Update sector buffer
+static const uint32_t OTA_RTC_SLOT = 64;                   // RTC user memory word; the first 32 belong to the bootloader
+static const uint32_t OTA_RTC_MAGIC = 0x4F544131;          // "restarted to download an update"
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
 static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
@@ -254,6 +256,7 @@ uint32_t g_logCursorPos = 0;
 uint32_t g_lastLogUploadMs = 0;
 uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
+bool g_otaFreshBoot = false;         // this boot was requested by the updater to get an unfragmented heap
 uint32_t g_lastForcedOtaAttemptMs = 0;
 
 bool g_resetHolding = false;
@@ -1284,7 +1287,7 @@ bool sendToVillageBot(bool online) {
 // ============================================================================
 // Diagnostic log upload (POST /api/sensor-log), only when the server asks for it
 // ============================================================================
-static char g_logChunk[LOG_UPLOAD_CHUNK_BYTES + 1];
+static char* g_logChunk = nullptr;  // allocated per upload so the OTA download can use the memory
 
 // Fills g_logChunk from the cursor without committing it. Routine heartbeat lines are skipped.
 size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
@@ -1375,10 +1378,14 @@ void maybeUploadLogs() {
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
 
   g_lastLogUploadMs = now;
+  g_logChunk = static_cast<char*>(malloc(LOG_UPLOAD_CHUNK_BYTES + 1));
+  if (!g_logChunk) return;
   bool inPrev = g_logCursorInPrev;
   uint32_t pos = g_logCursorPos;
   bool hasMore = false;
   if (readLogChunk(inPrev, pos, hasMore) == 0) {
+    free(g_logChunk);
+    g_logChunk = nullptr;
     g_logCursorInPrev = inPrev;
     g_logCursorPos = pos;
     g_logUploadWaitMs = LOG_UPLOAD_INTERVAL_MS;
@@ -1386,6 +1393,8 @@ void maybeUploadLogs() {
   }
 
   bool ok = postLogChunk();
+  free(g_logChunk);
+  g_logChunk = nullptr;
   g_logUploadFailing = !ok;
   if (ok) {
     g_logCursorInPrev = inPrev;
@@ -1729,6 +1738,15 @@ void checkAndApplyOta() {
   uint16_t rxBuf = (otaMaxBlock >= OTA_LARGE_RX_MIN_BLOCK && otaFreeHeap >= OTA_LARGE_RX_MIN_HEAP)
                        ? OTA_RX_BUF_LARGE
                        : OTA_RX_BUF_SMALL;
+  // GitHub ignores the small-buffer negotiation, so prefer a restart with a clean heap over a download that will break.
+  if (rxBuf == OTA_RX_BUF_SMALL && (!g_otaFreshBoot || millis() >= OTA_INTERVAL_MS)) {
+    diagLog("OTA", "Low heap (b=%u h=%u) -> restart to download on a fresh boot", otaMaxBlock, otaFreeHeap);
+    uint32_t magic = OTA_RTC_MAGIC;
+    ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &magic, sizeof(magic));
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+  }
   diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
   prepareOtaTlsClient(rxBuf, 512);
   g_tlsClient.setTimeout(30000);
@@ -1764,7 +1782,7 @@ void checkAndApplyOta() {
         snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
       } else {
         WiFiClient* binStream = otaHttp.getStreamPtr();
-        static uint8_t buf[1024];
+        static uint8_t buf[512];
         int written = 0;
         uint32_t lastByteMs = millis();
 
@@ -1827,6 +1845,7 @@ void checkAndApplyOta() {
     }
     otaHttp.end();
   }
+  if (!otaOk && Update.isRunning()) Update.end();  // frees the sector buffer of an interrupted download
 
   releaseTlsClient();
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
@@ -1970,10 +1989,19 @@ void setup() {
   runConfigPortal(forcePortalOnBoot);
   configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
 
-  // After a crash look for an update before the first pinned handshake, so a crash there cannot lock the board out of OTA.
+  // Update before the first pinned handshake: after a crash, so it cannot lock the board out of OTA,
+  // and after the updater asked for a restart, while the heap is still in one piece.
   uint32_t resetCode = ESP.getResetInfoPtr()->reason;
-  if (resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST || resetCode == REASON_EXCEPTION_RST) {
-    diagLog("OTA", "Crash reset -> early update check");
+  uint32_t otaMark = 0;
+  ESP.rtcUserMemoryRead(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
+  g_otaFreshBoot = otaMark == OTA_RTC_MAGIC;
+  if (g_otaFreshBoot) {
+    otaMark = 0;
+    ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
+  }
+  if (g_otaFreshBoot || resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST ||
+      resetCode == REASON_EXCEPTION_RST) {
+    diagLog("OTA", "Early update check");
     checkAndApplyOta();
   }
 
