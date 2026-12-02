@@ -30,8 +30,8 @@ except ImportError:
 PORT_HINTS = ("ch340", "ch9102", "cp210", "esp32", "usb-serial", "silicon labs", "wch")
 END_MARKERS = ("----- END ESP32 DIAG DUMP -----", "----- END ESP8266 DIAG DUMP -----")
 BOARD_MARKERS = {
-    "ESP32": ("ESP32 DIAG DUMP", "Korotych ESP32 Diagnostics"),
-    "ESP8266": ("ESP8266 DIAG DUMP", "Korotych ESP8266 Diagnostics"),
+    "ESP32": ("ESP32 DIAG DUMP", "Light Sensor ESP32 Diagnostics", "Korotych ESP32 Diagnostics"),
+    "ESP8266": ("ESP8266 DIAG DUMP", "Light Sensor ESP8266 Diagnostics", "Korotych ESP8266 Diagnostics"),
 }
 DEFAULT_BOARD_LABEL = "ESP32"
 
@@ -166,6 +166,7 @@ def run_self_test():
     for label in ("ESP32", "ESP8266"):
         dump = f"----- BEGIN {label} DIAG DUMP -----\n----- END {label} DIAG DUMP -----\n"
         assert detect_board_label(dump) == label
+        assert detect_board_label(f"=== Light Sensor {label} Diagnostics ===\n") == label
         assert detect_board_label(f"=== Korotych {label} Diagnostics ===\n") == label
         assert detect_board_label(f"board: Test {label} Board\n") == label
         assert label in build_caption("dump.txt", label)

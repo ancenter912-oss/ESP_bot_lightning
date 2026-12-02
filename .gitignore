@@ -1,7 +1,7 @@
 # Local secrets & environment
 secrets.h
-esp8266/korotych_esp8266_opto/secrets.h
-esp32/korotych_esp32_opto/secrets.h
+esp8266/light_sensor_esp8266_opto/secrets.h
+esp32/light_sensor_esp32_opto/secrets.h
 tools/tester_secrets.json
 .env
 .env.*

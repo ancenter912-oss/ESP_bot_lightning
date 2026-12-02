@@ -51,12 +51,18 @@ LANGS = {"en": "English", "uk": "Українська"}
 DEFAULT_LANG = "en"
 LANG = DEFAULT_LANG
 SETTINGS_DIR_NAME = "LightBotESPFlasher"
+DETECT_BAUD = 115200
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "board_label_esp32": "ESP32 (default)",
         "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
         "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. If flashing does not start, hold the BOOT button.",
         "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
+        "detecting": "Checking which board is on {port}...",
+        "detected": "{port}: found {board} ({chip})",
+        "board_mismatch": "{port}: the connected board is {found}, but {selected} is selected. Switch the board choice and try again; nothing was written.",
+        "board_unsupported": "{port}: chip {chip} is not supported (only ESP32 and ESP8266); nothing was written.",
+        "board_unknown": "{port}: could not tell which board is connected; nothing was written.",
         "esp32_boot_hint": "ESP32 tip: hold the BOOT button on the board, press Flash and release BOOT once erasing/writing starts.",
         "fw_too_small": "Firmware file is too small ({size} bytes, at least {min_size} required)",
         "part_bootloader": "bootloader",
@@ -106,7 +112,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "mode_box": "Flashing mode",
         "keep_config": "Keep Wi-Fi and Telegram settings (do not erase flash)",
         "auto_flash": "Automatically flash every newly connected board (pipeline)",
-        "server_caption": "Bot address (empty = Korotych bot)",
+        "server_caption": "Bot address (empty = shared bot)",
         "village_caption": "Village (board label, optional)",
         "beta": "Test board: receive updates from the beta channel",
         "parallel_prefix": "Flash up to",
@@ -131,7 +137,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "unknown_error": "unknown error",
         "still_flashing": " Still flashing: {ports}.",
         "done_keep": "Wi-Fi settings kept.",
-        "done_clean": "Connect a phone to the \"Korotych-Light-Setup\" Wi-Fi and approve the sensors in the bot.",
+        "done_clean": "Connect a phone to the \"Light-Sensor-Setup\" Wi-Fi and approve the sensors in the bot.",
         "done_banner": "DONE! v{ver} ({src}) flashed to {count} board(s): {tail}{busy}",
         "partial_banner": "Succeeded: {ok}, failed: {bad} ({ports}). See the log for details.{busy}",
         "summary_log": "=== Total: OK {ok}/{total} ===",
@@ -144,7 +150,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "cli_summary": "=== Summary (v{ver}, {src}) ===",
         "no_result": "no result",
         "cli_ok_responded": "[OK] {port}: board answered fw={fw} id={sensor_id}",
-        "cli_ok_flashed": "[OK] {port}: flashed (a new board opens the Korotych-Light-Setup Wi-Fi)",
+        "cli_ok_flashed": "[OK] {port}: flashed (a new board opens the Light-Sensor-Setup Wi-Fi)",
         "cli_total": "[INFO] Succeeded {ok}/{total}",
     },
     "uk": {
@@ -152,6 +158,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "board_label_esp8266": "ESP8266 (NodeMCU / D1 Mini)",
         "board_hint_esp32": "30-pin DOIT DevKit V1 / ESP-WROOM-32. Якщо прошивка не стартує, утримуйте кнопку BOOT.",
         "board_hint_esp8266": "LoLin NodeMCU v3 / Wemos D1 Mini.",
+        "detecting": "Перевіряю, яка плата на {port}...",
+        "detected": "{port}: знайдено {board} ({chip})",
+        "board_mismatch": "{port}: підключена плата {found}, а вибрано {selected}. Змініть вибір плати і спробуйте ще раз; нічого не записано.",
+        "board_unsupported": "{port}: чип {chip} не підтримується (лише ESP32 і ESP8266); нічого не записано.",
+        "board_unknown": "{port}: не вдалося визначити, яка плата підключена; нічого не записано.",
         "esp32_boot_hint": "Підказка для ESP32: затисніть кнопку BOOT на платі, натисніть «Прошити» і відпустіть BOOT після початку стирання/запису.",
         "fw_too_small": "Файл прошивки замалий ({size} байт, потрібно щонайменше {min_size})",
         "part_bootloader": "завантажувача",
@@ -201,7 +212,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "mode_box": "Режим прошивки",
         "keep_config": "Зберегти налаштування Wi-Fi і Telegram (не стирати пам'ять)",
         "auto_flash": "Автоматично прошивати кожну нову підключену плату (конвеєр)",
-        "server_caption": "Адреса бота (порожньо = бот Коротича)",
+        "server_caption": "Адреса бота (порожньо = спільний бот)",
         "village_caption": "Селище (мітка плати, за бажанням)",
         "beta": "Тестова плата: отримувати оновлення з каналу beta",
         "parallel_prefix": "Одночасно прошивати до",
@@ -226,7 +237,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "unknown_error": "невідома помилка",
         "still_flashing": " Ще прошиваються: {ports}.",
         "done_keep": "налаштування Wi-Fi збережено.",
-        "done_clean": "Підключіться з телефона до Wi-Fi «Korotych-Light-Setup» і схваліть датчики в боті.",
+        "done_clean": "Підключіться з телефона до Wi-Fi «Light-Sensor-Setup» і схваліть датчики в боті.",
         "done_banner": "ГОТОВО! v{ver} ({src}) прошито на {count} плат(и): {tail}{busy}",
         "partial_banner": "Успішно: {ok}, помилки: {bad} ({ports}). Подробиці в журналі.{busy}",
         "summary_log": "=== Підсумок: OK {ok}/{total} ===",
@@ -239,7 +250,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "cli_summary": "=== Підсумок (v{ver}, {src}) ===",
         "no_result": "немає результату",
         "cli_ok_responded": "[OK] {port}: плата відповіла fw={fw} id={sensor_id}",
-        "cli_ok_flashed": "[OK] {port}: прошито (нова плата відкриє Wi-Fi Korotych-Light-Setup)",
+        "cli_ok_flashed": "[OK] {port}: прошито (нова плата відкриє Wi-Fi Light-Sensor-Setup)",
         "cli_total": "[INFO] Успішно {ok}/{total}",
     },
 }
@@ -256,7 +267,7 @@ FLASH_GUIDE_STEPS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Wait until it finishes",
          "Do not unplug the cable until the status shows done and the firmware version appears in the log. It usually takes less than a minute."),
         ("First run: board Wi-Fi",
-         "A new board opens the Korotych-Light-Setup access point. Connect to it from a phone (ESP8266 initial password: adminadmin), set your own setup password, choose your home Wi-Fi, enter its password and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value."),
+         "A new board opens the Light-Sensor-Setup access point. Connect to it from a phone (ESP8266 initial password: adminadmin), set your own setup password, choose your home Wi-Fi, enter its password and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value."),
         ("Connecting to the bot",
          "The sensor requests a connection to the shared bot by itself. The admin receives \"New sensor requests connection\" and has to press \"Approve\"."),
         ("If the sensor does not come online",
@@ -278,7 +289,7 @@ FLASH_GUIDE_STEPS: dict[str, tuple[tuple[str, str], ...]] = {
         ("Дочекайтеся завершення",
          "Не від'єднуйте кабель, поки статус не стане «готово» і в журналі не з'явиться версія прошивки. Зазвичай це менше хвилини."),
         ("Перший запуск: Wi-Fi плати",
-         "Нова плата відкриє точку доступу Korotych-Light-Setup. Підключіться до неї з телефона (перший пароль ESP8266: adminadmin), задайте свій пароль налаштування, виберіть домашній Wi-Fi, введіть пароль і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення."),
+         "Нова плата відкриє точку доступу Light-Sensor-Setup. Підключіться до неї з телефона (перший пароль ESP8266: adminadmin), задайте свій пароль налаштування, виберіть домашній Wi-Fi, введіть пароль і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення."),
         ("Підключення до бота",
          "Датчик сам запросить підключення до спільного бота. Адміністратор отримає повідомлення «Новий датчик просить підключення» і має натиснути «Схвалити»."),
         ("Якщо датчик не з'явився онлайн",
@@ -322,9 +333,22 @@ def detect_system_lang() -> str:
     return DEFAULT_LANG
 
 
-def _settings_path() -> Path:
+def _portable_settings_path() -> Optional[Path]:
+    if not getattr(sys, "frozen", False):
+        return None
+    return Path(sys.executable).resolve().parent / f"{SETTINGS_DIR_NAME}.settings.json"
+
+
+def _appdata_settings_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
     return Path(base) / SETTINGS_DIR_NAME / "settings.json"
+
+
+def _settings_path() -> Path:
+    portable = _portable_settings_path()
+    if portable is not None and (portable.is_file() or os.access(portable.parent, os.W_OK)):
+        return portable
+    return _appdata_settings_path()
 
 
 def load_saved_lang() -> str:
@@ -651,6 +675,46 @@ def run_esptool_args(args: list[str], log_cb: Optional[Callable[[str], None]] = 
         sys.stderr = old_stderr
 
 
+def parse_chip_board(lines: list[str]) -> tuple[str, str]:
+    chip = ""
+    for line in lines:
+        m = re.search(r"(?:Detecting chip type\.*|Chip is|Chip type:|Connected to)\s*(ESP[0-9A-Za-z-]+)", line)
+        if m:
+            chip = m.group(1).upper()
+            if not line.lstrip().startswith("Detecting"):
+                break
+    if not chip:
+        return "", ""
+    if chip.startswith(("ESP8266", "ESP8285")):
+        return "esp8266", chip
+    if re.fullmatch(r"ESP32(-(D0|D2|U4|PICO|SOLO)[0-9A-Z-]*)?", chip):
+        return "esp32", chip
+    return "unsupported", chip
+
+
+def detect_board(port: str, log_cb: Optional[Callable[[str], None]] = None) -> tuple[str, str]:
+    _emit(log_cb, tr("detecting", port=port))
+    lines: list[str] = []
+
+    def collect(line: str) -> None:
+        lines.append(line)
+        _emit(log_cb, line)
+
+    run_esptool_args(["--chip", "auto", "--port", port, "--baud", str(DETECT_BAUD), "read-mac"], log_cb=collect)
+    return parse_chip_board(lines)
+
+
+def ensure_board_matches(port: str, board: str, log_cb: Optional[Callable[[str], None]] = None) -> None:
+    found, chip = detect_board(port, log_cb=log_cb)
+    if not found:
+        raise ValueError(tr("board_unknown", port=port))
+    if found == "unsupported":
+        raise ValueError(tr("board_unsupported", port=port, chip=chip))
+    _emit(log_cb, tr("detected", port=port, board=board_ui_label(found), chip=chip))
+    if found != board:
+        raise ValueError(tr("board_mismatch", port=port, found=board_ui_label(found), selected=board_ui_label(board)))
+
+
 def flash_firmware(
     port: str,
     bin_path: Path,
@@ -668,6 +732,7 @@ def flash_firmware(
     offset = firmware_offset(board, keep_config)
 
     try:
+        ensure_board_matches(port, board, log_cb=log_cb)
         if not keep_config:
             _emit(log_cb, tr("erasing", port=port))
             run_esptool_args(base_args + ["erase-flash"], log_cb=log_cb)
@@ -675,7 +740,7 @@ def flash_firmware(
         _emit(log_cb, tr("writing", port=port, offset=offset, baud=baud))
         run_esptool_args(base_args + ["write-flash", "-z", offset, str(bin_path)], log_cb=log_cb)
     except Exception as exc:
-        if board != "esp32":
+        if board != "esp32" or isinstance(exc, ValueError):
             raise
         raise RuntimeError(f"{exc}\n{tr('esp32_boot_hint')}") from exc
 
@@ -1270,7 +1335,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 ver, src = "", ""
                 results: dict[str, dict] = {}
                 try:
-                    with tempfile.TemporaryDirectory(prefix="korotych_esp_") as tmp:
+                    with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
                         bin_path, ver, src = fetch_latest_firmware(
                             Path(tmp), board=board, keep_config=keep_config, log_cb=log
                         )
@@ -1394,7 +1459,7 @@ def run_cli_flash(
             print(f"[{port}] {ev[2]}", flush=True)
 
     try:
-        with tempfile.TemporaryDirectory(prefix="korotych_esp_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
             bin_path, ver, src = fetch_latest_firmware(Path(tmp), board=board, keep_config=keep_config)
             results = flash_many(
                 ports,
@@ -1445,7 +1510,7 @@ def run_self_test() -> int:
     for lang, approve in (("en", "Approve"), ("uk", "Схвалити")):
         set_lang(lang)
         guide = guide_text()
-        assert "Korotych-Light-Setup" in guide and approve in guide, lang
+        assert "Light-Sensor-Setup" in guide and approve in guide, lang
         assert all(f"{i}. " in guide for i in range(1, len(FLASH_GUIDE_STEPS[lang]) + 1))
         assert tr("bad_merged", part=tr("part_app"), offset=0x10000, value=0).count("0x10000") == 1
     assert detect_system_lang() in LANGS
@@ -1502,7 +1567,7 @@ def run_self_test() -> int:
                  "firmware.merged.bin": bytes(sig_merged)}
         return files[name]
 
-    with tempfile.TemporaryDirectory(prefix="korotych_sigtest_") as sig_tmp:
+    with tempfile.TemporaryDirectory(prefix="light_sensor_sigtest_") as sig_tmp:
         sig_path = Path(sig_tmp)
         with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
                 mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=fake_download):
@@ -1550,7 +1615,7 @@ def run_self_test() -> int:
         ("esp8266", True, "firmware.bin", app_blob, "0x0"),
     )
 
-    with tempfile.TemporaryDirectory(prefix="korotych_selftest_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="light_sensor_selftest_") as tmp:
         tmp_path = Path(tmp)
         for index, (board, keep_config, bin_name, blob, offset) in enumerate(cases):
             fb_dir = tmp_path / f"fallback{index}"
@@ -1570,7 +1635,9 @@ def run_self_test() -> int:
             assert ver == "1.0.99" and src == "Local"
 
             calls.clear()
-            with mock.patch.object(esptool, "main", side_effect=record_call):
+            with mock.patch.object(esptool, "main", side_effect=record_call), mock.patch.object(
+                sys.modules[__name__], "detect_board", return_value=(board, board.upper())
+            ):
                 flash_firmware("COM9", bin_path, board=board, keep_config=keep_config, log_cb=logs.append)
             base = ["--chip", board, "--port", "COM9", "--baud", "460800"]
             expected = [base + ["write-flash", "-z", offset, str(bin_path)]]
@@ -1658,10 +1725,36 @@ def run_self_test() -> int:
         assert sum(1 for ev in seen if ev[0] == "done") == 5
         assert ("log", "COM2", "fake write") in seen
 
-        real = flash_many(["COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"], dummy_bin, board="esp8266", keep_config=True)
-        assert set(real) == {"COM_KOROTYCH_NOPE_1", "COM_KOROTYCH_NOPE_2"}, real
+        real = flash_many(["COM_FAKE_NOPE_1", "COM_FAKE_NOPE_2"], dummy_bin, board="esp8266", keep_config=True)
+        assert set(real) == {"COM_FAKE_NOPE_1", "COM_FAKE_NOPE_2"}, real
         assert not any(r["ok"] for r in real.values()), real
         assert all("crashed" not in r["error"] for r in real.values()), real
+
+    v4 = ["Detecting chip type... ESP32", "Chip is ESP32-D0WD-V3 (revision v3.1)"]
+    v5 = ["Connecting....", "Connected to ESP32 on COM5:", "Chip type:          ESP32-D0WD-V3 (revision v3.1)"]
+    assert parse_chip_board(v4) == ("esp32", "ESP32-D0WD-V3")
+    assert parse_chip_board(v5) == ("esp32", "ESP32")
+    assert parse_chip_board(["Detecting chip type... ESP8266", "Chip is ESP8266EX"]) == ("esp8266", "ESP8266EX")
+    assert parse_chip_board(["Detecting chip type... ESP32-S3"])[0] == "unsupported"
+    assert parse_chip_board(["Connecting......"]) == ("", "")
+    for found, selected, should_fail in (("esp8266", "esp32", True), ("esp32", "esp32", False), ("", "esp8266", True)):
+        with mock.patch.object(sys.modules[__name__], "detect_board", return_value=(found, found.upper())):
+            failed = False
+            try:
+                ensure_board_matches("COM9", selected, log_cb=logs.append)
+            except ValueError as exc:
+                failed = True
+                assert "COM9" in str(exc)
+            assert failed == should_fail, (found, selected)
+    with mock.patch.object(sys.modules[__name__], "detect_board", return_value=("esp8266", "ESP8266EX")), mock.patch.object(
+        esptool, "main", side_effect=record_call
+    ):
+        calls.clear()
+        try:
+            flash_firmware("COM9", Path(__file__), board="esp32", log_cb=logs.append)
+        except ValueError:
+            pass
+        assert calls == [], calls
 
     captured: list[str] = []
     with mock.patch.object(esptool, "main", side_effect=record_call):

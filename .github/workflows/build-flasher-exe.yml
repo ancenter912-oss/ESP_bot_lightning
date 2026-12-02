@@ -76,5 +76,5 @@ jobs:
             gh release upload flasher-latest dist/LightBotESPFlasher.exe --clobber
             gh release edit flasher-latest --title "LightBotESPFlasher (Windows)"
           } else {
-            gh release create flasher-latest dist/LightBotESPFlasher.exe --title "LightBotESPFlasher (Windows)" --notes "Standalone Windows auto-flasher for Korotych ESP32 and ESP8266 Opto Sensors. Always downloads the latest firmware from main."
+            gh release create flasher-latest dist/LightBotESPFlasher.exe --title "LightBotESPFlasher (Windows)" --notes "Standalone Windows auto-flasher for Light Sensor ESP32 and ESP8266 Opto Sensors. Always downloads the latest firmware from main."
           }

@@ -1,51 +1,42 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <esp_wifi.h>
-#include <HTTPClient.h>
-#include <WebServer.h>
-#include <WiFiClientSecure.h>
-#include <Update.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <ESP8266httpUpdate.h>
+#include <ESP8266WebServer.h>
+#include <WiFiClientSecureBearSSL.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
-#include <esp_system.h>
-#include <esp_ota_ops.h>
-#include <Preferences.h>
-#include <mbedtls/md.h>
-#include <mbedtls/pk.h>
-#include <rom/rtc.h>
-#if __has_include(<esp_mac.h>)
-#include <esp_mac.h>
-#endif
 
 #if __has_include("secrets.h")
 #include "secrets.h"
+#include "tls_roots.h"
+#include <time.h>
 #else
 #error "Missing secrets.h! Copy secrets.h.example to secrets.h and set VILLAGE_TOKEN and OTA URLs."
 #endif
-#include "tls_roots.h"
 #include "ota_pubkey.h"
 
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.7";
-static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
+static const char* FW_VERSION = "1.0.28";
+static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
-static const char* SENSOR_SOURCE = "ESP32-Opto";
+static const char* SENSOR_SOURCE = "ESP8266-Opto";
 
 // ============================================================================
-// Hardware Pins & Polarity (30-pin ESP32 DOIT DevKit V1)
+// Hardware Pins & Polarity (LoLin NodeMCU v3 / Wemos D1 Mini compatible)
 // ============================================================================
-static const uint8_t PIN_OPTO = 13;          // D13 / GPIO13 (INPUT_PULLUP, adjacent to GND on bottom-left)
+static const uint8_t PIN_OPTO = 14;          // D5 / GPIO14 (INPUT_PULLUP, adjacent to G on NodeMCU v3)
 static const uint8_t OPTO_ACTIVE_LEVEL = LOW;
 
-static const uint8_t PIN_RESET_CFG = 4;      // D4 / GPIO4 (INPUT_PULLUP, 5s hold -> portal)
-static const uint8_t PIN_BOOT_BTN = 0;       // GPIO0 (built-in BOOT button, 5s hold -> portal)
+static const uint8_t PIN_RESET_CFG = 12;     // D6 / GPIO12 (INPUT_PULLUP, 5s hold -> portal)
+static const uint8_t PIN_FLASH_BTN = 0;      // D3 / GPIO0  (built-in FLASH button on NodeMCU v3, 5s hold in loop -> portal)
 static const uint8_t RESET_ACTIVE_LEVEL = LOW;
 
-static const uint8_t PIN_LED = 2;            // D2 / GPIO2 (built-in blue LED, active HIGH)
-static const uint8_t LED_ACTIVE_LEVEL = HIGH;
+static const uint8_t PIN_LED = 2;            // D4 / GPIO2  (blue LED on ESP-12E module, active LOW)
+static const uint8_t LED_ACTIVE_LEVEL = LOW;
 
 // ============================================================================
 // Timing, Watchdog & Diagnostics Constants
@@ -62,24 +53,40 @@ static const uint32_t STUCK_HOLD_MS = 30000;               // longer than this i
 static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the flasher to send SERVER/VILLAGE/CHANNEL
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
-static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
-static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
+static const uint32_t HEARTBEAT_MS = 10000;                // 10 sec village heartbeat (3x margin under the bot's 30s stale limit)
+static const uint32_t AUTH_BACKOFF_MS = 90000;             // 90 sec between pairing requests and after 401/403/429
+static const uint32_t RETRY_SEND_MS = 5000;                // 5 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
 static const uint32_t OFF_BURST_DURATION_MS = 60000;       // ...for 60 sec, so the bot gets consecutive OFF reports fast
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
 
-static const uint32_t MIN_FREE_HEAP_BYTES = 32000;         // Software WDT heap floor
-static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 60000;     // Minimum heap before starting OTA TLS
+static const uint32_t MIN_FREE_HEAP_BYTES = 12000;         // Software WDT heap floor (12 KB)
+static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 20000;     // Minimum heap before starting OTA TLS
+static const uint16_t OTA_RX_BUF_LARGE = 16384;            // TLS RX buffer for firmware download (full TLS record)
+static const uint16_t OTA_RX_BUF_SMALL = 4096;             // fallback RX buffer (relies on server MFLN, slow)
+static const uint32_t OTA_LARGE_RX_MIN_BLOCK = 17408;      // 16384 + 325 BearSSL RX overhead + margin, one contiguous block
+static const uint32_t OTA_LARGE_RX_MIN_HEAP = 26624;       // RX block + TX + SSL context + 4 KB Update sector buffer
+static const uint32_t OTA_RTC_SLOT = 64;                   // RTC user memory word; the first 32 belong to the bootloader
+static const uint32_t OTA_RTC_MAGIC = 0x4F544131;          // "restarted to download an update"
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
 static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
 static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
-static const uint32_t OTA_VERIFY_DELAY_MS = 5000;          // first self-check of a freshly updated image
-static const uint32_t OTA_VERIFY_RETRY_MS = 60000;         // repeat until the update server answers
-static const uint32_t OTA_CONFIRM_DEADLINE_MS = 900000UL;  // 15 min without a working OTA path -> roll back
-static const uint8_t OTA_MAX_ATTEMPTS = 3;                 // give up on a version that keeps rolling back
+
+static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP before a certificate check
+static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
+static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
+static const char* NTP_SERVER_SECONDARY = "time.google.com";
+static const char* TIME_FALLBACK_URL = "http://connectivitycheck.gstatic.com/generate_204";  // when NTP is blocked
+
+// RSA suites only: the server then sends its RSA chain. Verifying the ECDSA P-384 chain is far heavier on the ESP8266.
+static const uint16_t TLS_CIPHERS[] PROGMEM = {
+    BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+};
 
 static const char* CONFIG_PATH = "/config.json";
 static const char* DIAG_LOG_PATH = "/diag.log";
@@ -89,8 +96,11 @@ static const uint32_t LOG_UPLOAD_INTERVAL_MS = 300000UL;   // 5 min between uplo
 static const uint32_t LOG_UPLOAD_BACKLOG_MS = 20000UL;     // 20 sec between chunks while catching up
 static const uint32_t LOG_UPLOAD_TIMEOUT_MS = 5000;        // shorter than heartbeat timeout: logs are optional
 static const size_t LOG_UPLOAD_CHUNK_BYTES = 1536;
-static const size_t DIAG_LOG_MAX_BYTES = 32768;            // 32 KB x 2 rotating files in LittleFS
-static const char* AP_NAME = "Korotych-Light-Setup";
+static const size_t DIAG_LOG_MAX_BYTES = 24576;            // 24 KB x 2 rotating files in 1 MB LittleFS
+static const char* AP_NAME = "Light-Sensor-Setup";
+static const uint8_t LABEL_MIN_LEN = 3;                     // shortest accepted street name (bytes)
+static const uint8_t LABEL_MAX_STRIP_TOKENS = 4;           // trailing house/flat tokens removed from the street
+static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // the owner must replace it on first setup
 
 // ============================================================================
 // Dark Mobile Captive Portal CSS (Russian UI)
@@ -199,7 +209,7 @@ struct UserConfig {
   char sensor_secret[40] = "";
   char server[96] = "";           // empty = DEFAULT_SERVER
   char village[48] = "";
-  char portal_password[64] = "";  // pushed by the bot, empty = built-in default
+  char portal_password[64] = "";  // set by the owner, empty = DEFAULT_PORTAL_PASSWORD
   bool beta = false;              // beta OTA channel
 };
 
@@ -214,10 +224,14 @@ uint8_t g_resetStage = 0;
 bool g_shouldSaveConfig = false;
 bool g_fsMounted = false;
 
-// Single reusable TLS client & lightweight diagnostic HTTP server
-WiFiClientSecure g_tlsClient;
-WebServer g_diagServer(80);
+// Single reusable BearSSL client & lightweight diagnostic HTTP server
+BearSSL::WiFiClientSecure g_tlsClient;
+ESP8266WebServer g_diagServer(80);
 bool g_diagServerRunning = false;
+
+// Wi-Fi event handlers (must remain global to stay subscribed)
+WiFiEventHandler g_wifiDiscHandler;
+WiFiEventHandler g_wifiGotIpHandler;
 
 // ============================================================================
 // Runtime & Diagnostics State
@@ -246,6 +260,7 @@ uint32_t g_logCursorPos = 0;
 uint32_t g_lastLogUploadMs = 0;
 uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
+bool g_otaFreshBoot = false;         // this boot was requested by the updater to get an unfragmented heap
 uint32_t g_lastForcedOtaAttemptMs = 0;
 
 bool g_resetHolding = false;
@@ -293,16 +308,10 @@ void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
   setLed(g_mainsState);
 }
 
-uint8_t getHeapFragPercent(uint32_t freeH, uint32_t maxB) {
-  return (freeH > 0 && maxB <= freeH)
-             ? static_cast<uint8_t>(100UL - (static_cast<uint64_t>(maxB) * 100ULL) / freeH)
-             : 0;
-}
-
 void updateHeapStats() {
   uint32_t h = ESP.getFreeHeap();
-  uint32_t b = ESP.getMaxAllocHeap();
-  uint8_t f = getHeapFragPercent(h, b);
+  uint32_t b = ESP.getMaxFreeBlockSize();
+  uint8_t f = ESP.getHeapFragmentation();
   if (h < g_minFreeHeapSeen) g_minFreeHeapSeen = h;
   if (b < g_minMaxBlockSeen) g_minMaxBlockSeen = b;
   if (f > g_maxFragSeen) g_maxFragSeen = f;
@@ -351,19 +360,18 @@ void diagLog(const char* tag, const char* fmt, ...) {
   va_end(args);
 
   char line[240];
-  uint32_t heapNow = ESP.getFreeHeap();
-  uint32_t blockNow = ESP.getMaxAllocHeap();
   uint32_t upSec = millis() / 1000UL;
   snprintf(line, sizeof(line),
-           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% rssi=%d\n",
+           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% s=%u rssi=%d\n",
            static_cast<unsigned long>(upSec),
            tag,
            msg,
            static_cast<unsigned int>(g_bootTag),
-           static_cast<unsigned int>(heapNow),
-           static_cast<unsigned int>(blockNow),
-           static_cast<unsigned int>(getHeapFragPercent(heapNow, blockNow)),
-           static_cast<int>((WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0));
+           ESP.getFreeHeap(),
+           ESP.getMaxFreeBlockSize(),
+           ESP.getHeapFragmentation(),
+           ESP.getFreeContStack(),
+           (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0);
 
   Serial.print(line);
 
@@ -392,22 +400,84 @@ void diagLog(const char* tag, const char* fmt, ...) {
   }
 }
 
-void prepareTlsClient(const char* rootsPem) {
+// Parsed roots live only for one connection, so they do not shrink the block available to the OTA download.
+BearSSL::X509List* g_tlsTrust = nullptr;
+
+void resetTlsClient(uint16_t rxBuf, uint16_t txBuf) {
   g_tlsClient.stop();
-  g_tlsClient.setCACert(rootsPem);
+  delete g_tlsTrust;
+  g_tlsTrust = nullptr;
+  g_tlsClient = BearSSL::WiFiClientSecure();  // drops the previous trust settings and cipher list
+  g_tlsClient.setBufferSizes(rxBuf, txBuf);
+}
+
+time_t parseHttpDate(const char* text) {
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0;
+  char monthName[4] = "";
+  if (sscanf(text, "%*3s, %d %3s %d %d:%d:%d", &day, monthName, &year, &hour, &minute, &second) != 6) return 0;
+  const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* found = strstr(months, monthName);
+  if (!found || strlen(monthName) != 3) return 0;
+  int month = static_cast<int>(found - months) / 3 + 1;
+  int y = year - (month <= 2 ? 1 : 0);
+  int era = y / 400;
+  int yoe = y - era * 400;
+  int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = static_cast<long>(era) * 146097L + doe - 719468L;
+  return static_cast<time_t>(days) * 86400 + hour * 3600 + minute * 60 + second;
+}
+
+bool syncClockFromHttp() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFiClient plain;
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (!http.begin(plain, TIME_FALLBACK_URL)) return false;
+  const char* wanted[] = {"Date"};
+  http.collectHeaders(wanted, 1);
+  int code = http.GET();
+  time_t now = code > 0 ? parseHttpDate(http.header("Date").c_str()) : 0;
+  http.end();
+  if (now < TLS_MIN_VALID_EPOCH) return false;
+  timeval tv = {now, 0};
+  settimeofday(&tv, nullptr);
+  diagLog("TIME", "NTP silent -> clock taken from HTTP Date");
+  return true;
+}
+
+bool waitForClock() {
+  uint32_t startMs = millis();
+  while (time(nullptr) < TLS_MIN_VALID_EPOCH) {
+    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return syncClockFromHttp();
+    delay(100);
+  }
+  return true;
+}
+
+// On false the client must not be used: it still carries the settings of the previous connection.
+bool prepareTlsClient(const char* rootsPem, uint16_t rxBuf, uint16_t txBuf) {
+  resetTlsClient(rxBuf, txBuf);
+  if (!waitForClock()) return false;
+  g_tlsTrust = new BearSSL::X509List(rootsPem);
+  if (!g_tlsTrust || g_tlsTrust->getCount() == 0) return false;
+  g_tlsClient.setCiphers(TLS_CIPHERS, sizeof(TLS_CIPHERS) / sizeof(TLS_CIPHERS[0]));
+  g_tlsClient.setTrustAnchors(g_tlsTrust);
+  g_tlsClient.setX509Time(time(nullptr));
+  return true;
 }
 
 // GitHub stays unpinned on purpose: images are RSA-signed, the requests carry no secrets,
 // and this is the way to deliver new roots if a pinned one is replaced.
-void prepareOtaTlsClient() {
-  g_tlsClient.stop();
+void prepareOtaTlsClient(uint16_t rxBuf, uint16_t txBuf) {
+  resetTlsClient(rxBuf, txBuf);
   g_tlsClient.setInsecure();
 }
 
 void captureTlsError(char* dst, size_t dstSize) {
   if (!dst || dstSize == 0) return;
   dst[0] = '\0';
-  int sslCode = g_tlsClient.lastError(dst, dstSize);
+  int sslCode = g_tlsClient.getLastSSLError(dst, dstSize);
   if (sslCode == 0) {
     dst[0] = '\0';
   }
@@ -415,6 +485,8 @@ void captureTlsError(char* dst, size_t dstSize) {
 
 void releaseTlsClient() {
   g_tlsClient.stop();
+  delete g_tlsTrust;
+  g_tlsTrust = nullptr;
   yield();
 }
 
@@ -507,26 +579,9 @@ const char* activeSensorLabel() {
   return strlen(g_cfg.sensor_label) > 0 ? g_cfg.sensor_label : g_sensorId;
 }
 
-const char* resetReasonName(esp_reset_reason_t reason) {
-  switch (reason) {
-    case ESP_RST_POWERON:   return "Power On";
-    case ESP_RST_EXT:       return "External System";
-    case ESP_RST_SW:        return "Software Restart";
-    case ESP_RST_PANIC:     return "Exception/Panic";
-    case ESP_RST_INT_WDT:   return "Interrupt WDT";
-    case ESP_RST_TASK_WDT:  return "Task WDT";
-    case ESP_RST_WDT:       return "Other WDT";
-    case ESP_RST_DEEPSLEEP: return "Deep Sleep";
-    case ESP_RST_BROWNOUT:  return "Brownout";
-    case ESP_RST_SDIO:      return "SDIO";
-    default:                return "Unknown";
-  }
-}
-
 bool isAbnormalReset() {
   return strstr(g_bootResetReason, "Power On") == nullptr &&
-         strstr(g_bootResetReason, "External System") == nullptr &&
-         strstr(g_bootResetReason, "Software Restart") == nullptr;
+         strstr(g_bootResetReason, "External System") == nullptr;
 }
 
 // ============================================================================
@@ -534,10 +589,8 @@ bool isAbnormalReset() {
 // ============================================================================
 void formatStatusSummary(char* buf, size_t bufSize) {
   updateHeapStats();
-  uint32_t heapNow = ESP.getFreeHeap();
-  uint32_t blockNow = ESP.getMaxAllocHeap();
   snprintf(buf, bufSize,
-           "=== Korotych ESP32 Diagnostics ===\n"
+           "=== Light Sensor ESP8266 Diagnostics ===\n"
            "fw_version: %s\n"
            "board: %s\n"
            "sensor_id: %s\n"
@@ -561,15 +614,15 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            g_mainsState ? "ON" : "OFF",
            static_cast<int>(WiFi.status()),
            WiFi.localIP().toString().c_str(),
-           static_cast<int>((WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0),
+           (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0,
            static_cast<unsigned long>(g_wifiDiscCount),
            static_cast<unsigned int>(g_lastWifiDiscReason),
-           static_cast<unsigned int>(heapNow),
-           static_cast<unsigned int>((g_minFreeHeapSeen == 0xFFFFFFFFUL) ? heapNow : g_minFreeHeapSeen),
-           static_cast<unsigned int>(blockNow),
-           static_cast<unsigned int>((g_minMaxBlockSeen == 0xFFFFFFFFUL) ? blockNow : g_minMaxBlockSeen),
-           static_cast<unsigned int>(getHeapFragPercent(heapNow, blockNow)),
-           static_cast<unsigned int>(g_maxFragSeen),
+           ESP.getFreeHeap(),
+           (g_minFreeHeapSeen == 0xFFFFFFFFUL) ? ESP.getFreeHeap() : g_minFreeHeapSeen,
+           ESP.getMaxFreeBlockSize(),
+           (g_minMaxBlockSeen == 0xFFFFFFFFUL) ? ESP.getMaxFreeBlockSize() : g_minMaxBlockSeen,
+           ESP.getHeapFragmentation(),
+           g_maxFragSeen,
            g_bootResetReason,
            g_bootResetInfo,
            static_cast<unsigned long>(g_villageOkCount),
@@ -600,12 +653,12 @@ void streamFileToSerial(const char* path) {
 void dumpDiagnosticsToSerial() {
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
-  Serial.println(F("----- BEGIN ESP32 DIAG DUMP -----"));
+  Serial.println(F("----- BEGIN ESP8266 DIAG DUMP -----"));
   Serial.print(summary);
   Serial.println(F("--- PERSISTED LOGS ---"));
   streamFileToSerial(DIAG_PREV_PATH);
   streamFileToSerial(DIAG_LOG_PATH);
-  Serial.println(F("----- END ESP32 DIAG DUMP -----"));
+  Serial.println(F("----- END ESP8266 DIAG DUMP -----"));
 }
 
 void streamFileToHttp(const char* path) {
@@ -660,16 +713,11 @@ void handleHttpClearLogs() {
 
 void startDiagServer() {
   if (g_diagServerRunning) return;
-  static bool routesRegistered = false;
-  if (!routesRegistered) {
-    g_diagServer.on("/", HTTP_GET, handleHttpStatus);
-    g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
-    g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
-    g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
-    routesRegistered = true;
-  }
-  static const char* kDiagHeaders[] = {"X-Diag"};
-  g_diagServer.collectHeaders(kDiagHeaders, 1);
+  g_diagServer.on("/", HTTP_GET, handleHttpStatus);
+  g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
+  g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
+  g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
+  g_diagServer.collectHeaders("X-Diag");
   g_diagServer.begin();
   g_diagServerRunning = true;
 }
@@ -730,7 +778,7 @@ void flushWifiEvents() {
   }
   if (g_wifiGotIpPending) {
     g_wifiGotIpPending = false;
-    WiFi.setSleep(false);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
     diagLog("WIFI", "GotIP=%s", WiFi.localIP().toString().c_str());
   }
 }
@@ -758,9 +806,12 @@ bool sampleMains50Hz() {
 // ============================================================================
 bool mountFilesystem() {
   if (g_fsMounted) return true;
-  if (!LittleFS.begin(true)) {
-    Serial.println(F("[FS] Format/mount failed"));
-    return false;
+  if (!LittleFS.begin()) {
+    Serial.println(F("[FS] Mount failed, formatting..."));
+    if (!LittleFS.format() || !LittleFS.begin()) {
+      Serial.println(F("[FS] Format/mount failed"));
+      return false;
+    }
   }
   g_fsMounted = true;
   return true;
@@ -883,7 +934,6 @@ bool setServer(const char* value) {
   strlcpy(g_cfg.server, url, sizeof(g_cfg.server));
   g_cfg.village_token[0] = '\0';
   g_cfg.sensor_secret[0] = '\0';
-  g_cfg.portal_password[0] = '\0';
   g_needRepair = false;
   ensureSensorSecret();
   applyEndpoints();
@@ -906,25 +956,14 @@ void handleProvisionCommand(const char* cmd) {
   }
 }
 
-void applyPortalPassword(const char* value) {
-  size_t len = strlen(value);
-  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0) return;
-  strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
-  saveConfig();
-  diagLog("CFG", "Portal password updated by the bot");
-}
-
 void factoryReset() {
   diagLog("CFG", "Factory reset: Wi-Fi, tokens, keys and settings are erased");
   stopDiagServer();
   releaseTlsClient();
   LittleFS.format();
-  Preferences prefs;
-  if (prefs.begin("ota", false)) {
-    prefs.clear();
-    prefs.end();
-  }
-  WiFi.disconnect(true, true);
+  WiFi.persistent(true);
+  WiFi.disconnect(true);
+  ESP.eraseConfig();
   Serial.flush();
   delay(500);
   ESP.restart();
@@ -933,7 +972,7 @@ void factoryReset() {
 // Returns 1 for "open the portal", 2 for "factory reset". Acts on release, so a stuck contact never wipes the board.
 uint8_t pollResetButton() {
   bool pressed = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL) ||
-                 (digitalRead(PIN_BOOT_BTN) == RESET_ACTIVE_LEVEL);
+                 (digitalRead(PIN_FLASH_BTN) == RESET_ACTIVE_LEVEL);
   uint32_t now = millis();
   if (pressed) {
     if (!g_resetHolding) {
@@ -979,27 +1018,76 @@ void applySecretField(char* dst, size_t dstSize, const char* value) {
   strlcpy(dst, value, dstSize);
 }
 
+static const char* const LABEL_HOUSE_WORDS[] = {
+    "д", "д.", "Д", "Д.", "дом", "Дом", "буд", "буд.", "будинок", "№",
+    "кв", "кв.", "корп", "корп.", "к.", "стр.", "литера"};
+
+static bool isLabelSeparator(char c) {
+  return c == ' ' || c == ',' || c == '\t' || c == ';';
+}
+
+static void trimLabelEnds(char* s) {
+  size_t n = strlen(s);
+  while (n > 0 && (isLabelSeparator(s[n - 1]) || s[n - 1] == '-' || s[n - 1] == '/')) s[--n] = '\0';
+  size_t lead = 0;
+  while (s[lead] != '\0' && isLabelSeparator(s[lead])) ++lead;
+  if (lead > 0) memmove(s, s + lead, strlen(s + lead) + 1);
+}
+
+static bool isHouseWord(const char* tok) {
+  for (const char* w : LABEL_HOUSE_WORDS) {
+    if (strcmp(tok, w) == 0) return true;
+  }
+  return false;
+}
+
+// Keeps only the street: trailing house number, flat and building tokens are dropped for privacy.
+bool applySensorLabel(const char* value) {
+  char buf[sizeof(g_cfg.sensor_label)];
+  strlcpy(buf, value ? value : "", sizeof(buf));
+  trimLabelEnds(buf);
+  for (uint8_t pass = 0; pass < LABEL_MAX_STRIP_TOKENS; ++pass) {
+    size_t n = strlen(buf);
+    size_t start = n;
+    while (start > 0 && !isLabelSeparator(buf[start - 1])) --start;
+    if (start == 0) break;
+    const char* tok = buf + start;
+    if (strpbrk(tok, "0123456789") == nullptr && !isHouseWord(tok)) break;
+    buf[start] = '\0';
+    trimLabelEnds(buf);
+  }
+  if (strlen(buf) < LABEL_MIN_LEN) return false;
+  if (value && strcmp(buf, value) != 0) diagLog("CFG", "Sensor label trimmed to street: '%s'", buf);
+  strlcpy(g_cfg.sensor_label, buf, sizeof(g_cfg.sensor_label));
+  return true;
+}
+
+bool isValidOwnPortalPassword(const char* value) {
+  size_t len = strlen(value);
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, DEFAULT_PORTAL_PASSWORD) == 0) return false;
+  for (size_t i = 0; i < len; i++) {
+    if (value[i] < 0x20 || value[i] > 0x7E) return false;
+  }
+  return true;
+}
+
+bool hasOwnPortalPassword() {
+  return isValidOwnPortalPassword(g_cfg.portal_password);
+}
+
 const char* portalPassword() {
-  if (strlen(g_cfg.portal_password) >= 8) return g_cfg.portal_password;
-#ifdef PORTAL_PASSWORD
-  if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
-#endif
-  return nullptr;
+  return hasOwnPortalPassword() ? g_cfg.portal_password : DEFAULT_PORTAL_PASSWORD;
 }
 
 void runConfigPortal(bool forcePortal) {
   stopDiagServer();
   releaseTlsClient();
 
-  wifi_config_t conf = {};
-  bool hasSavedSsid = (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) && (conf.sta.ssid[0] != '\0');
-
-  if (!forcePortal && hasSavedSsid) {
-    char savedSsid[sizeof(conf.sta.ssid) + 1] = "";
-    memcpy(savedSsid, conf.sta.ssid, sizeof(conf.sta.ssid));
-    diagLog("WIFI", "Connecting to saved SSID=%s", savedSsid);
+  if (!forcePortal && WiFi.SSID().length() > 0) {
+    diagLog("WIFI", "Connecting to saved SSID=%s", WiFi.SSID().c_str());
+    WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
-    WiFi.setSleep(false);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
     WiFi.begin();
     uint32_t startMs = millis();
     while ((WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - startMs) < 25000UL) ||
@@ -1029,6 +1117,10 @@ void runConfigPortal(bool forcePortal) {
     }
   }
 
+  // Temporarily allow SDK to persist newly entered Wi-Fi credentials to Flash
+  WiFi.persistent(true);
+
+  String customHead = FPSTR(CUSTOM_CSS);
   WiFiManager wm;
   g_shouldSaveConfig = false;
 
@@ -1037,23 +1129,37 @@ void runConfigPortal(bool forcePortal) {
   wm.setBreakAfterConfig(true);
   wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
   wm.setConnectTimeout(25);
-  wm.setTitle("⚡ Пеленгатор света · Коротич");
-  wm.setCustomHeadElement(CUSTOM_CSS);
+  wm.setTitle("⚡ Пеленгатор света");
+  wm.setCustomHeadElement(customHead.c_str());
+  const char* menu[] = {"wifi", "exit"};
+  wm.setMenu(menu, 2);
+  wm.setShowInfoUpdate(false);
+  // Registered before the library routes, so they win: no firmware upload or erase through the portal.
+  wm.setWebServerCallback([&wm]() {
+    auto deny = [&wm]() { wm.server->send(403, "text/plain", "forbidden"); };
+    wm.server->on("/update", deny);
+    wm.server->on("/u", deny);
+    wm.server->on("/erase", deny);
+  });
 
-  char headerHtml[160];
+  char headerHtml[320];
   snprintf(headerHtml, sizeof(headerHtml),
-           "<div class='hint'>ID датчика: <b>%s</b> · Прошивка: <b>v%s</b></div>",
-           g_sensorId, FW_VERSION);
+           "<div class='hint'>ID датчика: <b>%s</b> · Прошивка: <b>v%s</b><br>Улица сейчас: <b>%s</b></div>",
+           g_sensorId, FW_VERSION, g_cfg.sensor_label[0] ? g_cfg.sensor_label : "не указана");
   WiFiManagerParameter pHeader(headerHtml);
 
   WiFiManagerParameter pSec1(
       "<div class='sec-title'>1. Расположение датчика</div>"
-      "<div class='hint'>Укажите улицу или ориентир для отображения на панели посёлка.</div>");
+      "<div class='hint'>Обязательно. Только улица или ориентир, <b>без номера дома</b>: "
+      "так администратор видит, где стоит датчик. Номер дома, если введён, удаляется автоматически.</div>");
+  char labelNotice[200] = "";
+  WiFiManagerParameter pLabelNotice(labelNotice);
   WiFiManagerParameter pLabel(
       "sensor_label",
-      "Улица / точка (например: ул. Центральная)",
+      "Улица (например: ул. Центральная)",
       g_cfg.sensor_label,
-      sizeof(g_cfg.sensor_label) - 1);
+      sizeof(g_cfg.sensor_label) - 1,
+      "required minlength='3' placeholder='ул. Центральная' autocomplete='off'");
 
   WiFiManagerParameter pSec2(
       "<div class='sec-title'>2. Личный Telegram-бот (по желанию)</div>"
@@ -1078,8 +1184,27 @@ void runConfigPortal(bool forcePortal) {
       "",
       sizeof(g_cfg.village_token) - 1);
 
+  const char* pwAttrs = hasOwnPortalPassword()
+      ? "type='password' autocomplete='new-password' minlength='8'"
+      : "type='password' autocomplete='new-password' minlength='8' required";
+  char pwNotice[200] = "";
+  WiFiManagerParameter pPwNotice(pwNotice);
+  WiFiManagerParameter pSecPw(
+      hasOwnPortalPassword()
+          ? "<div class='sec-title'>Пароль настройки</div>"
+            "<div class='hint'>Оставьте пустым, чтобы не менять.</div>"
+          : "<div class='sec-title'>Придумайте свой пароль настройки</div>"
+            "<div class='hint'>Обязательно: от 8 символов (латиница, цифры, знаки). Запишите его.</div>");
+  WiFiManagerParameter pPw("portal_pw", "Новый пароль", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
+  WiFiManagerParameter pPw2("portal_pw2", "Новый пароль ещё раз", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
+
   wm.addParameter(&pHeader);
+  wm.addParameter(&pPwNotice);
+  wm.addParameter(&pSecPw);
+  wm.addParameter(&pPw);
+  wm.addParameter(&pPw2);
   wm.addParameter(&pSec1);
+  wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
   wm.addParameter(&pSec2);
   wm.addParameter(&pTgToken);
@@ -1090,24 +1215,55 @@ void runConfigPortal(bool forcePortal) {
   blinkLed(3, 120, 120);
 
   bool connected = false;
-  if (forcePortal) {
-    diagLog("WIFI", "Starting forced config portal");
-    connected = wm.startConfigPortal(AP_NAME, portalPassword());
-  } else {
-    Serial.println(F("[WiFi] Running autoConnect..."));
-    connected = wm.autoConnect(AP_NAME, portalPassword());
-  }
+  while (true) {
+    g_shouldSaveConfig = false;
+    diagLog("WIFI", "Config portal password: %s", hasOwnPortalPassword() ? "custom" : "default");
+    if (forcePortal) {
+      diagLog("WIFI", "Starting forced config portal");
+      connected = wm.startConfigPortal(AP_NAME, portalPassword());
+    } else {
+      Serial.println(F("[WiFi] Running autoConnect..."));
+      connected = wm.autoConnect(AP_NAME, portalPassword());
+    }
+    if (!g_shouldSaveConfig) break;
 
-  if (g_shouldSaveConfig) {
-    strlcpy(g_cfg.sensor_label, pLabel.getValue(), sizeof(g_cfg.sensor_label));
+    bool labelOk = applySensorLabel(pLabel.getValue());
+    pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
     applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
     strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
     applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
+    bool pwEntered = pPw.getValue()[0] != '\0' || pPw2.getValue()[0] != '\0';
+    bool pwOk = strcmp(pPw.getValue(), pPw2.getValue()) == 0 && isValidOwnPortalPassword(pPw.getValue());
+    if (pwOk) strlcpy(g_cfg.portal_password, pPw.getValue(), sizeof(g_cfg.portal_password));
+    pPw.setValue("", sizeof(g_cfg.portal_password) - 1);
+    pPw2.setValue("", sizeof(g_cfg.portal_password) - 1);
     saveConfig();
+    bool pwAccepted = pwOk || (!pwEntered && hasOwnPortalPassword());
+    if (pwAccepted && labelOk) break;
+
+    pwNotice[0] = '\0';
+    labelNotice[0] = '\0';
+    if (!pwAccepted) {
+      diagLog("CFG", "New portal password rejected -> portal stays open");
+      strlcpy(pwNotice,
+              "<div class='hint'><b>Пароль не сохранён:</b> введите дважды одинаковый, "
+              "от 8 символов, не adminadmin.</div>",
+              sizeof(pwNotice));
+    }
+    if (!labelOk) {
+      diagLog("CFG", "Sensor label missing -> portal stays open");
+      strlcpy(labelNotice,
+              "<div class='hint'><b>Улица не сохранена:</b> укажите название улицы (от 3 символов), "
+              "без номера дома.</div>",
+              sizeof(labelNotice));
+    }
+    forcePortal = true;
   }
 
+  // Disable Flash writes during normal runtime reconnects
+  WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (!connected) {
     diagLog("WIFI", "Portal timeout/not connected -> reboot");
@@ -1128,7 +1284,7 @@ void runConfigPortal(bool forcePortal) {
 // ============================================================================
 void ensureSensorSecret() {
   if (strlen(g_cfg.sensor_secret) == 32) return;
-  uint32_t r0 = esp_random(), r1 = esp_random(), r2 = esp_random(), r3 = esp_random();
+  uint32_t r0 = ESP.random(), r1 = ESP.random(), r2 = ESP.random(), r3 = ESP.random();
   snprintf(g_cfg.sensor_secret, sizeof(g_cfg.sensor_secret), "%08lx%08lx%08lx%08lx",
            static_cast<unsigned long>(r0), static_cast<unsigned long>(r1),
            static_cast<unsigned long>(r2), static_cast<unsigned long>(r3));
@@ -1149,7 +1305,14 @@ bool sendToVillageBot(bool online) {
     return false;
   }
 
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    g_villageFailCount++;
+    g_lastVillageHttpCode = -102;
+    strlcpy(g_lastVillageSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastVillageSslErr));
+    releaseTlsClient();
+    diagLog("VLG", "FAIL ssl='%s'", g_lastVillageSslErr);
+    return false;
+  }
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1207,7 +1370,6 @@ bool sendToVillageBot(bool online) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
         g_logUploadAllowed = respDoc["log_upload"] | false;
-        applyPortalPassword(respDoc["portal_password"] | "");
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
@@ -1234,7 +1396,7 @@ bool sendToVillageBot(bool online) {
 // ============================================================================
 // Diagnostic log upload (POST /api/sensor-log), only when the server asks for it
 // ============================================================================
-static char g_logChunk[LOG_UPLOAD_CHUNK_BYTES + 1];
+static char* g_logChunk = nullptr;  // allocated per upload so the OTA download can use the memory
 
 // Fills g_logChunk from the cursor without committing it. Routine heartbeat lines are skipped.
 size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
@@ -1276,7 +1438,10 @@ size_t readLogChunk(bool& inPrev, uint32_t& pos, bool& hasMore) {
 }
 
 bool postLogChunk() {
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    releaseTlsClient();
+    return false;
+  }
   HTTPClient http;
   http.setTimeout(LOG_UPLOAD_TIMEOUT_MS);
   http.setReuse(false);
@@ -1318,14 +1483,18 @@ void maybeUploadLogs() {
   if (!g_mainsState && g_mainsOffSinceMs != 0 &&
       (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) return;
   // Never let an upload push back the next heartbeat.
-  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS * 2) return;
+  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS) return;
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
 
   g_lastLogUploadMs = now;
+  g_logChunk = static_cast<char*>(malloc(LOG_UPLOAD_CHUNK_BYTES + 1));
+  if (!g_logChunk) return;
   bool inPrev = g_logCursorInPrev;
   uint32_t pos = g_logCursorPos;
   bool hasMore = false;
   if (readLogChunk(inPrev, pos, hasMore) == 0) {
+    free(g_logChunk);
+    g_logChunk = nullptr;
     g_logCursorInPrev = inPrev;
     g_logCursorPos = pos;
     g_logUploadWaitMs = LOG_UPLOAD_INTERVAL_MS;
@@ -1333,6 +1502,8 @@ void maybeUploadLogs() {
   }
 
   bool ok = postLogChunk();
+  free(g_logChunk);
+  g_logChunk = nullptr;
   g_logUploadFailing = !ok;
   if (ok) {
     g_logCursorInPrev = inPrev;
@@ -1346,7 +1517,10 @@ bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
+    releaseTlsClient();
+    return false;
+  }
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
@@ -1406,9 +1580,16 @@ bool sendTelegramMessage(const char* htmlText) {
     return false;
   }
 
-  prepareTlsClient(TELEGRAM_ROOTS_PEM);
+  if (!prepareTlsClient(TELEGRAM_ROOTS_PEM, 1024, 512)) {
+    g_tgFailCount++;
+    g_lastTgHttpCode = -102;
+    strlcpy(g_lastTgSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastTgSslErr));
+    releaseTlsClient();
+    diagLog("TG", "FAIL ssl='%s'", g_lastTgSslErr);
+    return false;
+  }
 
-  char url[160];
+  static char url[160];
   snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
 
   HTTPClient http;
@@ -1432,7 +1613,7 @@ bool sendTelegramMessage(const char* htmlText) {
   doc["parse_mode"] = "HTML";
   doc["disable_web_page_preview"] = true;
 
-  char payload[512];
+  static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
@@ -1459,17 +1640,18 @@ bool sendTelegramMessage(const char* htmlText) {
 void notifyPersonalBoot(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char resetLine[128] = "";
+  static char resetLine[128];
+  resetLine[0] = '\0';
   if (isAbnormalReset()) {
-    char escReason[64];
+    static char escReason[64];
     escapeHtmlToBuf(g_bootResetReason, escReason, sizeof(escReason));
     snprintf(resetLine, sizeof(resetLine), "\n⚠️ Причина рестарта: <code>%s</code>", escReason);
   }
 
-  char msg[480];
+  static char msg[480];
   snprintf(msg, sizeof(msg),
            "🔌 <b>Датчик запущен</b>\n"
            "📍 Точка: <b>%s</b> (<code>%s</code>)\n"
@@ -1480,7 +1662,7 @@ void notifyPersonalBoot(bool online) {
            escapedLabel,
            g_sensorId,
            online ? "ЕСТЬ" : "НЕТ",
-           static_cast<int>(WiFi.RSSI()),
+           WiFi.RSSI(),
            FW_VERSION,
            WiFi.localIP().toString().c_str(),
            resetLine);
@@ -1491,10 +1673,10 @@ void notifyPersonalBoot(bool online) {
 void notifyPersonalStatusChange(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char msg[320];
+  static char msg[320];
   snprintf(msg, sizeof(msg),
            "%s\n📍 Точка: <b>%s</b> (<code>%s</code>)",
            online ? "⚡ <b>Свет ПОЯВИЛСЯ</b>" : "🌑 <b>Свет ПРОПАЛ</b>",
@@ -1505,9 +1687,10 @@ void notifyPersonalStatusChange(bool online) {
 }
 
 // ============================================================================
-// Pull-OTA Update from GitHub (streamed via Update)
+// Pull-OTA Update from GitHub (ESP8266httpUpdate)
 // ============================================================================
 void onOtaProgress(int cur, int total) {
+  ESP.wdtFeed();
   static uint32_t lastToggle = 0;
   static bool ledState = false;
   uint32_t now = millis();
@@ -1525,7 +1708,7 @@ static const size_t OTA_SIG_LEN = 256;
 bool fetchOtaSignature(uint8_t* sig) {
   char url[176];
   snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
-  prepareOtaTlsClient();
+  prepareOtaTlsClient(1024, 512);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.useHTTP10(true);
@@ -1533,13 +1716,25 @@ bool fetchOtaSignature(uint8_t* sig) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   bool ok = false;
   int code = 0;
+  ESP.wdtFeed();
+  yield();
   if (http.begin(g_tlsClient, url)) {
     code = http.GET();
+    ESP.wdtFeed();
     if (code == HTTP_CODE_OK) {
       WiFiClient* s = http.getStreamPtr();
       if (s) {
-        s->setTimeout(5000);
-        ok = s->readBytes(sig, OTA_SIG_LEN) == OTA_SIG_LEN;
+        size_t got = 0;
+        uint32_t readStart = millis();
+        while (got < OTA_SIG_LEN && (http.connected() || s->available()) &&
+               (uint32_t)(millis() - readStart) < 8000) {
+          while (s->available() && got < OTA_SIG_LEN) {
+            sig[got++] = static_cast<uint8_t>(s->read());
+          }
+          ESP.wdtFeed();
+          yield();
+        }
+        ok = got == OTA_SIG_LEN;
       }
     }
     http.end();
@@ -1547,58 +1742,6 @@ bool fetchOtaSignature(uint8_t* sig) {
   releaseTlsClient();
   if (!ok) diagLog("OTA", "Signature download failed (HTTP %d)", code);
   return ok;
-}
-
-bool verifyOtaSignature(const uint8_t* hash32, const uint8_t* sig) {
-  if (OTA_PUBKEY_PEM[0] == '\0') return false;
-  mbedtls_pk_context pk;
-  mbedtls_pk_init(&pk);
-  bool ok = mbedtls_pk_parse_public_key(&pk, reinterpret_cast<const unsigned char*>(OTA_PUBKEY_PEM), strlen(OTA_PUBKEY_PEM) + 1) == 0 &&
-            mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash32, 32, sig, OTA_SIG_LEN) == 0;
-  mbedtls_pk_free(&pk);
-  return ok;
-}
-
-// Keep a new image unconfirmed until it proves it can fetch the next update; any reset before that restores the old one.
-extern "C" bool verifyRollbackLater() {
-  return true;
-}
-
-bool g_otaPendingVerify = false;
-
-void detectPendingImage() {
-  esp_ota_img_states_t state;
-  g_otaPendingVerify = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
-                       state == ESP_OTA_IMG_PENDING_VERIFY;
-}
-
-void confirmRunningImage() {
-  if (!g_otaPendingVerify) return;
-  if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return;
-  g_otaPendingVerify = false;
-  Preferences prefs;
-  if (prefs.begin("ota", false)) {
-    prefs.clear();
-    prefs.end();
-  }
-  diagLog("OTA", "Image v%s confirmed", FW_VERSION);
-}
-
-uint8_t otaAttempts(const char* version) {
-  Preferences prefs;
-  if (!prefs.begin("ota", false)) return 0;
-  uint8_t n = prefs.getString("ver", "") == version ? prefs.getUChar("n", 0) : 0;
-  prefs.end();
-  return n;
-}
-
-void rememberOtaAttempt(const char* version) {
-  uint8_t n = otaAttempts(version);
-  Preferences prefs;
-  if (!prefs.begin("ota", false)) return;
-  prefs.putString("ver", version);
-  prefs.putUChar("n", n + 1);
-  prefs.end();
 }
 
 void checkAndApplyOta() {
@@ -1614,13 +1757,12 @@ void checkAndApplyOta() {
   diagLog("OTA", "Check v%s", FW_VERSION);
 
   if (freeHeap < MIN_OTA_FREE_HEAP_BYTES) {
-    diagLog("OTA", "Skip: low heap (%u < %u)",
-            static_cast<unsigned int>(freeHeap), static_cast<unsigned int>(MIN_OTA_FREE_HEAP_BYTES));
+    diagLog("OTA", "Skip: low heap (%u < %u)", freeHeap, MIN_OTA_FREE_HEAP_BYTES);
     startDiagServer();
     return;
   }
 
-  prepareOtaTlsClient();
+  prepareOtaTlsClient(1024, 512);
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -1656,7 +1798,6 @@ void checkAndApplyOta() {
       while (stream->available() && idx < sizeof(remoteVer) - 1) {
         remoteVer[idx++] = static_cast<char>(stream->read());
       }
-      delay(1);
       yield();
     }
     remoteVer[idx] = '\0';
@@ -1672,8 +1813,6 @@ void checkAndApplyOta() {
     return;
   }
 
-  confirmRunningImage();
-
   if (!isNewerVersion(remoteVer, FW_VERSION)) {
     diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
     startDiagServer();
@@ -1681,22 +1820,17 @@ void checkAndApplyOta() {
   }
 
   diagLog("OTA", "New version v%s -> v%s", FW_VERSION, remoteVer);
-  if (otaAttempts(remoteVer) >= OTA_MAX_ATTEMPTS) {
-    diagLog("OTA", "Skip v%s: it was rolled back %u times", remoteVer, static_cast<unsigned int>(OTA_MAX_ATTEMPTS));
-    startDiagServer();
-    return;
-  }
 
   releaseTlsClient();
 
   freeHeap = ESP.getFreeHeap();
   if (freeHeap < MIN_OTA_FREE_HEAP_BYTES) {
-    diagLog("OTA", "Abort download: low heap (%u)", static_cast<unsigned int>(freeHeap));
+    diagLog("OTA", "Abort download: low heap (%u)", freeHeap);
     startDiagServer();
     return;
   }
 
-  uint8_t otaSig[OTA_SIG_LEN];
+  static uint8_t otaSig[OTA_SIG_LEN];
   if (OTA_PUBKEY_PEM[0] == '\0') {
     diagLog("OTA", "Refused: no OTA public key in firmware");
     startDiagServer();
@@ -1707,19 +1841,34 @@ void checkAndApplyOta() {
     return;
   }
 
-  WiFi.setSleep(false);
-  prepareOtaTlsClient();
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  uint32_t otaMaxBlock = ESP.getMaxFreeBlockSize();
+  uint32_t otaFreeHeap = ESP.getFreeHeap();
+  uint16_t rxBuf = (otaMaxBlock >= OTA_LARGE_RX_MIN_BLOCK && otaFreeHeap >= OTA_LARGE_RX_MIN_HEAP)
+                       ? OTA_RX_BUF_LARGE
+                       : OTA_RX_BUF_SMALL;
+  // GitHub ignores the small-buffer negotiation, so prefer a restart with a clean heap over a download that will break.
+  if (rxBuf == OTA_RX_BUF_SMALL && (!g_otaFreshBoot || millis() >= OTA_INTERVAL_MS)) {
+    diagLog("OTA", "Low heap (b=%u h=%u) -> restart to download on a fresh boot", otaMaxBlock, otaFreeHeap);
+    uint32_t magic = OTA_RTC_MAGIC;
+    ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &magic, sizeof(magic));
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+  }
+  diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
+  prepareOtaTlsClient(rxBuf, 512);
+  g_tlsClient.setTimeout(30000);
 
   int errCode = 0;
-  char errMsg[96] = "";
+  static char errMsg[96];
+  errMsg[0] = '\0';
   bool otaOk = false;
 
-  mbedtls_md_context_t otaMd;
-  mbedtls_md_init(&otaMd);
-  mbedtls_md_setup(&otaMd, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
-  mbedtls_md_starts(&otaMd);
-  mbedtls_md_update(&otaMd, reinterpret_cast<const unsigned char*>(remoteVer), strlen(remoteVer));
-  mbedtls_md_update(&otaMd, reinterpret_cast<const unsigned char*>("\n"), 1);
+  BearSSL::HashSHA256 otaHash;
+  otaHash.begin();
+  otaHash.add(remoteVer, strlen(remoteVer));
+  otaHash.add("\n", 1);
 
   HTTPClient otaHttp;
   otaHttp.setTimeout(30000);
@@ -1742,17 +1891,15 @@ void checkAndApplyOta() {
         snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
       } else {
         WiFiClient* binStream = otaHttp.getStreamPtr();
-        uint8_t buf[1024];
+        static uint8_t buf[512];
         int written = 0;
         uint32_t lastByteMs = millis();
 
         while (written < total) {
-          delay(1);
-          yield();
+          ESP.wdtFeed();
           int avail = binStream->available();
           if (avail > 0) {
             int toRead = (avail > static_cast<int>(sizeof(buf))) ? static_cast<int>(sizeof(buf)) : avail;
-            if (toRead > total - written) toRead = total - written;
             int n = binStream->read(buf, toRead);
             if (n > 0) {
               if (Update.write(buf, n) != static_cast<size_t>(n)) {
@@ -1760,7 +1907,7 @@ void checkAndApplyOta() {
                 strlcpy(errMsg, "Flash write error", sizeof(errMsg));
                 break;
               }
-              mbedtls_md_update(&otaMd, buf, n);
+              otaHash.add(buf, n);
               written += n;
               lastByteMs = millis();
               onOtaProgress(written, total);
@@ -1782,9 +1929,10 @@ void checkAndApplyOta() {
 
         bool sigOk = false;
         if (errCode == 0 && written == total) {
-          uint8_t digest[32];
-          mbedtls_md_finish(&otaMd, digest);
-          sigOk = verifyOtaSignature(digest, otaSig);
+          otaHash.end();
+          BearSSL::PublicKey otaPub(OTA_PUBKEY_PEM);
+          BearSSL::SigningVerifier otaVerifier(&otaPub);
+          sigOk = otaVerifier.verify(&otaHash, otaSig, OTA_SIG_LEN);
           if (!sigOk) {
             errCode = -7;
             strlcpy(errMsg, "Signature invalid", sizeof(errMsg));
@@ -1796,21 +1944,23 @@ void checkAndApplyOta() {
           errCode = -4;
           snprintf(errMsg, sizeof(errMsg), "Update.end failed (%d/%d)", written, total);
         }
-        if (!otaOk) {
-          Update.abort();
+        if (errCode == -7) {
+          diagLog("OTA", "Signature invalid -> image discarded, rebooting");
+          Serial.flush();
+          delay(300);
+          ESP.restart();
         }
       }
     }
     otaHttp.end();
   }
+  if (!otaOk && Update.isRunning()) Update.end();  // frees the sector buffer of an interrupted download
 
-  mbedtls_md_free(&otaMd);
   releaseTlsClient();
-  WiFi.setSleep(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (otaOk) {
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
-    rememberOtaAttempt(remoteVer);
     Serial.flush();
     delay(500);
     ESP.restart();
@@ -1818,14 +1968,14 @@ void checkAndApplyOta() {
   }
 
   if (errCode != 0) {
-    char escapedErr[128];
+    static char escapedErr[128];
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
     setLed(g_mainsState);
 
     if (isTelegramConfigured()) {
-      char msg[320];
+      static char msg[320];
       snprintf(msg, sizeof(msg),
                "⚠️ <b>Ошибка OTA-обновления</b>\n"
                "Код: <code>%d</code>\n%s",
@@ -1841,18 +1991,11 @@ void checkAndApplyOta() {
 // Software Watchdog (Heap & Village Delivery Health)
 // ============================================================================
 void checkSystemHealth() {
-  if (g_otaPendingVerify && millis() >= OTA_CONFIRM_DEADLINE_MS) {
-    diagLog("OTA", "Image not confirmed in time -> restart to roll back");
-    Serial.flush();
-    delay(200);
-    ESP.restart();
-  }
   updateHeapStats();
   uint32_t freeHeap = ESP.getFreeHeap();
 
   if (freeHeap < MIN_FREE_HEAP_BYTES) {
-    diagLog("WDT", "Low heap (%u < %u) -> restart",
-            static_cast<unsigned int>(freeHeap), static_cast<unsigned int>(MIN_FREE_HEAP_BYTES));
+    diagLog("WDT", "Low heap (%u < %u) -> restart", freeHeap, MIN_FREE_HEAP_BYTES);
     Serial.flush();
     delay(200);
     ESP.restart();
@@ -1905,50 +2048,43 @@ void setup() {
   Serial.begin(115200);
   delay(100);
   Serial.println();
-  Serial.printf("\n=== Korotych ESP32 Opto Sensor v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
+  Serial.printf("\n=== Light Sensor ESP8266 v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
 
   pinMode(PIN_OPTO, INPUT_PULLUP);
   pinMode(PIN_RESET_CFG, INPUT_PULLUP);
-  pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
+  pinMode(PIN_FLASH_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
   setLed(false);
 
-  uint8_t mac[6] = {0};
-  esp_efuse_mac_get_default(mac);
-  snprintf(g_sensorId, sizeof(g_sensorId), "esp_%02x%02x%02x", mac[3], mac[4], mac[5]);
+  snprintf(g_sensorId, sizeof(g_sensorId), "esp_%06x", ESP.getChipId());
 
-  esp_reset_reason_t resetReason = esp_reset_reason();
-  strlcpy(g_bootResetReason, resetReasonName(resetReason), sizeof(g_bootResetReason));
-  snprintf(g_bootResetInfo, sizeof(g_bootResetInfo), "rst=%d cpu0=%d cpu1=%d",
-           static_cast<int>(resetReason),
-           static_cast<int>(rtc_get_reset_reason(0)),
-           static_cast<int>(rtc_get_reset_reason(1)));
+  strlcpy(g_bootResetReason, ESP.getResetReason().c_str(), sizeof(g_bootResetReason));
+  strlcpy(g_bootResetInfo, ESP.getResetInfo().c_str(), sizeof(g_bootResetInfo));
 
-  g_bootTag = static_cast<uint16_t>(esp_random());
+  g_bootTag = static_cast<uint16_t>(ESP.random());
   loadConfig();
   ensureSensorSecret();
   applyEndpoints();
   loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
-  detectPendingImage();
-  if (g_otaPendingVerify) diagLog("OTA", "New image awaits confirmation");
   diagLog("CFG", "server=%s village='%s' channel=%s", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER,
           g_cfg.village, g_cfg.beta ? "beta" : "stable");
 
-  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
-    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-      g_lastWifiDiscReason = info.wifi_sta_disconnected.reason;
-      g_wifiDiscCount = g_wifiDiscCount + 1;
-      g_wifiDiscPending = true;
-    } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-      g_wifiGotIpPending = true;
-    }
+  g_wifiDiscHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& evt) {
+    g_lastWifiDiscReason = evt.reason;
+    g_wifiDiscCount++;
+    g_wifiDiscPending = true;
+  });
+  g_wifiGotIpHandler = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP& evt) {
+    (void)evt;
+    g_wifiGotIpPending = true;
   });
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.persistent(false);
 
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
   if (forcePortalOnBoot) {
@@ -1960,6 +2096,23 @@ void setup() {
     delay(10);
   }
   runConfigPortal(forcePortalOnBoot);
+  configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
+
+  // Update before the first pinned handshake: after a crash, so it cannot lock the board out of OTA,
+  // and after the updater asked for a restart, while the heap is still in one piece.
+  uint32_t resetCode = ESP.getResetInfoPtr()->reason;
+  uint32_t otaMark = 0;
+  ESP.rtcUserMemoryRead(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
+  g_otaFreshBoot = otaMark == OTA_RTC_MAGIC;
+  if (g_otaFreshBoot) {
+    otaMark = 0;
+    ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
+  }
+  if (g_otaFreshBoot || resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST ||
+      resetCode == REASON_EXCEPTION_RST) {
+    diagLog("OTA", "Early update check");
+    checkAndApplyOta();
+  }
 
   // Initial mains measurement
   g_mainsState = sampleMains50Hz();
@@ -2023,11 +2176,11 @@ void loop() {
     notifyPersonalStatusChange(g_mainsState);
   }
 
-  // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
+  // 2. Village bot immediate send / retry (5s, backoff 90s on 401/403/429) / heartbeat (10s)
   if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
-    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
+    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? RETRY_SEND_MS : HEARTBEAT_MS);
     if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
@@ -2041,7 +2194,7 @@ void loop() {
   } else {
     g_villagePendingSend = false;
     now = millis();
-    if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS) {
+    if ((uint32_t)(now - g_lastVillageAttemptMs) >= AUTH_BACKOFF_MS) {
       g_lastVillageAttemptMs = now;
       if (requestVillagePairing()) {
         g_villagePendingSend = true;
@@ -2061,13 +2214,11 @@ void loop() {
       g_lastForcedOtaAttemptMs = now;
       checkAndApplyOta();
     }
-  } else if (!g_otaInitialDone &&
-             (uint32_t)(now - g_bootMs) >= (g_otaPendingVerify ? OTA_VERIFY_DELAY_MS : OTA_INITIAL_DELAY_MS)) {
+  } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
-  } else if (g_otaInitialDone &&
-             (uint32_t)(now - g_lastOtaCheckMs) >= (g_otaPendingVerify ? OTA_VERIFY_RETRY_MS : OTA_INTERVAL_MS)) {
+  } else if (g_otaInitialDone && (uint32_t)(now - g_lastOtaCheckMs) >= OTA_INTERVAL_MS) {
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
   }

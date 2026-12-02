@@ -1,4 +1,4 @@
-# ESP_bot_lightning — 220 V mains presence sensors (Korotych)
+# ESP_bot_lightning — 220 V mains presence sensors
 
 **English** · [Українська](README.uk.md)
 
@@ -17,8 +17,8 @@ Firmware, signed Pull-OTA, and flashing, diagnostics and auto-test tools for pow
 
 ```text
 esp32/
-├── korotych_esp32_opto/
-│   ├── korotych_esp32_opto.ino     # ESP32 firmware (FW_VERSION)
+├── light_sensor_esp32_opto/
+│   ├── light_sensor_esp32_opto.ino     # ESP32 firmware (FW_VERSION)
 │   ├── ota_pubkey.h                # Public key for OTA signature checks
 │   ├── tls_roots.h                 # Pinned root certificates (Render, Telegram)
 │   ├── secrets.h.example           # Template for local secrets (copy to secrets.h)
@@ -28,8 +28,8 @@ esp32/
 ├── firmware.merged.bin             # Stable full image (0x0)
 └── beta/                           # Beta channel: same file set, published by CI
 esp8266/
-├── korotych_esp8266_opto/
-│   ├── korotych_esp8266_opto.ino   # ESP8266 firmware
+├── light_sensor_esp8266_opto/
+│   ├── light_sensor_esp8266_opto.ino   # ESP8266 firmware
 │   ├── ota_pubkey.h
 │   ├── tls_roots.h
 │   └── secrets.h.example
@@ -149,7 +149,7 @@ python tools/esp_flasher.py --board esp32
 python tools/esp_flasher.py --lang uk
 ```
 
-The interface is in English and Ukrainian: pick the language in the top-right corner of the window or pass `--lang en|uk`. The choice is remembered; on first start the flasher uses Ukrainian on a Ukrainian or Russian Windows and English otherwise. `flash_esp.bat` installs `pyserial`, `cryptography` and `esptool` if they are missing.
+The interface is in English and Ukrainian: pick the language in the top-right corner of the window or pass `--lang en|uk`. The choice is remembered in `LightBotESPFlasher.settings.json` next to the exe (portable: nothing is installed; `%APPDATA%` is used only if the exe folder is read-only); on first start the flasher uses Ukrainian on a Ukrainian or Russian Windows and English otherwise. `flash_esp.bat` installs `pyserial`, `cryptography` and `esptool` if they are missing.
 
 **Several boards through a USB hub (in parallel).** In the GUI: plug the boards into the hub → "Flash all USB boards" (or select rows → "Flash selected"). The "Automatically flash every new board" checkbox enables a pipeline: each plugged-in board is flashed right away. "Flash up to N boards at once" limits the load on the hub (default 8). Each board's status is shown in the "Status" column; log lines are tagged `[COMx]`.
 
@@ -188,15 +188,15 @@ Full flasher guide: [`tools/README.md`](tools/README.md).
 3. Flash it directly with `esptool` (the flasher always prefers the signed stable build from `main`):
 
 ```powershell
-python -m esptool --chip esp32 --port COM5 write_flash 0x0 korotych_esp32_opto.ino.merged.bin
-python -m esptool --chip esp8266 --port COM4 write_flash 0x0 korotych_esp8266_opto.ino.bin
+python -m esptool --chip esp32 --port COM5 write_flash 0x0 light_sensor_esp32_opto.ino.merged.bin
+python -m esptool --chip esp8266 --port COM4 write_flash 0x0 light_sensor_esp8266_opto.ino.bin
 ```
 
 Alternatively, merge into `main` and move a test board to the beta channel (`CHANNEL beta` over serial, or `--channel beta` in the flasher): it receives the signed beta build over the air.
 
 ### 3. Arduino IDE 2.x
 
-1. Copy `esp32/korotych_esp32_opto/secrets.h.example` → `secrets.h`.
+1. Copy `esp32/light_sensor_esp32_opto/secrets.h.example` → `secrets.h`.
 2. Additional boards manager URL: `https://espressif.github.io/arduino-esp32/package_esp32_index.json`.
 
 | Setting | Value |
@@ -212,13 +212,13 @@ If the `DOIT ESP32 DEVKIT V1` board menu has no Partition Scheme option, choose 
 
 ## First setup: captive portal
 
-1. A new (clean) board starts the **`Korotych-Light-Setup`** access point (300 s timeout, then reboot).
+1. A new (clean) board starts the **`Light-Sensor-Setup`** access point (300 s timeout, then reboot).
    - **ESP8266:** the initial AP password is `adminadmin`; the portal requires the owner to set their own (8+ characters). A factory reset restores `adminadmin`. The bot never receives or changes this password.
    - **ESP32:** the AP password is the one pushed by the bot, otherwise the `PORTAL_PASSWORD` repository secret baked in by CI (`secrets.h` for local builds).
 2. Connect from a phone; if the page does not open, go to `http://192.168.4.1`.
 3. **Configure WiFi** → a **2.4 GHz** network → password.
 4. Fill in the fields:
-   - street / sensor location;
+   - **street (required)**, without a house number: the firmware strips a trailing house or flat number, so the admin sees only the street. The field is shown again, prefilled, every time the portal is reopened;
    - personal bot token and Chat ID (optional);
    - village token `X-Meter-Token` (optional).
 
