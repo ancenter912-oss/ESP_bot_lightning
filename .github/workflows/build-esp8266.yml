@@ -14,7 +14,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -22,7 +22,7 @@ jobs:
         run: cp esp8266/light_sensor_esp8266_opto/secrets.h.example esp8266/light_sensor_esp8266_opto/secrets.h
 
       - name: Install arduino-cli
-        uses: arduino/setup-arduino-cli@v2
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
 
       - name: Configure ESP8266 core and libraries
         run: |
@@ -41,13 +41,13 @@ jobs:
             esp8266/light_sensor_esp8266_opto
 
       - name: Upload compiled firmware.bin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: esp8266-firmware-bin
           path: build/*.ino.bin
 
       - name: Upload ELF for crash decoding
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: esp8266-firmware-elf
           path: build/*.ino.elf
