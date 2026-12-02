@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_timer.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <WiFiClientSecure.h>
@@ -29,7 +30,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.8";
+static const char* FW_VERSION = "2.0.9";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-Opto";
@@ -1238,8 +1239,12 @@ bool sendToVillageBot(bool online) {
   doc["fw_version"] = FW_VERSION;
   doc["glitch_count"] = g_mainsGlitchCount;
   doc["last_glitch_ms"] = g_lastGlitchMs;
+  doc["board"] = "esp32";
+  doc["ota_channel"] = g_cfg.beta ? "beta" : "stable";
+  doc["uptime_sec"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000ULL);
+  doc["reset_reason"] = g_bootResetReason;
 
-  char payload[384];
+  static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
