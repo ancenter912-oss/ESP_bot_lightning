@@ -18,7 +18,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.21";
+static const char* FW_VERSION = "1.0.22";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -1347,13 +1347,25 @@ bool fetchOtaSignature(uint8_t* sig) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   bool ok = false;
   int code = 0;
+  ESP.wdtFeed();
+  yield();
   if (http.begin(g_tlsClient, url)) {
     code = http.GET();
+    ESP.wdtFeed();
     if (code == HTTP_CODE_OK) {
       WiFiClient* s = http.getStreamPtr();
       if (s) {
-        s->setTimeout(5000);
-        ok = s->readBytes(sig, OTA_SIG_LEN) == OTA_SIG_LEN;
+        size_t got = 0;
+        uint32_t readStart = millis();
+        while (got < OTA_SIG_LEN && (http.connected() || s->available()) &&
+               (uint32_t)(millis() - readStart) < 8000) {
+          while (s->available() && got < OTA_SIG_LEN) {
+            sig[got++] = static_cast<uint8_t>(s->read());
+          }
+          ESP.wdtFeed();
+          yield();
+        }
+        ok = got == OTA_SIG_LEN;
       }
     }
     http.end();
