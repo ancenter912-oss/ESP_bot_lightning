@@ -58,6 +58,10 @@ static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeou
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 12000;         // Software WDT heap floor (12 KB)
 static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 20000;     // Minimum heap before starting OTA TLS
+static const uint16_t OTA_RX_BUF_LARGE = 16384;            // TLS RX buffer for firmware download (full TLS record)
+static const uint16_t OTA_RX_BUF_SMALL = 4096;             // fallback RX buffer (relies on server MFLN, slow)
+static const uint32_t OTA_LARGE_RX_MIN_BLOCK = 17408;      // 16384 + 325 BearSSL RX overhead + margin, one contiguous block
+static const uint32_t OTA_LARGE_RX_MIN_HEAP = 26624;       // RX block + TX + SSL context + 4 KB Update sector buffer
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
 static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
@@ -1475,7 +1479,12 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  size_t rxBuf = (ESP.getMaxFreeBlockSize() >= 20480) ? 16384 : 4096;
+  uint32_t otaMaxBlock = ESP.getMaxFreeBlockSize();
+  uint32_t otaFreeHeap = ESP.getFreeHeap();
+  uint16_t rxBuf = (otaMaxBlock >= OTA_LARGE_RX_MIN_BLOCK && otaFreeHeap >= OTA_LARGE_RX_MIN_HEAP)
+                       ? OTA_RX_BUF_LARGE
+                       : OTA_RX_BUF_SMALL;
+  diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
   prepareTlsClient(rxBuf, 512);
   g_tlsClient.setTimeout(30000);
 
