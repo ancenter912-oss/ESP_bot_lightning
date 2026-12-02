@@ -74,7 +74,33 @@ ESP_IMAGE_MAGIC = 0xE9
 ESP32_BOOTLOADER_OFFSET = 0x1000
 ESP32_APP_OFFSET = 0x10000
 DEFAULT_MAX_PARALLEL = 8
+FLASH_GUIDE_STEPS = (
+    ('Подготовьте кабель и компьютер',
+     'Нужен USB-кабель, который передаёт данные (не только зарядку). Если плата не видна как COM-порт, установите драйвер CH340 или CP210x. Закройте монитор порта, Arduino IDE и другие программы, которые держат COM-порт.'),
+    ('Выберите плату',
+     'ESP8266 — LoLin NodeMCU v3 или Wemos D1 Mini. ESP32 — DOIT DevKit V1 (30 pin). Платформа выбирается кнопками вверху окна.'),
+    ('Выберите режим прошивки',
+     'Новая или «чужая» плата: оставьте галочку «Сохранить настройки» выключенной, память будет очищена. Плата уже работает в сети: включите «Сохранить настройки Wi-Fi и Telegram», тогда Wi-Fi и личный ключ датчика останутся.'),
+    ('Подключите плату и нажмите «Прошить»',
+     'Плата появится в списке портов. Нажмите «Прошить все USB-платы» или выделите нужную и нажмите «Прошить выделенные». ESP32: если застряло на Connecting, зажмите кнопку BOOT и отпустите после начала записи.'),
+    ('Дождитесь окончания',
+     'Не отключайте кабель, пока статус не станет «готово» и в журнале не появится версия прошивки. Обычно это меньше минуты.'),
+    ('Первый запуск: Wi-Fi платы',
+     'Новая плата откроет точку доступа Korotych-Light-Setup. Подключитесь к ней с телефона, выберите домашний Wi-Fi, введите пароль и название точки (например, улица). Поля токенов оставьте пустыми: пустое поле значит «не менять», символ «-» удаляет значение.'),
+    ('Подключение к боту',
+     'Датчик сам запросит подключение к общему боту. Администратор получит сообщение «Новый датчик просит подключение» и должен нажать «Одобрить».'),
+    ('Если датчик не появился онлайн',
+     'После чистой прошивки у датчика новый личный ключ. Если бот его не принимает, в боте откройте Админка, Датчики и нажмите кнопку 🔑 у этого датчика (сброс личного ключа), затем перезагрузите плату.'),
+    ('Проверьте работу',
+     'В боте: Админка, Датчики. Датчик должен быть онлайн. Проверка без пайки: ESP8266 замкните D5 и G, ESP32 замкните D13 и GND, в боте появится «свет есть».'),
+    ('Дальше обновления по воздуху',
+     'Новые версии устанавливаются сами (OTA), прошивка подписана. Кабель нужен только если автообновление не проходит или плата сброшена.'),
+)
 JOB_EXIT_GRACE_SEC = 1.0
+
+
+def guide_text() -> str:
+    return "\n".join(f"{i}. {title}\n   {body}" for i, (title, body) in enumerate(FLASH_GUIDE_STEPS, 1))
 
 
 def _emit(log_cb: Optional[Callable[[str], None]], msg: str) -> None:
@@ -496,6 +522,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             top.pack(fill="x", **pad)
             ttk.Label(top, text="Korotych ESP — Автопрошивальщик", font=("Segoe UI", 14, "bold")).pack(anchor="w")
             ttk.Label(top, textvariable=self.version_var, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
+            ttk.Button(top, text="Пошаговая инструкция", command=self._show_guide).pack(anchor="e")
 
             board_box = ttk.LabelFrame(self, text="Платформа")
             board_box.pack(fill="x", **pad)
@@ -603,6 +630,20 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.log_text.configure(yscrollcommand=scroll.set)
             scroll.pack(side="right", fill="y")
             self.log_text.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+
+        def _show_guide(self) -> None:
+            win = tk.Toplevel(self)
+            win.title("Пошаговая инструкция по прошивке")
+            win.geometry("640x560")
+            frame = ttk.Frame(win)
+            frame.pack(fill="both", expand=True, padx=10, pady=10)
+            text = tk.Text(frame, wrap="word", font=("Segoe UI", 10), padx=8, pady=8)
+            scroll = ttk.Scrollbar(frame, command=text.yview)
+            text.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            text.pack(side="left", fill="both", expand=True)
+            text.insert("1.0", guide_text())
+            text.configure(state="disabled")
 
         def _on_board_change(self) -> None:
             self.board_hint_var.set(BOARD_UI_HINTS[self.board_var.get()])
@@ -923,6 +964,10 @@ def run_cli_flash(
 def run_self_test() -> int:
     from unittest import mock
 
+    guide = guide_text()
+    assert len(FLASH_GUIDE_STEPS) >= 8 and "Korotych-Light-Setup" in guide and "Одобрить" in guide
+    assert all(f"{i}. " in guide for i in range(1, len(FLASH_GUIDE_STEPS) + 1))
+
     assert score_serial_port("COM4", "USB-SERIAL CH340 (COM4)", "USB VID:PID=1A86:7523", 0x1A86) >= 80
     assert score_serial_port("COM5", "Silicon Labs CP2102 USB to UART Bridge", "USB VID:PID=10C4:EA60", 0x10C4) >= 80
     assert score_serial_port("COM6", "USB-Enhanced-SERIAL CH9102 (COM6)", "USB VID:PID=1A86:55D4", 0x1A86) >= 80
@@ -1080,6 +1125,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Korotych ESP32 / ESP8266 Auto Flasher")
     parser.add_argument("--self-test", action="store_true", help="Run unit self-tests without hardware")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI flashing")
+    parser.add_argument("--guide", action="store_true", help="Print the step-by-step flashing guide and exit")
     parser.add_argument(
         "--board", choices=["esp32", "esp8266"], default=DEFAULT_BOARD, help="Target board (default: esp32)"
     )
@@ -1097,6 +1143,11 @@ def main() -> int:
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
     args = parser.parse_args()
 
+    if args.guide:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        print(guide_text())
+        return 0
     if args.self_test:
         return run_self_test()
     if args.cli:
