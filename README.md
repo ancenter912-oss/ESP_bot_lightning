@@ -161,6 +161,17 @@ tools\flash_esp.bat --cli --board esp8266 --port COM4 COM5 COM6 --max-parallel 3
 
 Драйверы: [CP210x](https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers) · [CH340](https://www.wch-ic.com/downloads/CH341SER_EXE.html) · [CH9102](https://www.wch-ic.com/downloads/CH343SER_EXE.html). Нужен USB-кабель **с линиями данных**.
 
+### Какая прошивка попадает на плату и как она проверяется
+
+Подробная инструкция по программе: [`tools/README.md`](tools/README.md).
+
+- Программа и `--cli` всегда берут самую свежую прошивку с GitHub: сначала узнают SHA последнего коммита `main`, затем скачивают `version.txt`, `firmware.bin` и `firmware.bin.sig` из этого коммита, так что файлы всегда согласованы.
+- Перед прошивкой проверяется подпись `firmware.bin.sig` (публичный ключ встроен в программу). Подделанный или повреждённый образ не прошивается.
+- В `.exe` встроена базовая прошивка, она нужна только без интернета. После запуска плата сама обновится по воздуху (OTA).
+- Свою непрошитую CI-сборку можно прошить только с флагом `--allow-unsigned` (для разработчика).
+- Пошаговая инструкция: кнопка в окне программы, `python tools/esp_flasher.py --guide` и блок на веб-странице.
+- Ключ подписи создаётся один раз командой `python tools/ota_keys.py setup`; приватный ключ хранится вне репозитория и в секрете `OTA_SIGNING_KEY`.
+
 ### Прошивка до релиза в `main`
 
 1. Отправьте ветку в GitHub и дождитесь workflow **Build ESP32 Firmware**.

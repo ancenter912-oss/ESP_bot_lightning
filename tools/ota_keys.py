@@ -35,6 +35,20 @@ def run(cmd: list[str], stdin_path: Path | None = None) -> None:
         subprocess.run(cmd, check=True, stdin=fh)
 
 
+FLASHER = REPO_ROOT / "tools" / "esp_flasher.py"
+FLASHER_BEGIN = "# OTA-PUBKEY-BEGIN"
+FLASHER_END = "# OTA-PUBKEY-END"
+
+
+def patch_flasher(pem_text: str) -> None:
+    src = FLASHER.read_text(encoding="utf-8")
+    start = src.index(FLASHER_BEGIN)
+    end = src.index(FLASHER_END)
+    block = FLASHER_BEGIN + "\n" + 'OTA_PUBLIC_KEY_PEM = """' + pem_text.strip() + '"""\n'
+    FLASHER.write_text(src[:start] + block + src[end:], encoding="utf-8", newline="\n")
+    print(f"patched {FLASHER.relative_to(REPO_ROOT)}")
+
+
 def write_headers() -> None:
     pem = PUBLIC_KEY.read_text(encoding="utf-8").strip().splitlines()
     literal = "".join(f'"{line}\\n"\n    ' for line in pem).rstrip()
@@ -42,6 +56,7 @@ def write_headers() -> None:
     for path in HEADERS:
         path.write_text(body, encoding="utf-8", newline="\n")
         print(f"wrote {path.relative_to(REPO_ROOT)}")
+    patch_flasher(PUBLIC_KEY.read_text(encoding="utf-8"))
 
 
 def setup(repo: str, set_secret: bool) -> int:
