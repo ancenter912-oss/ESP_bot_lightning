@@ -128,6 +128,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "parallel_suffix": "boards at once",
         "flash_all": "Flash all USB boards",
         "flash_selected": "Flash selected",
+        "erase_selected": "Erase selected boards (wipe flash)",
+        "erase_none_selected": "Select the boards to erase in the list first.",
+        "erase_confirm_title": "Erase boards",
+        "erase_confirm": "Fully erase {count} board(s): {ports}?\n\nFirmware, Wi-Fi, Telegram settings and the sensor key will be deleted. The board will not work until it is flashed again.",
+        "erase_banner": "Erasing {count} board(s): {ports}. Do not unplug USB.",
+        "erase_start_log": "=== Erasing flash on {ports} ===",
+        "erase_done_banner": "Erased {count} board(s): the flash is empty. Flash the firmware to use them again.{busy}",
+        "cli_ok_erased": "[OK] {port}: flash erased",
         "log_box": "Flashing log",
         "guide_title": "Step-by-step flashing guide",
         "disconnected": "(disconnected)",
@@ -235,6 +243,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "parallel_suffix": "плат",
         "flash_all": "Прошити всі USB-плати",
         "flash_selected": "Прошити виділені",
+        "erase_selected": "Обнулити виділені плати (стерти пам'ять)",
+        "erase_none_selected": "Спочатку виділіть у списку плати, які треба стерти.",
+        "erase_confirm_title": "Обнулення плат",
+        "erase_confirm": "Повністю стерти {count} плат(и): {ports}?\n\nПрошивку, Wi-Fi, налаштування Telegram і ключ датчика буде видалено. Плата не працюватиме, доки її не прошити знову.",
+        "erase_banner": "Стирання {count} плат(и): {ports}. Не від'єднуйте USB.",
+        "erase_start_log": "=== Стирання пам'яті на {ports} ===",
+        "erase_done_banner": "Стерто {count} плат(и): пам'ять порожня. Прошийте плату знову, щоб нею користуватися.{busy}",
+        "cli_ok_erased": "[OK] {port}: пам'ять стерто",
         "log_box": "Журнал прошивки",
         "guide_title": "Покрокова інструкція з прошивки",
         "disconnected": "(від'єднано)",
@@ -844,6 +860,16 @@ def flash_firmware(
         raise RuntimeError(f"{exc}\n{tr('esp32_boot_hint')}") from exc
 
 
+def erase_board(port: str, baud: int = 460800, log_cb: Optional[Callable[[str], None]] = None) -> None:
+    if not port:
+        raise ValueError(tr("no_port"))
+    _emit(log_cb, tr("erasing", port=port))
+    try:
+        run_esptool_args(["--chip", "auto", "--port", port, "--baud", str(baud), "erase-flash"], log_cb=log_cb)
+    except Exception as exc:
+        raise RuntimeError(f"{exc}\n{tr('esp32_boot_hint')}") from exc
+
+
 def verify_boot_status(
     port: str,
     timeout_sec: float = 10.0,
@@ -952,7 +978,7 @@ def provision_board(
 
 def _flash_job_worker(
     port: str, bin_path: str | dict[str, str], board: str, keep_config: bool, baud: int, events, setup: tuple = (),
-    lang: str = DEFAULT_LANG,
+    lang: str = DEFAULT_LANG, erase_only: bool = False,
 ) -> None:
     set_lang(lang)
 
@@ -960,6 +986,10 @@ def _flash_job_worker(
         events.put(("log", port, msg))
 
     try:
+        if erase_only:
+            erase_board(port, baud=baud, log_cb=log)
+            events.put(("done", port, True, "", {}))
+            return
         if board == AUTO_BOARD:
             board = resolve_board(port, log_cb=log)
             path = bin_path.get(board, "") if isinstance(bin_path, dict) else ""
@@ -977,12 +1007,16 @@ def _flash_job_worker(
 
 
 def _start_process_job(
-    port: str, bin_path: Path, board: str, keep_config: bool, baud: int, events, setup: tuple = ()
+    port: str, bin_path: Path, board: str, keep_config: bool, baud: int, events, setup: tuple = (),
+    erase_only: bool = False,
 ):
     ctx = multiprocessing.get_context("spawn")
     proc = ctx.Process(
         target=_flash_job_worker,
-        args=(port, bin_path if isinstance(bin_path, dict) else str(bin_path), board, keep_config, baud, events, setup, LANG),
+        args=(
+            port, bin_path if isinstance(bin_path, dict) else str(bin_path), board, keep_config, baud, events, setup,
+            LANG, erase_only,
+        ),
         daemon=True,
     )
     proc.start()
@@ -999,10 +1033,11 @@ def flash_many(
     on_event: Optional[Callable[[tuple], None]] = None,
     start_job: Optional[Callable] = None,
     setup: tuple = (),
+    erase_only: bool = False,
 ) -> dict[str, dict]:
     if start_job is None:
         events = multiprocessing.get_context("spawn").Queue()
-        starter = functools.partial(_start_process_job, setup=tuple(setup))
+        starter = functools.partial(_start_process_job, setup=tuple(setup), erase_only=erase_only)
     else:
         events = queue.Queue()
         starter = start_job
@@ -1059,7 +1094,7 @@ def flash_many(
 
 def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEFAULT_MAX_PARALLEL, baud: int = 460800):
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
 
     class EspFlasherApp(tk.Tk):
         def __init__(self) -> None:
@@ -1204,6 +1239,10 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.flash_all_btn.pack(side="left", fill="x", expand=True, ipady=8)
             self.flash_sel_btn = ttk.Button(act, text=tr("flash_selected"), command=self._on_flash_selected_click)
             self.flash_sel_btn.pack(side="left", fill="x", expand=True, ipady=8, padx=(8, 0))
+            erase_row = ttk.Frame(self)
+            erase_row.pack(fill="x", padx=14, pady=(0, 6))
+            self.erase_btn = ttk.Button(erase_row, text=tr("erase_selected"), command=self._on_erase_selected_click)
+            self.erase_btn.pack(fill="x", ipady=4)
             prog = ttk.Frame(self)
             prog.pack(fill="x", padx=14)
             self.progress = ttk.Progressbar(prog, mode="indeterminate")
@@ -1396,6 +1435,48 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
         def _on_flash_selected_click(self) -> None:
             self._start_batch(list(self.port_tree.selection()))
 
+        def _on_erase_selected_click(self) -> None:
+            ports = sorted({p for p in self.port_tree.selection() if p and p not in self._active_ports})
+            if not ports:
+                self._set_banner(tr("erase_none_selected"), "err")
+                return
+            joined = ", ".join(ports)
+            if not messagebox.askyesno(
+                tr("erase_confirm_title"), tr("erase_confirm", count=len(ports), ports=joined),
+                icon="warning", default="no", parent=self,
+            ):
+                return
+            try:
+                limit = max(1, int(self.max_parallel_var.get()))
+            except (tk.TclError, ValueError):
+                limit = DEFAULT_MAX_PARALLEL
+            self._active_ports.update(ports)
+            self._batch_count += 1
+            for port in ports:
+                self._port_status[port] = tr("status_queued")
+                self._render_port_row(port)
+            self._update_busy_state()
+            self._set_banner(tr("erase_banner", count=len(ports), ports=joined), "info")
+            self._append_log(tr("erase_start_log", ports=joined))
+
+            def on_event(ev: tuple) -> None:
+                self._queue.put(("job", ev))
+
+            def worker() -> None:
+                results: dict[str, dict] = {}
+                try:
+                    results = flash_many(
+                        ports, "", board=AUTO_BOARD, baud=baud, max_parallel=limit, on_event=on_event, erase_only=True
+                    )
+                except Exception as exc:
+                    for port in ports:
+                        if port not in results:
+                            results[port] = {"ok": False, "error": str(exc), "status": {}}
+                            on_event(("done", port, False, str(exc), {}))
+                self._queue.put(("batch_done", (ports, results, "", "", False, True)))
+
+            threading.Thread(target=worker, daemon=True).start()
+
         def _start_batch(self, ports: list[str]) -> None:
             board = self.board_var.get()
             ports = sorted({p for p in ports if p and p not in self._active_ports})
@@ -1463,7 +1544,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                         if port not in results:
                             results[port] = {"ok": False, "error": str(exc), "status": {}}
                             on_event(("done", port, False, str(exc), {}))
-                self._queue.put(("batch_done", (ports, results, ver, src, keep_config)))
+                self._queue.put(("batch_done", (ports, results, ver, src, keep_config, False)))
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -1489,7 +1570,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self._render_port_row(port)
 
         def _handle_batch_done(self, payload: tuple) -> None:
-            ports, results, ver, src, keep_config = payload
+            ports, results, ver, src, keep_config, erased = payload
             self._batch_count = max(0, self._batch_count - 1)
             for port in ports:
                 self._active_ports.discard(port)
@@ -1501,7 +1582,9 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 busy_txt = tr("still_flashing", ports=", ".join(sorted(self._active_ports)))
             else:
                 busy_txt = ""
-            if not bad_ports:
+            if not bad_ports and erased:
+                self._set_banner(tr("erase_done_banner", count=len(ok_ports), busy=busy_txt), "ok")
+            elif not bad_ports:
                 tail = tr("done_keep") if keep_config else tr("done_clean")
                 self._set_banner(
                     tr("done_banner", ver=ver, src=src, count=len(ok_ports), tail=tail, busy=busy_txt), "ok"
@@ -1542,6 +1625,7 @@ def run_cli_flash(
     flash_all: bool = False,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     setup: tuple = (),
+    erase_only: bool = False,
 ) -> int:
     print(tr("cli_platform", name=board_name(board)))
     ports = [p for p in (ports or []) if p]
@@ -1569,7 +1653,10 @@ def run_cli_flash(
 
     try:
         with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
-            firmware, ver, src = prepare_firmware(Path(tmp), board, keep_config=keep_config)
+            if erase_only:
+                firmware, ver, src = "", "", ""
+            else:
+                firmware, ver, src = prepare_firmware(Path(tmp), board, keep_config=keep_config)
             results = flash_many(
                 ports,
                 firmware,
@@ -1579,19 +1666,23 @@ def run_cli_flash(
                 max_parallel=max_parallel,
                 on_event=on_event,
                 setup=setup,
+                erase_only=erase_only,
             )
     except Exception as exc:
         print(f"[ERROR] {exc}")
         return 1
 
     failed = 0
-    print(tr("cli_summary", ver=ver, src=src))
+    if not erase_only:
+        print(tr("cli_summary", ver=ver, src=src))
     for port in ports:
         res = results.get(port, {"ok": False, "error": tr("no_result"), "status": {}})
         status = res["status"]
         if not res["ok"]:
             failed += 1
             print(f"[ERROR] {port}: {res['error']}")
+        elif erase_only:
+            print(tr("cli_ok_erased", port=port))
         elif status.get("responded"):
             print(tr("cli_ok_responded", port=port, fw=status["fw_version"], sensor_id=status["sensor_id"]))
         else:
@@ -1930,6 +2021,15 @@ def run_self_test() -> int:
     assert ev[2] is False and "COM9" in ev[3] and calls == [], ev
     ev = run_auto_job(("unsupported", "ESP32-S3"), {"esp32": __file__, "esp8266": __file__})
     assert ev[2] is False and "ESP32-S3" in ev[3] and calls == [], ev
+    erase_q: queue.Queue = queue.Queue()
+    calls.clear()
+    with mock.patch.object(esptool, "main", side_effect=record_call):
+        _flash_job_worker("COM9", "", AUTO_BOARD, False, 460800, erase_q, ("CHANNEL beta",), "en", True)
+    erase_events = []
+    while not erase_q.empty():
+        erase_events.append(erase_q.get_nowait())
+    assert calls == [["--chip", "auto", "--port", "COM9", "--baud", "460800", "erase-flash"]], calls
+    assert erase_events[-1] == ("done", "COM9", True, "", {}), erase_events
     set_lang("en")
 
     def half_offline_fetch(dest_dir, board=DEFAULT_BOARD, keep_config=False, local_fallback_dir=None, log_cb=None):
@@ -2014,6 +2114,10 @@ def main() -> int:
         help=f"Max boards flashed at once (default: {DEFAULT_MAX_PARALLEL})",
     )
     parser.add_argument("--keep-config", action="store_true", help="Do not erase flash before writing")
+    parser.add_argument(
+        "--erase-only", action="store_true",
+        help="CLI: only wipe the whole flash (firmware, Wi-Fi, keys); nothing is written",
+    )
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
     parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://name.onrender.com")
     parser.add_argument("--village", default="", help="Village label stored on the board")
@@ -2037,12 +2141,17 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
     if args.cli:
+        if args.erase_only and args.keep_config:
+            print("[ERROR] --erase-only and --keep-config cannot be combined")
+            return 1
         try:
             setup = tuple(build_setup_commands(args.server, args.village, args.channel))
         except ValueError as exc:
             print(f"[ERROR] {exc}")
             return 1
-        return run_cli_flash(args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel, setup)
+        return run_cli_flash(
+            args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel, setup, args.erase_only
+        )
 
     app_cls = _build_gui_class(args.board, args.max_parallel, args.baud)
     app = app_cls()

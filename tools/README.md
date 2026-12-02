@@ -27,6 +27,7 @@ The **Step-by-step guide** button shows the same steps. In a console: `python to
 |------|----------------|--------------|
 | Clean (default) | A new board or one with unknown firmware | Flash is erased and the firmware is installed from scratch. Wi-Fi, the sensor's personal key and tokens are lost. |
 | **Keep Wi-Fi and Telegram settings** | The board already works for you and only needs a new version | Erase is skipped; Wi-Fi and the sensor's personal key stay. On ESP32 only the application is written. |
+| **Erase selected boards (wipe flash)** button | Hand the board over, start from zero, or remove your Wi-Fi from it | After confirmation the whole flash is erased and nothing is written: firmware, Wi-Fi, keys and tokens are gone. Flash the board again to use it. |
 
 In clean mode ESP32 gets the merged image `firmware.merged.bin` (bootloader, partition table, application).
 
@@ -60,6 +61,7 @@ python tools/esp_flasher.py --self-test
 | `--all` | Flash every detected USB board |
 | `--max-parallel N` | How many boards at once (default 8) |
 | `--keep-config` | Do not erase flash, keep Wi-Fi and the key |
+| `--erase-only` | Only wipe the whole flash, write nothing (cannot be combined with `--keep-config`) |
 | `--baud N` | Speed (default 460800) |
 | `--server https://...` | Bot address stored on the board (default: the shared bot). Changing it clears the token, personal key and portal password |
 | `--village "Name"` | Village label stored on the board |
