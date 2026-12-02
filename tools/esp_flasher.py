@@ -582,6 +582,10 @@ class SignatureError(ValueError):
     pass
 
 
+class SecurityStopError(RuntimeError):
+    pass
+
+
 def _version_tuple(text: str) -> Optional[tuple[int, ...]]:
     match = re.search(r"[0-9]+(?:\.[0-9]+)*", text or "")
     return tuple(int(x) for x in match.group(0).split(".")) if match else None
@@ -636,7 +640,7 @@ def fetch_latest_firmware(
                 time.sleep(3.0)
                 continue
             if isinstance(exc, SignatureError):
-                raise RuntimeError(tr("sig_hard_stop", error=exc)) from exc
+                raise SecurityStopError(tr("sig_hard_stop", error=exc)) from exc
             _emit(log_cb, tr("github_failed", error=exc))
             break
 
@@ -655,11 +659,11 @@ def fetch_latest_firmware(
             remote_t = _version_tuple(remote_ver) if remote_ver else None
             local_t = _version_tuple(ver)
             if remote_t is not None and (local_t is None or local_t < remote_t):
-                raise RuntimeError(tr("local_downgrade", local=ver, remote=remote_ver))
+                raise SecurityStopError(tr("local_downgrade", local=ver, remote=remote_ver))
             try:
                 _verify_image_set(data, app, ver, signature, board, keep_config)
             except SignatureError as exc:
-                raise RuntimeError(tr("sig_hard_stop", error=exc)) from exc
+                raise SecurityStopError(tr("sig_hard_stop", error=exc)) from exc
             target_bin.write_bytes(data)
             _emit(log_cb, tr("using_bundled", ver=ver, size=len(data)))
             return target_bin, ver, "Local"
@@ -679,6 +683,8 @@ def fetch_firmware_set(
     for board in BOARD_PROFILES:
         try:
             path, ver, src = fetch_latest_firmware(dest_dir / board, board=board, keep_config=keep_config, log_cb=log_cb)
+        except SecurityStopError:
+            raise
         except Exception as exc:
             errors.append(f"{board.upper()}: {exc}")
             _emit(log_cb, tr("board_firmware_missing", board=board.upper(), error=exc))
@@ -1706,6 +1712,41 @@ def run_self_test() -> int:
             (unsigned_dir / "firmware.bin.sig").write_bytes(signature)
             out, ver, src = fetch_latest_firmware(sig_path / "signed_out", board="esp8266", local_fallback_dir=unsigned_dir)
             assert src == "Local" and ver == sig_ver
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=tampered_download), \
+                mock.patch.object(time, "sleep", lambda _s: None):
+            try:
+                fetch_latest_firmware(sig_path / "tampered_with_local", board="esp8266", local_fallback_dir=unsigned_dir)
+                raise AssertionError("bundled copy used after GitHub signature failure")
+            except SecurityStopError:
+                pass
+            assert not (sig_path / "tampered_with_local" / "firmware.bin").exists()
+
+        def newer_remote_offline_bin(url: str, timeout: float = 15.0) -> bytes:
+            if url.endswith("version.txt"):
+                return b"9.9.9\n"
+            if "api.github.com" in url:
+                return fake_download(url, timeout)
+            raise OSError("bin unavailable")
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=newer_remote_offline_bin):
+            try:
+                fetch_latest_firmware(sig_path / "downgrade", board="esp8266", local_fallback_dir=unsigned_dir)
+                raise AssertionError("local downgrade was accepted")
+            except SecurityStopError as exc:
+                assert "9.9.9" in str(exc)
+
+        with mock.patch.object(sys.modules[__name__], "OTA_PUBLIC_KEY_PEM", test_pem), \
+                mock.patch.object(sys.modules[__name__], "_download_bytes", side_effect=tampered_download), \
+                mock.patch.object(sys.modules[__name__], "get_local_fallback_dir", return_value=None), \
+                mock.patch.object(time, "sleep", lambda _s: None):
+            try:
+                fetch_firmware_set(sig_path / "auto_set")
+                raise AssertionError("auto mode swallowed a security stop")
+            except SecurityStopError:
+                pass
 
     app_blob = make_blob(MIN_FIRMWARE_BYTES + 16, (0,))
     merged_blob = make_blob(
