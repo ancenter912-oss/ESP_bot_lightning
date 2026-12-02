@@ -18,7 +18,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.21";
+static const char* FW_VERSION = "1.0.23";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* VILLAGE_URL = "https://korotych-power-bot.onrender.com/api/meter";
 static const char* VILLAGE_LOG_URL = "https://korotych-power-bot.onrender.com/api/sensor-log";
@@ -58,6 +58,10 @@ static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeou
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 12000;         // Software WDT heap floor (12 KB)
 static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 20000;     // Minimum heap before starting OTA TLS
+static const uint16_t OTA_RX_BUF_LARGE = 16384;            // TLS RX buffer for firmware download (full TLS record)
+static const uint16_t OTA_RX_BUF_SMALL = 4096;             // fallback RX buffer (relies on server MFLN, slow)
+static const uint32_t OTA_LARGE_RX_MIN_BLOCK = 17408;      // 16384 + 325 BearSSL RX overhead + margin, one contiguous block
+static const uint32_t OTA_LARGE_RX_MIN_HEAP = 26624;       // RX block + TX + SSL context + 4 KB Update sector buffer
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
 static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
@@ -325,7 +329,7 @@ void diagLog(const char* tag, const char* fmt, ...) {
   char line[240];
   uint32_t upSec = millis() / 1000UL;
   snprintf(line, sizeof(line),
-           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% rssi=%d\n",
+           "[%lu][%s] %s #b=%04x | h=%u b=%u f=%u%% s=%u rssi=%d\n",
            static_cast<unsigned long>(upSec),
            tag,
            msg,
@@ -333,6 +337,7 @@ void diagLog(const char* tag, const char* fmt, ...) {
            ESP.getFreeHeap(),
            ESP.getMaxFreeBlockSize(),
            ESP.getHeapFragmentation(),
+           ESP.getFreeContStack(),
            (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0);
 
   Serial.print(line);
@@ -1221,7 +1226,7 @@ bool sendTelegramMessage(const char* htmlText) {
 
   prepareTlsClient(1024, 512);
 
-  char url[160];
+  static char url[160];
   snprintf(url, sizeof(url), "https://api.telegram.org/bot%s/sendMessage", g_cfg.tg_bot_token);
 
   HTTPClient http;
@@ -1245,7 +1250,7 @@ bool sendTelegramMessage(const char* htmlText) {
   doc["parse_mode"] = "HTML";
   doc["disable_web_page_preview"] = true;
 
-  char payload[512];
+  static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
@@ -1272,17 +1277,18 @@ bool sendTelegramMessage(const char* htmlText) {
 void notifyPersonalBoot(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char resetLine[128] = "";
+  static char resetLine[128];
+  resetLine[0] = '\0';
   if (isAbnormalReset()) {
-    char escReason[64];
+    static char escReason[64];
     escapeHtmlToBuf(g_bootResetReason, escReason, sizeof(escReason));
     snprintf(resetLine, sizeof(resetLine), "\n⚠️ Причина рестарта: <code>%s</code>", escReason);
   }
 
-  char msg[480];
+  static char msg[480];
   snprintf(msg, sizeof(msg),
            "🔌 <b>Датчик запущен</b>\n"
            "📍 Точка: <b>%s</b> (<code>%s</code>)\n"
@@ -1304,10 +1310,10 @@ void notifyPersonalBoot(bool online) {
 void notifyPersonalStatusChange(bool online) {
   if (!isTelegramConfigured()) return;
 
-  char escapedLabel[128];
+  static char escapedLabel[128];
   escapeHtmlToBuf(activeSensorLabel(), escapedLabel, sizeof(escapedLabel));
 
-  char msg[320];
+  static char msg[320];
   snprintf(msg, sizeof(msg),
            "%s\n📍 Точка: <b>%s</b> (<code>%s</code>)",
            online ? "⚡ <b>Свет ПОЯВИЛСЯ</b>" : "🌑 <b>Свет ПРОПАЛ</b>",
@@ -1347,13 +1353,25 @@ bool fetchOtaSignature(uint8_t* sig) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   bool ok = false;
   int code = 0;
+  ESP.wdtFeed();
+  yield();
   if (http.begin(g_tlsClient, url)) {
     code = http.GET();
+    ESP.wdtFeed();
     if (code == HTTP_CODE_OK) {
       WiFiClient* s = http.getStreamPtr();
       if (s) {
-        s->setTimeout(5000);
-        ok = s->readBytes(sig, OTA_SIG_LEN) == OTA_SIG_LEN;
+        size_t got = 0;
+        uint32_t readStart = millis();
+        while (got < OTA_SIG_LEN && (http.connected() || s->available()) &&
+               (uint32_t)(millis() - readStart) < 8000) {
+          while (s->available() && got < OTA_SIG_LEN) {
+            sig[got++] = static_cast<uint8_t>(s->read());
+          }
+          ESP.wdtFeed();
+          yield();
+        }
+        ok = got == OTA_SIG_LEN;
       }
     }
     http.end();
@@ -1449,7 +1467,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  uint8_t otaSig[OTA_SIG_LEN];
+  static uint8_t otaSig[OTA_SIG_LEN];
   if (OTA_PUBKEY_PEM[0] == '\0') {
     diagLog("OTA", "Refused: no OTA public key in firmware");
     startDiagServer();
@@ -1461,12 +1479,18 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  size_t rxBuf = (ESP.getMaxFreeBlockSize() >= 20480) ? 16384 : 4096;
+  uint32_t otaMaxBlock = ESP.getMaxFreeBlockSize();
+  uint32_t otaFreeHeap = ESP.getFreeHeap();
+  uint16_t rxBuf = (otaMaxBlock >= OTA_LARGE_RX_MIN_BLOCK && otaFreeHeap >= OTA_LARGE_RX_MIN_HEAP)
+                       ? OTA_RX_BUF_LARGE
+                       : OTA_RX_BUF_SMALL;
+  diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
   prepareTlsClient(rxBuf, 512);
   g_tlsClient.setTimeout(30000);
 
   int errCode = 0;
-  char errMsg[96] = "";
+  static char errMsg[96];
+  errMsg[0] = '\0';
   bool otaOk = false;
 
   BearSSL::HashSHA256 otaHash;
@@ -1495,7 +1519,7 @@ void checkAndApplyOta() {
         snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
       } else {
         WiFiClient* binStream = otaHttp.getStreamPtr();
-        uint8_t buf[1024];
+        static uint8_t buf[1024];
         int written = 0;
         uint32_t lastByteMs = millis();
 
@@ -1571,14 +1595,14 @@ void checkAndApplyOta() {
   }
 
   if (errCode != 0) {
-    char escapedErr[128];
+    static char escapedErr[128];
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
     setLed(g_mainsState);
 
     if (isTelegramConfigured()) {
-      char msg[320];
+      static char msg[320];
       snprintf(msg, sizeof(msg),
                "⚠️ <b>Ошибка OTA-обновления</b>\n"
                "Код: <code>%d</code>\n%s",
