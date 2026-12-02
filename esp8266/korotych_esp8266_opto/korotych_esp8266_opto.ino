@@ -365,6 +365,7 @@ void diagLog(const char* tag, const char* fmt, ...) {
 void prepareTlsClient(uint16_t rxBuf, uint16_t txBuf) {
   g_tlsClient.stop();
   g_tlsClient.setInsecure();
+  g_tlsClient.setCiphersLessSecure();
   g_tlsClient.setBufferSizes(rxBuf, txBuf);
 }
 
@@ -1690,8 +1691,8 @@ void setup() {
   loadConfig();
   ensureSensorSecret();
   loadLogCursor();
-  diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
-          FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
+  diagLog("BOOT", "v%s id=%s cpu=%uMHz reason='%s' info='%s'",
+          FW_VERSION, g_sensorId, (unsigned)ESP.getCpuFreqMHz(), g_bootResetReason, g_bootResetInfo);
 
   g_wifiDiscHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& evt) {
     g_lastWifiDiscReason = evt.reason;
