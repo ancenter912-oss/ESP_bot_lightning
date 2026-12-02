@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.25";
+static const char* FW_VERSION = "1.0.26";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -97,6 +97,7 @@ static const uint32_t LOG_UPLOAD_TIMEOUT_MS = 5000;        // shorter than heart
 static const size_t LOG_UPLOAD_CHUNK_BYTES = 1536;
 static const size_t DIAG_LOG_MAX_BYTES = 24576;            // 24 KB x 2 rotating files in 1 MB LittleFS
 static const char* AP_NAME = "Korotych-Light-Setup";
+static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // the owner must replace it on first setup
 
 // ============================================================================
 // Dark Mobile Captive Portal CSS (Russian UI)
@@ -205,7 +206,7 @@ struct UserConfig {
   char sensor_secret[40] = "";
   char server[96] = "";           // empty = DEFAULT_SERVER
   char village[48] = "";
-  char portal_password[64] = "";  // pushed by the bot, empty = built-in default
+  char portal_password[64] = "";  // set by the owner, empty = DEFAULT_PORTAL_PASSWORD
   bool beta = false;              // beta OTA channel
 };
 
@@ -930,7 +931,6 @@ bool setServer(const char* value) {
   strlcpy(g_cfg.server, url, sizeof(g_cfg.server));
   g_cfg.village_token[0] = '\0';
   g_cfg.sensor_secret[0] = '\0';
-  g_cfg.portal_password[0] = '\0';
   g_needRepair = false;
   ensureSensorSecret();
   applyEndpoints();
@@ -951,14 +951,6 @@ void handleProvisionCommand(const char* cmd) {
     bool ok = saveConfig();
     Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
   }
-}
-
-void applyPortalPassword(const char* value) {
-  size_t len = strlen(value);
-  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0) return;
-  strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
-  saveConfig();
-  diagLog("CFG", "Portal password updated by the bot");
 }
 
 void factoryReset() {
@@ -1023,12 +1015,21 @@ void applySecretField(char* dst, size_t dstSize, const char* value) {
   strlcpy(dst, value, dstSize);
 }
 
+bool isValidOwnPortalPassword(const char* value) {
+  size_t len = strlen(value);
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, DEFAULT_PORTAL_PASSWORD) == 0) return false;
+  for (size_t i = 0; i < len; i++) {
+    if (value[i] < 0x20 || value[i] > 0x7E) return false;
+  }
+  return true;
+}
+
+bool hasOwnPortalPassword() {
+  return isValidOwnPortalPassword(g_cfg.portal_password);
+}
+
 const char* portalPassword() {
-  if (strlen(g_cfg.portal_password) >= 8) return g_cfg.portal_password;
-#ifdef PORTAL_PASSWORD
-  if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
-#endif
-  return nullptr;
+  return hasOwnPortalPassword() ? g_cfg.portal_password : DEFAULT_PORTAL_PASSWORD;
 }
 
 void runConfigPortal(bool forcePortal) {
@@ -1083,6 +1084,16 @@ void runConfigPortal(bool forcePortal) {
   wm.setConnectTimeout(25);
   wm.setTitle("⚡ Пеленгатор света · Коротич");
   wm.setCustomHeadElement(customHead.c_str());
+  const char* menu[] = {"wifi", "exit"};
+  wm.setMenu(menu, 2);
+  wm.setShowInfoUpdate(false);
+  // Registered before the library routes, so they win: no firmware upload or erase through the portal.
+  wm.setWebServerCallback([&wm]() {
+    auto deny = [&wm]() { wm.server->send(403, "text/plain", "forbidden"); };
+    wm.server->on("/update", deny);
+    wm.server->on("/u", deny);
+    wm.server->on("/erase", deny);
+  });
 
   char headerHtml[160];
   snprintf(headerHtml, sizeof(headerHtml),
@@ -1122,7 +1133,25 @@ void runConfigPortal(bool forcePortal) {
       "",
       sizeof(g_cfg.village_token) - 1);
 
+  const char* pwAttrs = hasOwnPortalPassword()
+      ? "type='password' autocomplete='new-password' minlength='8'"
+      : "type='password' autocomplete='new-password' minlength='8' required";
+  char pwNotice[200] = "";
+  WiFiManagerParameter pPwNotice(pwNotice);
+  WiFiManagerParameter pSecPw(
+      hasOwnPortalPassword()
+          ? "<div class='sec-title'>Пароль настройки</div>"
+            "<div class='hint'>Оставьте пустым, чтобы не менять.</div>"
+          : "<div class='sec-title'>Придумайте свой пароль настройки</div>"
+            "<div class='hint'>Обязательно: от 8 символов (латиница, цифры, знаки). Запишите его.</div>");
+  WiFiManagerParameter pPw("portal_pw", "Новый пароль", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
+  WiFiManagerParameter pPw2("portal_pw2", "Новый пароль ещё раз", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
+
   wm.addParameter(&pHeader);
+  wm.addParameter(&pPwNotice);
+  wm.addParameter(&pSecPw);
+  wm.addParameter(&pPw);
+  wm.addParameter(&pPw2);
   wm.addParameter(&pSec1);
   wm.addParameter(&pLabel);
   wm.addParameter(&pSec2);
@@ -1134,20 +1163,36 @@ void runConfigPortal(bool forcePortal) {
   blinkLed(3, 120, 120);
 
   bool connected = false;
-  if (forcePortal) {
-    diagLog("WIFI", "Starting forced config portal");
-    connected = wm.startConfigPortal(AP_NAME, portalPassword());
-  } else {
-    Serial.println(F("[WiFi] Running autoConnect..."));
-    connected = wm.autoConnect(AP_NAME, portalPassword());
-  }
+  while (true) {
+    g_shouldSaveConfig = false;
+    diagLog("WIFI", "Config portal password: %s", hasOwnPortalPassword() ? "custom" : "default");
+    if (forcePortal) {
+      diagLog("WIFI", "Starting forced config portal");
+      connected = wm.startConfigPortal(AP_NAME, portalPassword());
+    } else {
+      Serial.println(F("[WiFi] Running autoConnect..."));
+      connected = wm.autoConnect(AP_NAME, portalPassword());
+    }
+    if (!g_shouldSaveConfig) break;
 
-  if (g_shouldSaveConfig) {
     strlcpy(g_cfg.sensor_label, pLabel.getValue(), sizeof(g_cfg.sensor_label));
     applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
     strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
     applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
+    bool pwEntered = pPw.getValue()[0] != '\0' || pPw2.getValue()[0] != '\0';
+    bool pwOk = strcmp(pPw.getValue(), pPw2.getValue()) == 0 && isValidOwnPortalPassword(pPw.getValue());
+    if (pwOk) strlcpy(g_cfg.portal_password, pPw.getValue(), sizeof(g_cfg.portal_password));
+    pPw.setValue("", sizeof(g_cfg.portal_password) - 1);
+    pPw2.setValue("", sizeof(g_cfg.portal_password) - 1);
     saveConfig();
+    if (pwOk || (!pwEntered && hasOwnPortalPassword())) break;
+
+    diagLog("CFG", "New portal password rejected -> portal stays open");
+    strlcpy(pwNotice,
+            "<div class='hint'><b>Пароль не сохранён:</b> введите дважды одинаковый, "
+            "от 8 символов, не adminadmin.</div>",
+            sizeof(pwNotice));
+    forcePortal = true;
   }
 
   // Disable Flash writes during normal runtime reconnects
@@ -1260,7 +1305,6 @@ bool sendToVillageBot(bool online) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
         g_logUploadAllowed = respDoc["log_upload"] | false;
-        applyPortalPassword(respDoc["portal_password"] | "");
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
