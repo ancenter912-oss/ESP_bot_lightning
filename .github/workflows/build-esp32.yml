@@ -21,9 +21,6 @@ jobs:
       - name: Prepare secrets.h for CI build
         run: |
           cp esp32/korotych_esp32_opto/secrets.h.example esp32/korotych_esp32_opto/secrets.h
-          if [ -n "${{ secrets.VILLAGE_TOKEN }}" ]; then
-            sed -i "s|REPLACE_WITH_SENSOR_PUSH_TOKEN|${{ secrets.VILLAGE_TOKEN }}|g" esp32/korotych_esp32_opto/secrets.h
-          fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -75,6 +72,8 @@ jobs:
 
       - name: Publish Pull-OTA firmware binaries and version.txt to main
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
           FW_VER=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' esp32/korotych_esp32_opto/korotych_esp32_opto.ino)
           if [ -z "$FW_VER" ]; then
@@ -82,6 +81,16 @@ jobs:
             exit 1
           fi
           cp build/korotych_esp32_opto.ino.bin esp32/firmware.bin
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            echo "ERROR: secret OTA_SIGNING_KEY is not set; refusing to publish an unsigned OTA image"
+            exit 1
+          fi
+          OTA_KEY_FILE="$RUNNER_TEMP/ota_signing.pem"
+          printf '%s\n' "$OTA_SIGNING_KEY" > "$OTA_KEY_FILE"
+          chmod 600 "$OTA_KEY_FILE"
+          { printf '%s\n' "$FW_VER"; cat esp32/firmware.bin; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out esp32/firmware.bin.sig
+          rm -f "$OTA_KEY_FILE"
+          { printf '%s\n' "$FW_VER"; cat esp32/firmware.bin; } | openssl dgst -sha256 -verify ota_public.pem -signature esp32/firmware.bin.sig
           cp build/korotych_esp32_opto.ino.merged.bin esp32/firmware.merged.bin
           printf '%s\n' "$FW_VER" > esp32/version.txt
           for MANIFEST in docs/manifest-esp32.json docs/manifest.json; do
@@ -89,7 +98,7 @@ jobs:
               python3 -c 'import json, sys; p=sys.argv[1]; d=json.load(open(p, encoding="utf-8")); d["version"]=sys.argv[2]; json.dump(d, open(p, "w", encoding="utf-8"), indent=2); open(p, "a", encoding="utf-8").write("\n")' "$MANIFEST" "$FW_VER"
             fi
           done
-          FILES="esp32/firmware.bin esp32/firmware.merged.bin esp32/version.txt docs/manifest-esp32.json docs/manifest.json"
+          FILES="esp32/firmware.bin esp32/firmware.bin.sig esp32/firmware.merged.bin esp32/version.txt docs/manifest-esp32.json docs/manifest.json"
           if git diff --quiet -- $FILES && [ -z "$(git ls-files --others --exclude-standard -- $FILES)" ]; then
             echo "OTA files already up to date (v${FW_VER}), skipping commit."
             exit 0
