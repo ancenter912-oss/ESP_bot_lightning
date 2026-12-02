@@ -88,6 +88,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "github_failed": "Could not download from GitHub ({error}). Trying the bundled copy...",
         "using_bundled": "Using bundled firmware v{ver} ({size} bytes). It may be older than the version on GitHub; the board updates itself over the air after boot.",
         "no_firmware": "Could not download the firmware from GitHub, and the bundled copy {path} was not found.",
+        "sig_hard_stop": "STOP: firmware signature check failed ({error}). Flashing is cancelled; the bundled copy is NOT used after a signature failure. Do not flash this firmware: download the flasher again from the official source.",
+        "local_downgrade": "STOP: the bundled firmware v{local} is older than the current version v{remote} on GitHub. Downgrade is refused. Check your internet connection and try again, or download a newer flasher.",
         "esptool_exit": "esptool exited with code {code}",
         "no_port": "No COM port selected",
         "file_missing": "Firmware file not found: {path}",
@@ -193,6 +195,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "github_failed": "Не вдалося завантажити з GitHub ({error}). Пробуємо вбудовану копію...",
         "using_bundled": "Використовується вбудована прошивка v{ver} ({size} байт). Вона може бути старішою за версію на GitHub; після запуску плата сама оновиться по повітрю.",
         "no_firmware": "Не вдалося завантажити прошивку з GitHub, а вбудовану копію {path} не знайдено.",
+        "sig_hard_stop": "СТОП: перевірка підпису прошивки не пройшла ({error}). Прошивку скасовано; вбудовану копію після збою підпису НЕ використовуємо. Не прошивайте цей файл: завантажте прошивальник знову з офіційного джерела.",
+        "local_downgrade": "СТОП: вбудована прошивка v{local} старіша за актуальну v{remote} на GitHub. Пониження версії заборонено. Перевірте інтернет і повторіть спробу або завантажте новіший прошивальник.",
         "esptool_exit": "esptool завершився з кодом {code}",
         "no_port": "Не вибрано COM-порт",
         "file_missing": "Файл прошивки не знайдено: {path}",
@@ -563,15 +567,24 @@ def verify_firmware_signature(app: bytes, version: str, signature: bytes, pem: O
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import padding
     except ImportError as exc:
-        raise ValueError(tr("no_cryptography")) from exc
+        raise SignatureError(tr("no_cryptography")) from exc
     key_pem = (pem or OTA_PUBLIC_KEY_PEM).strip()
     if not key_pem:
-        raise ValueError(tr("no_pubkey"))
+        raise SignatureError(tr("no_pubkey"))
     public_key = serialization.load_pem_public_key(key_pem.encode("utf-8"))
     try:
         public_key.verify(signature, f"{version}\n".encode("utf-8") + app, padding.PKCS1v15(), hashes.SHA256())
     except InvalidSignature as exc:
-        raise ValueError(tr("bad_signature")) from exc
+        raise SignatureError(tr("bad_signature")) from exc
+
+
+class SignatureError(ValueError):
+    pass
+
+
+def _version_tuple(text: str) -> Optional[tuple[int, ...]]:
+    match = re.search(r"[0-9]+(?:\.[0-9]+)*", text or "")
+    return tuple(int(x) for x in match.group(0).split(".")) if match else None
 
 
 def _verify_image_set(
@@ -581,10 +594,10 @@ def _verify_image_set(
     if ALLOW_UNSIGNED:
         return
     if not signature:
-        raise ValueError(tr("no_sig_file", name=SIGNATURE_NAME))
+        raise SignatureError(tr("no_sig_file", name=SIGNATURE_NAME))
     verify_firmware_signature(app, version, signature)
     if board == "esp32" and not keep_config and data[ESP32_APP_OFFSET:ESP32_APP_OFFSET + len(app)] != app:
-        raise ValueError(tr("merged_unsigned_app"))
+        raise SignatureError(tr("merged_unsigned_app"))
 
 
 def fetch_latest_firmware(
@@ -599,11 +612,13 @@ def fetch_latest_firmware(
     target_bin = dest_dir / bin_name
     is_merged = board == "esp32" and not keep_config
 
+    remote_ver: Optional[str] = None
     for attempt in (1, 2):
         try:
             _emit(log_cb, tr("check_version", board=board.upper()))
             raw_base = resolve_raw_base(board)
             ver = fetch_remote_version(board, timeout=10.0, base=raw_base)
+            remote_ver = ver
             _emit(log_cb, tr("downloading", name=bin_name, ver=ver))
             data = _download_bytes(f"{raw_base}/{bin_name}", timeout=60.0)
             app = _download_bytes(f"{raw_base}/{APP_BIN_NAME}", timeout=60.0) if is_merged else data
@@ -620,6 +635,8 @@ def fetch_latest_firmware(
                 _emit(log_cb, tr("github_updating", error=exc))
                 time.sleep(3.0)
                 continue
+            if isinstance(exc, SignatureError):
+                raise RuntimeError(tr("sig_hard_stop", error=exc)) from exc
             _emit(log_cb, tr("github_failed", error=exc))
             break
 
@@ -635,7 +652,14 @@ def fetch_latest_firmware(
             ver = "local"
             if local_ver_file.is_file():
                 ver = local_ver_file.read_text(encoding="utf-8", errors="replace").strip() or "local"
-            _verify_image_set(data, app, ver, signature, board, keep_config)
+            remote_t = _version_tuple(remote_ver) if remote_ver else None
+            local_t = _version_tuple(ver)
+            if remote_t is not None and (local_t is None or local_t < remote_t):
+                raise RuntimeError(tr("local_downgrade", local=ver, remote=remote_ver))
+            try:
+                _verify_image_set(data, app, ver, signature, board, keep_config)
+            except SignatureError as exc:
+                raise RuntimeError(tr("sig_hard_stop", error=exc)) from exc
             target_bin.write_bytes(data)
             _emit(log_cb, tr("using_bundled", ver=ver, size=len(data)))
             return target_bin, ver, "Local"
@@ -1677,7 +1701,7 @@ def run_self_test() -> int:
             try:
                 fetch_latest_firmware(sig_path / "unsigned_out", board="esp8266", local_fallback_dir=unsigned_dir)
                 raise AssertionError("unsigned local image was accepted")
-            except ValueError:
+            except RuntimeError:
                 pass
             (unsigned_dir / "firmware.bin.sig").write_bytes(signature)
             out, ver, src = fetch_latest_firmware(sig_path / "signed_out", board="esp8266", local_fallback_dir=unsigned_dir)

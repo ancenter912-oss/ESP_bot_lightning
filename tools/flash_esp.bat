@@ -7,9 +7,9 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-python -c "import sys, serial, esptool, cryptography; sys.exit(0 if int(esptool.__version__.split('.')[0]) >= 5 else 1)" >nul 2>&1
+python -c "import sys, serial, esptool, cryptography; sys.exit(0 if esptool.__version__ == '5.7.0' and cryptography.__version__ == '50.0.2' else 1)" >nul 2>&1
 if errorlevel 1 (
-    echo [INFO] Installing pyserial, cryptography and esptool 5+...
-    python -m pip install --upgrade pyserial cryptography "esptool>=5"
+    echo [INFO] Installing pyserial, cryptography and pinned esptool 5.7.0...
+    python -m pip install pyserial==3.5 cryptography==50.0.2 esptool==5.7.0
 )
 python "%~dp0esp_flasher.py" %*
