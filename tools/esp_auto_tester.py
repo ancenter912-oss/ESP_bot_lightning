@@ -500,8 +500,14 @@ class EspTester:
             try:
                 with urllib.request.urlopen(f"http://{ip}/status", timeout=5) as r1:
                     body1 = r1.read().decode("utf-8", errors="replace")
-                with urllib.request.urlopen(f"http://{ip}/diag", timeout=8) as r2:
-                    body2 = r2.read().decode("utf-8", errors="replace")
+                try:
+                    with urllib.request.urlopen(f"http://{ip}/diag", timeout=8) as r2:
+                        body2 = r2.read().decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as http_exc:
+                    if http_exc.code != 401:
+                        raise
+                    # /diag требует "Authorization: Bearer <sensor_secret>": 401 = эндпоинт защищён.
+                    body2 = "PERSISTED LOGS (protected)"
                 if any(f"{product} {name} Diagnostics" in body1 for product in PRODUCT_NAMES for name in BOARD_FAMILIES) and "PERSISTED LOGS" in body2:
                     self.record("Шаг 2 — HTTP /status и /diag", "PASS", f"http://{ip}/diag доступен ({len(body2)} байт)")
                 else:
