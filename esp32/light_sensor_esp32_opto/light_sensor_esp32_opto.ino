@@ -30,7 +30,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.10";
+static const char* FW_VERSION = "2.0.11";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-Opto";
@@ -405,9 +405,11 @@ time_t parseHttpDate(const char* text) {
   int day = 0, year = 0, hour = 0, minute = 0, second = 0;
   char monthName[4] = "";
   if (sscanf(text, "%*3s, %d %3s %d %d:%d:%d", &day, monthName, &year, &hour, &minute, &second) != 6) return 0;
+  if (year < 2025 || year > 2037 || day < 1 || day > 31 ||
+      hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) return 0;
   const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
   const char* found = strstr(months, monthName);
-  if (!found || strlen(monthName) != 3) return 0;
+  if (!found || strlen(monthName) != 3 || ((found - months) % 3) != 0) return 0;
   int month = static_cast<int>(found - months) / 3 + 1;
   int y = year - (month <= 2 ? 1 : 0);
   int era = y / 400;
@@ -430,7 +432,8 @@ bool syncClockFromHttp() {
   int code = http.GET();
   time_t now = code > 0 ? parseHttpDate(http.header("Date").c_str()) : 0;
   http.end();
-  if (now < TLS_MIN_VALID_EPOCH) return false;
+  static constexpr time_t TLS_MAX_VALID_EPOCH = 2100000000L;
+  if (now < TLS_MIN_VALID_EPOCH || now > TLS_MAX_VALID_EPOCH) return false;
   timeval tv = {now, 0};
   settimeofday(&tv, nullptr);
   diagLog("TIME", "NTP silent -> clock taken from HTTP Date");
@@ -438,11 +441,28 @@ bool syncClockFromHttp() {
 }
 
 bool waitForClock() {
+  static uint32_t lastSyncFailMs = 0;
+  if (time(nullptr) >= TLS_MIN_VALID_EPOCH) {
+    lastSyncFailMs = 0;
+    return true;
+  }
+  if (lastSyncFailMs != 0 && (uint32_t)(millis() - lastSyncFailMs) < 60000UL) {
+    return false;
+  }
   uint32_t startMs = millis();
   while (time(nullptr) < TLS_MIN_VALID_EPOCH) {
-    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return syncClockFromHttp();
+    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) {
+      if (syncClockFromHttp()) {
+        lastSyncFailMs = 0;
+        return true;
+      }
+      uint32_t nowMs = millis();
+      lastSyncFailMs = nowMs ? nowMs : 1;
+      return false;
+    }
     delay(100);
   }
+  lastSyncFailMs = 0;
   return true;
 }
 
@@ -493,6 +513,12 @@ void escapeHtmlToBuf(const char* src, char* dst, size_t dstSize) {
     } else if (src[i] == '>') {
       rep = "&gt;";
       repLen = 4;
+    } else if (src[i] == '"') {
+      rep = "&quot;";
+      repLen = 6;
+    } else if (src[i] == '\'') {
+      rep = "&#39;";
+      repLen = 5;
     }
 
     if (out + repLen >= dstSize) {
@@ -542,6 +568,25 @@ const char* activeVillageToken() {
 
 bool isVillageConfigured() {
   return activeVillageToken()[0] != '\0';
+}
+
+bool isValidSemver(const char* v) {
+  if (!v || v[0] == '\0') return false;
+  int parts = 0;
+  const char* p = v;
+  while (*p != '\0') {
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+      ++digits;
+      ++p;
+    }
+    if (digits == 0 || digits > 4) return false;
+    ++parts;
+    if (*p == '\0') break;
+    if (*p != '.' || parts >= 3) return false;
+    ++p;
+  }
+  return parts == 3;
 }
 
 bool isNewerVersion(const char* remote, const char* current) {
@@ -938,19 +983,26 @@ bool saveConfig() {
   doc["portal_password"] = g_cfg.portal_password;
   doc["beta"] = g_cfg.beta;
 
-  File file = LittleFS.open(CONFIG_PATH, "w");
+  static const char* CONFIG_TMP_PATH = "/config.tmp";
+  File file = LittleFS.open(CONFIG_TMP_PATH, "w");
   if (!file) {
-    Serial.println(F("[FS] Failed to open /config.json for writing"));
+    Serial.println(F("[FS] Failed to open /config.tmp for writing"));
     return false;
   }
 
   if (serializeJson(doc, file) == 0) {
     Serial.println(F("[FS] Failed to serialize config"));
     file.close();
+    LittleFS.remove(CONFIG_TMP_PATH);
     return false;
   }
 
   file.close();
+  if (!LittleFS.rename(CONFIG_TMP_PATH, CONFIG_PATH)) {
+    Serial.println(F("[FS] Failed to rename /config.tmp"));
+    LittleFS.remove(CONFIG_TMP_PATH);
+    return false;
+  }
   Serial.println(F("[FS] Saved /config.json"));
   return true;
 }
@@ -1092,7 +1144,13 @@ void applySecretField(char* dst, size_t dstSize, const char* value) {
     dst[0] = '\0';
     return;
   }
-  strlcpy(dst, value, dstSize);
+  size_t out = 0;
+  for (size_t i = 0; value[i] != '\0' && out + 1 < dstSize; ++i) {
+    unsigned char c = static_cast<unsigned char>(value[i]);
+    if (c <= 0x20 || c >= 0x7F) continue;
+    dst[out++] = static_cast<char>(c);
+  }
+  dst[out] = '\0';
 }
 
 static const char* const LABEL_HOUSE_WORDS[] = {
@@ -1121,7 +1179,15 @@ static bool isHouseWord(const char* tok) {
 // Keeps only the street: trailing house number, flat and building tokens are dropped for privacy.
 bool applySensorLabel(const char* value) {
   char buf[sizeof(g_cfg.sensor_label)];
-  strlcpy(buf, value ? value : "", sizeof(buf));
+  size_t out = 0;
+  if (value) {
+    for (size_t i = 0; value[i] != '\0' && out + 1 < sizeof(buf); ++i) {
+      char c = value[i];
+      if (c == '<' || c == '>' || c == '"' || c == '\'' || static_cast<unsigned char>(c) < 0x20) continue;
+      buf[out++] = c;
+    }
+  }
+  buf[out] = '\0';
   trimLabelEnds(buf);
   for (uint8_t pass = 0; pass < LABEL_MAX_STRIP_TOKENS; ++pass) {
     size_t n = strlen(buf);
@@ -1203,15 +1269,19 @@ void runConfigPortal(bool forcePortal) {
   // Registered before the library routes, so they win: no firmware upload or erase through the portal.
   wm.setWebServerCallback([&wm]() {
     auto deny = [&wm]() { wm.server->send(403, "text/plain", "forbidden"); };
-    wm.server->on("/update", deny);
-    wm.server->on("/u", deny);
-    wm.server->on("/erase", deny);
+    auto denyUpload = []() {};
+    wm.server->on("/update", HTTP_ANY, deny, denyUpload);
+    wm.server->on("/u", HTTP_ANY, deny, denyUpload);
+    wm.server->on("/erase", HTTP_ANY, deny);
   });
 
-  char headerHtml[320];
+  char escapedHeaderLabel[128];
+  escapeHtmlToBuf(g_cfg.sensor_label[0] ? g_cfg.sensor_label : "не указана",
+                  escapedHeaderLabel, sizeof(escapedHeaderLabel));
+  char headerHtml[384];
   snprintf(headerHtml, sizeof(headerHtml),
            "<div class='hint'>ID датчика: <b>%s</b> · Прошивка: <b>v%s</b><br>Улица сейчас: <b>%s</b></div>",
-           g_sensorId, FW_VERSION, g_cfg.sensor_label[0] ? g_cfg.sensor_label : "не указана");
+           g_sensorId, FW_VERSION, escapedHeaderLabel);
   WiFiManagerParameter pHeader(headerHtml);
 
   WiFiManagerParameter pSec1(
@@ -1620,8 +1690,17 @@ bool sendTelegramMessage(const char* htmlText) {
   doc["parse_mode"] = "HTML";
   doc["disable_web_page_preview"] = true;
 
-  char payload[512];
+  char payload[768];
   size_t len = serializeJson(doc, payload, sizeof(payload));
+  if (len == 0 || len >= sizeof(payload) - 1) {
+    http.end();
+    releaseTlsClient();
+    g_tgFailCount++;
+    g_lastTgHttpCode = -102;
+    strlcpy(g_lastTgSslErr, "payload_overflow", sizeof(g_lastTgSslErr));
+    diagLog("TG", "Payload overflow");
+    return false;
+  }
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
   if (code <= 0) {
@@ -1812,6 +1891,7 @@ void checkAndApplyOta() {
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
+  http.useHTTP10(true);
   http.setReuse(false);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
@@ -1854,7 +1934,7 @@ void checkAndApplyOta() {
 
   trimInPlace(remoteVer);
 
-  if (remoteVer[0] == '\0' || strlen(remoteVer) > 24 || strchr(remoteVer, '<') != nullptr) {
+  if (!isValidSemver(remoteVer)) {
     diagLog("OTA", "Invalid version='%s'", remoteVer);
     startDiagServer();
     return;
@@ -1934,7 +2014,12 @@ void checkAndApplyOta() {
         int written = 0;
         uint32_t lastByteMs = millis();
 
-        while (written < total) {
+        if (!binStream) {
+          errCode = -5;
+          strlcpy(errMsg, "Null stream", sizeof(errMsg));
+        }
+
+        while (binStream && written < total) {
           delay(1);
           yield();
           int avail = binStream->available();
