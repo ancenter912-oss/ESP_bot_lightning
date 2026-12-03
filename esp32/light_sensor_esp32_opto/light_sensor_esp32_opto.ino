@@ -810,11 +810,44 @@ void flushWifiEvents() {
 
 // ============================================================================
 // 50 Hz Mains Sampling (60 ms window = 3 full AC cycles)
+// A dedicated FreeRTOS task samples the optocoupler every 1 ms and publishes the
+// verdict of each finished window; loop() just reads the latest verdict and never
+// blocks (previously every loop() pass spent 60 ms inside delay(1) polling).
 // ============================================================================
-bool sampleMains50Hz() {
+static const uint8_t OPTO_NO_RESULT = 0xFF;
+static volatile uint8_t g_optoWindowResult = OPTO_NO_RESULT;  // 0 = no mains, 1 = mains present
+static TaskHandle_t g_optoTask = nullptr;
+
+static void optoSamplerTask(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  uint32_t windowStartMs = millis();
+  uint32_t activeHits = 0;
+  for (;;) {
+    if (digitalRead(PIN_OPTO) == OPTO_ACTIVE_LEVEL) {
+      activeHits++;
+    }
+    vTaskDelayUntil(&lastWake, 1);  // 1 tick = 1 ms on Arduino-ESP32 (CONFIG_FREERTOS_HZ=1000)
+    if ((uint32_t)(millis() - windowStartMs) >= SAMPLE_WINDOW_MS) {
+      g_optoWindowResult = (activeHits >= OPTO_MIN_ACTIVE_SAMPLES) ? 1 : 0;
+      activeHits = 0;
+      windowStartMs = millis();
+    }
+  }
+}
+
+void startOptoSampler() {
+  if (g_optoTask != nullptr) return;
+  // Priority above loopTask (1) so sampling stays on schedule while loop() does TLS/HTTP work.
+  if (xTaskCreatePinnedToCore(optoSamplerTask, "opto", 2048, nullptr, 2, &g_optoTask, 1) != pdPASS) {
+    g_optoTask = nullptr;
+    diagLog("MAINS", "Opto sampler task failed to start; using blocking fallback");
+  }
+}
+
+// Blocking single-window measurement; only used if the sampler task could not be created.
+static bool sampleMains50HzBlocking() {
   uint32_t startMs = millis();
   uint32_t activeHits = 0;
-
   while ((uint32_t)(millis() - startMs) < SAMPLE_WINDOW_MS) {
     if (digitalRead(PIN_OPTO) == OPTO_ACTIVE_LEVEL) {
       activeHits++;
@@ -822,8 +855,18 @@ bool sampleMains50Hz() {
     delay(1);
     yield();
   }
-
   return activeHits >= OPTO_MIN_ACTIVE_SAMPLES;
+}
+
+// Non-blocking: latest finished 60 ms window. Before the first window completes (~60 ms after
+// start) waits for it, so the initial boot reading is always valid.
+bool sampleMains50Hz() {
+  if (g_optoTask == nullptr) return sampleMains50HzBlocking();
+  uint32_t waitStartMs = millis();
+  while (g_optoWindowResult == OPTO_NO_RESULT && (uint32_t)(millis() - waitStartMs) < 500) {
+    delay(5);
+  }
+  return g_optoWindowResult == 1;
 }
 
 // ============================================================================
@@ -2053,6 +2096,7 @@ void setup() {
   Serial.printf("\n=== Light Sensor ESP32 v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
 
   pinMode(PIN_OPTO, INPUT_PULLUP);
+  startOptoSampler();
   pinMode(PIN_RESET_CFG, INPUT_PULLUP);
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
@@ -2218,5 +2262,6 @@ void loop() {
     checkAndApplyOta();
   }
 
+  delay(2);  // loop() no longer paced by blocking sampling; keep it from spinning
   yield();
 }
