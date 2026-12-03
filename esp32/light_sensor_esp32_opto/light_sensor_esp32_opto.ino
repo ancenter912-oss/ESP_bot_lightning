@@ -67,6 +67,12 @@ static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village hea
 static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
 static const uint32_t OFF_BURST_DURATION_MS = 60000;       // ...for 60 sec, so the bot gets consecutive OFF reports fast
+static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
+static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP before a certificate check
+static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
+static const char* NTP_SERVER_SECONDARY = "time.google.com";
+static const char* TIME_FALLBACK_URL = "http://connectivitycheck.gstatic.com/generate_204";  // when NTP is blocked
+static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // used while no own password is set; never leave the AP open
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 32000;         // Software WDT heap floor
@@ -395,8 +401,54 @@ void diagLog(const char* tag, const char* fmt, ...) {
   }
 }
 
+time_t parseHttpDate(const char* text) {
+  int day = 0, year = 0, hour = 0, minute = 0, second = 0;
+  char monthName[4] = "";
+  if (sscanf(text, "%*3s, %d %3s %d %d:%d:%d", &day, monthName, &year, &hour, &minute, &second) != 6) return 0;
+  const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* found = strstr(months, monthName);
+  if (!found || strlen(monthName) != 3) return 0;
+  int month = static_cast<int>(found - months) / 3 + 1;
+  int y = year - (month <= 2 ? 1 : 0);
+  int era = y / 400;
+  int yoe = y - era * 400;
+  int doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = static_cast<long>(era) * 146097L + doe - 719468L;
+  return static_cast<time_t>(days) * 86400 + hour * 3600 + minute * 60 + second;
+}
+
+// Without a valid clock mbedTLS cannot check notBefore/notAfter, so TLS is only used once the clock is set.
+bool syncClockFromHttp() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFiClient plain;
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (!http.begin(plain, TIME_FALLBACK_URL)) return false;
+  const char* wanted[] = {"Date"};
+  http.collectHeaders(wanted, 1);
+  int code = http.GET();
+  time_t now = code > 0 ? parseHttpDate(http.header("Date").c_str()) : 0;
+  http.end();
+  if (now < TLS_MIN_VALID_EPOCH) return false;
+  timeval tv = {now, 0};
+  settimeofday(&tv, nullptr);
+  diagLog("TIME", "NTP silent -> clock taken from HTTP Date");
+  return true;
+}
+
+bool waitForClock() {
+  uint32_t startMs = millis();
+  while (time(nullptr) < TLS_MIN_VALID_EPOCH) {
+    if ((uint32_t)(millis() - startMs) >= TLS_TIME_WAIT_MS) return syncClockFromHttp();
+    delay(100);
+  }
+  return true;
+}
+
 void prepareTlsClient(const char* rootsPem) {
   g_tlsClient.stop();
+  waitForClock();  // if still unset the handshake fails closed on the certificate dates
   g_tlsClient.setCACert(rootsPem);
 }
 
@@ -625,6 +677,26 @@ void streamFileToHttp(const char* path) {
   f.close();
 }
 
+// /diag and /clear need "Authorization: Bearer <sensor_secret>"; no secret on the device -> always denied.
+bool diagRequestAuthorized() {
+  const size_t want = strlen(g_cfg.sensor_secret);
+  if (want < 16) return false;
+  String h = g_diagServer.header("Authorization");
+  if (!h.startsWith("Bearer ")) return false;
+  const char* got = h.c_str() + 7;
+  size_t gotLen = strlen(got);
+  uint8_t diff = (gotLen == want) ? 0 : 1;
+  for (size_t i = 0; i < want; i++) diff |= static_cast<uint8_t>(g_cfg.sensor_secret[i] ^ (i < gotLen ? got[i] : 0));
+  return diff == 0;
+}
+
+bool requireDiagAuth() {
+  if (diagRequestAuthorized()) return true;
+  g_diagServer.sendHeader("WWW-Authenticate", "Bearer");
+  g_diagServer.send(401, "text/plain; charset=utf-8", "unauthorized\n");
+  return false;
+}
+
 void handleHttpStatus() {
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
@@ -632,6 +704,7 @@ void handleHttpStatus() {
 }
 
 void handleHttpDiagDownload() {
+  if (!requireDiagAuth()) return;
   char disp[64];
   snprintf(disp, sizeof(disp), "attachment; filename=\"%s_diag.txt\"", g_sensorId);
   g_diagServer.sendHeader("Content-Disposition", disp);
@@ -648,10 +721,7 @@ void handleHttpDiagDownload() {
 }
 
 void handleHttpClearLogs() {
-  if (!g_diagServer.hasHeader("X-Diag")) {
-    g_diagServer.send(403, "text/plain; charset=utf-8", "forbidden\n");
-    return;
-  }
+  if (!requireDiagAuth()) return;
   if (g_fsMounted) {
     LittleFS.remove(DIAG_PREV_PATH);
     LittleFS.remove(DIAG_LOG_PATH);
@@ -671,7 +741,7 @@ void startDiagServer() {
     g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
     routesRegistered = true;
   }
-  static const char* kDiagHeaders[] = {"X-Diag"};
+  static const char* kDiagHeaders[] = {"Authorization"};
   g_diagServer.collectHeaders(kDiagHeaders, 1);
   g_diagServer.begin();
   g_diagServerRunning = true;
@@ -1031,7 +1101,7 @@ const char* portalPassword() {
 #ifdef PORTAL_PASSWORD
   if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
 #endif
-  return nullptr;
+  return DEFAULT_PORTAL_PASSWORD;
 }
 
 void runConfigPortal(bool forcePortal) {
@@ -1086,6 +1156,14 @@ void runConfigPortal(bool forcePortal) {
   wm.setConnectTimeout(25);
   wm.setTitle("⚡ Пеленгатор света");
   wm.setCustomHeadElement(CUSTOM_CSS);
+  wm.setShowInfoUpdate(false);
+  // Registered before the library routes, so they win: no firmware upload or erase through the portal.
+  wm.setWebServerCallback([&wm]() {
+    auto deny = [&wm]() { wm.server->send(403, "text/plain", "forbidden"); };
+    wm.server->on("/update", deny);
+    wm.server->on("/u", deny);
+    wm.server->on("/erase", deny);
+  });
 
   char headerHtml[320];
   snprintf(headerHtml, sizeof(headerHtml),
@@ -2027,6 +2105,7 @@ void setup() {
     delay(10);
   }
   runConfigPortal(forcePortalOnBoot);
+  configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
 
   // Initial mains measurement
   g_mainsState = sampleMains50Hz();

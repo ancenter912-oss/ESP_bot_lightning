@@ -675,6 +675,26 @@ void streamFileToHttp(const char* path) {
   f.close();
 }
 
+// /diag and /clear need "Authorization: Bearer <sensor_secret>"; no secret on the device -> always denied.
+bool diagRequestAuthorized() {
+  const size_t want = strlen(g_cfg.sensor_secret);
+  if (want < 16) return false;
+  String h = g_diagServer.header("Authorization");
+  if (!h.startsWith("Bearer ")) return false;
+  const char* got = h.c_str() + 7;
+  size_t gotLen = strlen(got);
+  uint8_t diff = (gotLen == want) ? 0 : 1;
+  for (size_t i = 0; i < want; i++) diff |= static_cast<uint8_t>(g_cfg.sensor_secret[i] ^ (i < gotLen ? got[i] : 0));
+  return diff == 0;
+}
+
+bool requireDiagAuth() {
+  if (diagRequestAuthorized()) return true;
+  g_diagServer.sendHeader("WWW-Authenticate", "Bearer");
+  g_diagServer.send(401, "text/plain; charset=utf-8", "unauthorized\n");
+  return false;
+}
+
 void handleHttpStatus() {
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
@@ -682,6 +702,7 @@ void handleHttpStatus() {
 }
 
 void handleHttpDiagDownload() {
+  if (!requireDiagAuth()) return;
   char disp[64];
   snprintf(disp, sizeof(disp), "attachment; filename=\"%s_diag.txt\"", g_sensorId);
   g_diagServer.sendHeader("Content-Disposition", disp);
@@ -698,10 +719,7 @@ void handleHttpDiagDownload() {
 }
 
 void handleHttpClearLogs() {
-  if (!g_diagServer.hasHeader("X-Diag")) {
-    g_diagServer.send(403, "text/plain; charset=utf-8", "forbidden\n");
-    return;
-  }
+  if (!requireDiagAuth()) return;
   if (g_fsMounted) {
     LittleFS.remove(DIAG_PREV_PATH);
     LittleFS.remove(DIAG_LOG_PATH);
@@ -717,7 +735,7 @@ void startDiagServer() {
   g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
   g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
   g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
-  g_diagServer.collectHeaders("X-Diag");
+  g_diagServer.collectHeaders("Authorization");
   g_diagServer.begin();
   g_diagServerRunning = true;
 }
