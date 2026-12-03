@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.29";
+static const char* FW_VERSION = "1.0.30";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -106,96 +106,7 @@ static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // the owner must re
 // Dark Mobile Captive Portal CSS (Russian UI)
 // ============================================================================
 static const char CUSTOM_CSS[] PROGMEM = R"rawliteral(
-<style>
-  :root {
-    --bg: #0f172a;
-    --card: #1e293b;
-    --input: #0b1220;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #f59e0b;
-    --accent-hover: #d97706;
-    --ok: #22c55e;
-  }
-  * { box-sizing: border-box; }
-  body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    margin: 0;
-    padding: 16px;
-  }
-  .wrap {
-    max-width: 420px;
-    margin: 0 auto;
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 20px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-  }
-  h1, h2, h3 {
-    color: var(--accent);
-    text-align: center;
-    margin-top: 0;
-  }
-  .sec-title {
-    margin: 18px 0 8px 0;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-    color: var(--accent);
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.2px;
-  }
-  .hint {
-    color: var(--muted);
-    font-size: 12px;
-    margin: 2px 0 10px 0;
-    line-height: 1.4;
-  }
-  label {
-    display: block;
-    color: var(--muted);
-    font-size: 13px;
-    margin: 10px 0 4px 0;
-  }
-  input, select {
-    width: 100%;
-    padding: 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--input);
-    color: var(--text);
-    font-size: 15px;
-  }
-  input:focus {
-    outline: none;
-    border-color: var(--accent);
-  }
-  button {
-    width: 100%;
-    padding: 13px;
-    margin-top: 12px;
-    border: none;
-    border-radius: 10px;
-    background: var(--accent);
-    color: #0f172a;
-    font-weight: 700;
-    font-size: 15px;
-    cursor: pointer;
-  }
-  button:hover { background: var(--accent-hover); }
-  a { color: var(--accent); text-decoration: none; }
-  div.msg {
-    background: #172554;
-    border: 1px solid #1d4ed8;
-    border-radius: 10px;
-    padding: 10px;
-    color: #dbeafe;
-  }
-</style>
+<style>*{box-sizing:border-box}body{background:#0f172a;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;padding:16px}.wrap{max-width:420px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.45)}h1,h2,h3{color:#f59e0b;text-align:center;margin-top:0}.h{color:#94a3b8;font-size:12px;margin:4px 0 10px;line-height:1.4}label{display:block;color:#94a3b8;font-size:13px;margin:10px 0 4px}input,select{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0b1220;color:#f1f5f9;font-size:15px}input:focus{outline:none;border-color:#f59e0b}button{width:100%;padding:13px;margin-top:12px;border:none;border-radius:10px;background:#f59e0b;color:#0f172a;font-weight:700;font-size:15px;cursor:pointer}button:hover{background:#d97706}a,a:link,a:visited{color:#f59e0b;text-decoration:none}.q{filter:invert(.85)}div.msg{background:#172554;border:1px solid #1d4ed8;border-radius:10px;padding:10px;color:#dbeafe}</style>
 )rawliteral";
 
 // ============================================================================
@@ -1151,6 +1062,7 @@ void runConfigPortal(bool forcePortal) {
   wm.setCustomHeadElement(customHead.c_str());
   const char* menu[] = {"wifi", "exit"};
   wm.setMenu(menu, 2);
+  wm.setMinimumSignalQuality(10);
   wm.setShowInfoUpdate(false);
   // Registered before the library routes, so they win: no firmware upload or erase through the portal.
   wm.setWebServerCallback([&wm]() {
@@ -1160,74 +1072,59 @@ void runConfigPortal(bool forcePortal) {
     wm.server->on("/erase", deny);
   });
 
-  char headerHtml[320];
+  char headerHtml[192];
   snprintf(headerHtml, sizeof(headerHtml),
-           "<div class='hint'>ID датчика: <b>%s</b> · Прошивка: <b>v%s</b><br>Улица сейчас: <b>%s</b></div>",
+           "<div class='h'>ID: <b>%s</b> · v%s · Улица: <b>%s</b></div>",
            g_sensorId, FW_VERSION, g_cfg.sensor_label[0] ? g_cfg.sensor_label : "не указана");
   WiFiManagerParameter pHeader(headerHtml);
 
-  WiFiManagerParameter pSec1(
-      "<div class='sec-title'>1. Расположение датчика</div>"
-      "<div class='hint'>Обязательно. Только улица или ориентир, <b>без номера дома</b>: "
-      "так администратор видит, где стоит датчик. Номер дома, если введён, удаляется автоматически.</div>");
-  char labelNotice[200] = "";
+  char labelNotice[160] = "";
   WiFiManagerParameter pLabelNotice(labelNotice);
   WiFiManagerParameter pLabel(
       "sensor_label",
-      "Улица (например: ул. Центральная)",
+      "Улица (обяз., без номера дома)",
       g_cfg.sensor_label,
       sizeof(g_cfg.sensor_label) - 1,
       "required minlength='3' placeholder='ул. Центральная' autocomplete='off'");
 
-  WiFiManagerParameter pSec2(
-      "<div class='sec-title'>2. Личный Telegram-бот (по желанию)</div>"
-      "<div class='hint'>Оставьте пустым, если личные уведомления не нужны.</div>");
   WiFiManagerParameter pTgToken(
       "tg_bot_token",
-      "Токен личного бота (пусто = не менять, «-» = удалить)",
+      "Токен личного бота (опц., «-» удалить)",
       "",
       sizeof(g_cfg.tg_bot_token) - 1);
   WiFiManagerParameter pTgChat(
       "tg_chat_id",
-      "Ваш Chat ID (например: 123456789)",
+      "Ваш Chat ID (опц.)",
       g_cfg.tg_chat_id,
       sizeof(g_cfg.tg_chat_id) - 1);
 
-  WiFiManagerParameter pSec3(
-      "<div class='sec-title'>3. Общий бот посёлка (по желанию)</div>"
-      "<div class='hint'>Токен X-Meter-Token (хранится только в плате, не в прошивке).</div>");
   WiFiManagerParameter pVillageToken(
       "village_token",
-      "Токен посёлка (пусто = не менять, «-» = удалить)",
+      "Токен посёлка X-Meter (опц., «-» удалить)",
       "",
       sizeof(g_cfg.village_token) - 1);
 
   const char* pwAttrs = hasOwnPortalPassword()
       ? "type='password' autocomplete='new-password' minlength='8'"
       : "type='password' autocomplete='new-password' minlength='8' required";
-  char pwNotice[200] = "";
+  char pwNotice[160] = "";
   WiFiManagerParameter pPwNotice(pwNotice);
-  WiFiManagerParameter pSecPw(
-      hasOwnPortalPassword()
-          ? "<div class='sec-title'>Пароль настройки</div>"
-            "<div class='hint'>Оставьте пустым, чтобы не менять.</div>"
-          : "<div class='sec-title'>Придумайте свой пароль настройки</div>"
-            "<div class='hint'>Обязательно: от 8 символов (латиница, цифры, знаки). Запишите его.</div>");
-  WiFiManagerParameter pPw("portal_pw", "Новый пароль", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
-  WiFiManagerParameter pPw2("portal_pw2", "Новый пароль ещё раз", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
+  WiFiManagerParameter pPw(
+      "portal_pw",
+      hasOwnPortalPassword() ? "Новый пароль портала (если менять)" : "Пароль настройки (обяз., от 8 симв.)",
+      "",
+      sizeof(g_cfg.portal_password) - 1,
+      pwAttrs);
+  WiFiManagerParameter pPw2("portal_pw2", "Пароль ещё раз", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
 
   wm.addParameter(&pHeader);
   wm.addParameter(&pPwNotice);
-  wm.addParameter(&pSecPw);
   wm.addParameter(&pPw);
   wm.addParameter(&pPw2);
-  wm.addParameter(&pSec1);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
-  wm.addParameter(&pSec2);
   wm.addParameter(&pTgToken);
   wm.addParameter(&pTgChat);
-  wm.addParameter(&pSec3);
   wm.addParameter(&pVillageToken);
 
   blinkLed(3, 120, 120);
@@ -1264,15 +1161,13 @@ void runConfigPortal(bool forcePortal) {
     if (!pwAccepted) {
       diagLog("CFG", "New portal password rejected -> portal stays open");
       strlcpy(pwNotice,
-              "<div class='hint'><b>Пароль не сохранён:</b> введите дважды одинаковый, "
-              "от 8 символов, не adminadmin.</div>",
+              "<div class='h'><b>Пароль не сохранён:</b> 2 раза одинаковый, от 8 симв., не adminadmin.</div>",
               sizeof(pwNotice));
     }
     if (!labelOk) {
       diagLog("CFG", "Sensor label missing -> portal stays open");
       strlcpy(labelNotice,
-              "<div class='hint'><b>Улица не сохранена:</b> укажите название улицы (от 3 символов), "
-              "без номера дома.</div>",
+              "<div class='h'><b>Улица не сохранена:</b> от 3 символов, без номера дома.</div>",
               sizeof(labelNotice));
     }
     forcePortal = true;
