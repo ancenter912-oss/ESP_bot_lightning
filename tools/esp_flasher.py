@@ -97,7 +97,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "writing": "Writing firmware to {port} ({offset}, baud={baud})...",
         "wait_reboot": "Waiting for the board to reboot (2.5 s)...",
         "status_skipped": "STATUS check skipped ({error}).",
-        "bad_server": "Bot address: use the form https://service-name.onrender.com without a path",
+        "bad_server": "Bot address: use the form https://svitlo.lightbot.dev without a path",
         "bad_village": "Village name is too long (up to 47 bytes, about 23 Cyrillic letters)",
         "setup_ok": "Setting accepted: {cmd}",
         "setup_failed": "The board did not confirm the setting \"{cmd}\". Firmware 1.0.25 (ESP8266) or 2.0.7 (ESP32) or newer is required.",
@@ -204,7 +204,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "writing": "Запис прошивки на {port} ({offset}, baud={baud})...",
         "wait_reboot": "Очікування перезавантаження плати (2,5 с)...",
         "status_skipped": "Перевірку STATUS пропущено ({error}).",
-        "bad_server": "Адреса бота: потрібен вигляд https://назва-сервісу.onrender.com без шляху",
+        "bad_server": "Адреса бота: потрібен вигляд https://svitlo.lightbot.dev без шляху",
         "bad_village": "Назва селища задовга (до 47 байт, приблизно 23 літери кирилицею)",
         "setup_ok": "Налаштування прийнято: {cmd}",
         "setup_failed": "Плата не підтвердила налаштування «{cmd}». Потрібна прошивка 1.0.25 (ESP8266) або 2.0.7 (ESP32) чи новіша.",
@@ -2015,7 +2015,7 @@ def main() -> int:
     )
     parser.add_argument("--keep-config", action="store_true", help="Do not erase flash before writing")
     parser.add_argument("--baud", type=int, default=460800, help="Flash baud rate (default: 460800)")
-    parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://name.onrender.com")
+    parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://svitlo.lightbot.dev")
     parser.add_argument("--village", default="", help="Village label stored on the board")
     parser.add_argument("--channel", choices=["beta", "stable"], default="", help="OTA update channel of the board")
     parser.add_argument(

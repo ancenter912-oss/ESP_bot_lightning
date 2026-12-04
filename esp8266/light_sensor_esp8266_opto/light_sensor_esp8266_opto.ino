@@ -20,9 +20,9 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.31";
+static const char* FW_VERSION = "1.0.32";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
-static const char* DEFAULT_SERVER = "https://korotych-power-bot.onrender.com";  // replaced per board over serial
+static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
 
 // ============================================================================

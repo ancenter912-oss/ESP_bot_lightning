@@ -2,7 +2,7 @@
 
 **English** · [Українська](README.uk.md)
 
-Firmware, signed Pull-OTA, and flashing, diagnostics and auto-test tools for power sensors that report to `@KorotychLightbot` (`https://korotych-power-bot.onrender.com/api/meter`) and, optionally, to a personal Telegram bot.
+Firmware, signed Pull-OTA, and flashing, diagnostics and auto-test tools for power sensors that report to `@KorotychLightbot` (`https://svitlo.lightbot.dev/api/meter`) and, optionally, to a personal Telegram bot.
 
 | Platform | Status | Board | Stable | Beta | Folder |
 | :--- | :--- | :--- | :--- | :--- | :--- |
