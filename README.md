@@ -215,8 +215,7 @@ If the `DOIT ESP32 DEVKIT V1` board menu has no Partition Scheme option, choose 
 ## First setup: captive portal
 
 1. A new (clean) board starts the **`Light-Sensor-Setup`** access point (300 s timeout, then reboot).
-   - **ESP8266:** the initial AP password is `adminadmin`; the portal requires the owner to set their own (8+ characters). A factory reset restores `adminadmin`. The bot never receives or changes this password.
-   - **ESP32:** the AP password is the one pushed by the bot, otherwise the `PORTAL_PASSWORD` repository secret baked in by CI (`secrets.h` for local builds).
+   - **ESP32 and ESP8266:** there is no shared or default password. Each board draws its own random password on first use and prints it to the serial console (`[PORTAL] Wi-Fi 'Light-Sensor-Setup' password: ...`) every time the portal starts, so keep the serial console open while setting up. ESP8266 lets the owner change it in the portal; ESP32 accepts a new one only from the bot. A factory reset generates a new password.
 2. Connect from a phone; if the page does not open, go to `http://192.168.4.1`.
 3. **Configure WiFi** → a **2.4 GHz** network → password.
 4. Fill in the fields:
@@ -245,7 +244,9 @@ A shorted `D4` at boot also opens the portal. Do not hold `BOOT` while applying 
 
 - **Heartbeat:** ESP32 reports every 90 s, ESP8266 every 10 s (keeps it inside the bot's 30 s staleness limit). On a network error ESP32 retries after 15 s, ESP8266 after 5 s; pairing requests and `401/403/429` responses back off for 90 s.
 - **TLS:** requests to Render (bot) and Telegram verify pinned root certificates (`tls_roots.h`). ESP8266 takes time from NTP, falling back to the HTTP `Date` header when NTP is blocked. OTA downloads from GitHub are not pinned; they are protected by the image signature instead.
-- **Signed OTA:** each `firmware.bin` has a `firmware.bin.sig`; the board checks it with `ota_pubkey.h` before applying an update. CI refuses to publish without the `OTA_SIGNING_KEY` secret, and ESP32 CI refuses to publish without `PORTAL_PASSWORD`.
+- **Signed OTA:** each `firmware.bin` has a `firmware.bin.sig`; the board checks it with `ota_pubkey.h` before applying an update. CI refuses to publish without the `OTA_SIGNING_KEY` secret.
+- **OTA threat model:** GitHub is reached without certificate pinning (`setInsecure()`), so authenticity rests only on the RSA-2048 signature over `<version>\n<firmware>`. The signature is verified over the whole image before it is activated (ESP32 before `Update.end(true)`, ESP8266 the same; a bad image is discarded). The version is part of the signed message and must be newer than the running `FW_VERSION`, so replaying an older signed image is refused. What is not covered: a man-in-the-middle can still block updates, and there is a single public key without revocation, so a leaked signing key cannot be withdrawn from boards already in the field.
+- **OTA key rotation (manual procedure):** 1) create a new pair with `tools/ota_keys.py setup`; 2) publish a release signed with the OLD key whose `ota_pubkey.h` already contains the NEW public key; 3) wait until the fleet reports that release; 4) move the `OTA_SIGNING_KEY` secret to the new private key; 5) retire the old key. Accepting two public keys at once and reporting failed OTA attempts to the bot are not implemented.
 - **ESP8266 portal hardening:** firmware upload, update and erase routes (`/update`, `/u`, `/erase`) are blocked in the config portal.
 
 ## Diagnostics

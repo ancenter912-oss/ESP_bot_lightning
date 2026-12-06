@@ -19,23 +19,7 @@ jobs:
           fetch-depth: 0
 
       - name: Prepare secrets.h for CI build
-        env:
-          PORTAL_PASSWORD: ${{ secrets.PORTAL_PASSWORD }}
-        run: |
-          SECRETS=esp32/light_sensor_esp32_opto/secrets.h
-          cp "$SECRETS.example" "$SECRETS"
-          if [ -n "$PORTAL_PASSWORD" ]; then
-            if ! printf '%s' "$PORTAL_PASSWORD" | LC_ALL=C grep -Eq '^[A-Za-z0-9._!@#%+=-]{8,63}$'; then
-              echo "ERROR: secret PORTAL_PASSWORD must be 8-63 characters from A-Z a-z 0-9 . _ ! @ # % + = -"
-              exit 1
-            fi
-            printf '\n#define PORTAL_PASSWORD "%s"\n' "$PORTAL_PASSWORD" >> "$SECRETS"
-          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            echo "ERROR: secret PORTAL_PASSWORD is not set; refusing to publish firmware with an open config portal"
-            exit 1
-          else
-            echo "::warning::secret PORTAL_PASSWORD is not set; this build has an open config portal"
-          fi
+        run: cp esp32/light_sensor_esp32_opto/secrets.h.example esp32/light_sensor_esp32_opto/secrets.h
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
