@@ -124,6 +124,7 @@ struct UserConfig {
   char server[96] = "";           // empty = DEFAULT_SERVER
   char village[48] = "";
   char portal_password[64] = "";  // per-board, generated on first use; the owner may replace it
+  char household_code[16] = "";   // cabinet code typed in the setup portal; sent until the server answers
   bool beta = false;              // beta OTA channel
   bool provisioned = false;       // true once the board is paired: the start password stops working
   bool provisioned_known = false; // false on a config written by an older firmware
@@ -913,6 +914,7 @@ bool loadConfig() {
   strlcpy(g_cfg.server, doc["server"] | "", sizeof(g_cfg.server));
   strlcpy(g_cfg.village, doc["village"] | "", sizeof(g_cfg.village));
   strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
+  strlcpy(g_cfg.household_code, doc["household_code"] | "", sizeof(g_cfg.household_code));
   g_cfg.beta = doc["beta"] | false;
   g_cfg.provisioned_known = !doc["provisioned"].isNull();
   g_cfg.provisioned = doc["provisioned"] | false;
@@ -936,6 +938,7 @@ bool saveConfig() {
   doc["server"] = g_cfg.server;
   doc["village"] = g_cfg.village;
   doc["portal_password"] = g_cfg.portal_password;
+  doc["household_code"] = g_cfg.household_code;
   doc["beta"] = g_cfg.beta;
   doc["provisioned"] = g_cfg.provisioned;
 
@@ -1193,6 +1196,20 @@ const char* portalPassword() {
 }
 
 // The bot is the source of truth: every verified village reply carries the board's password, and it replaces the local one.
+// Cabinet code typed by the owner in the setup portal; the server binds the board to the household with it.
+void setHouseCodeFromForm(const char* value) {
+  char buf[sizeof(g_cfg.household_code)];
+  size_t out = 0;
+  for (size_t i = 0; value[i] != '\0' && out + 1 < sizeof(buf); ++i) {
+    unsigned char c = static_cast<unsigned char>(value[i]);
+    if (isalnum(c)) buf[out++] = static_cast<char>(toupper(c));
+  }
+  buf[out] = '\0';
+  if (out == 0) return;
+  strlcpy(g_cfg.household_code, buf, sizeof(g_cfg.household_code));
+  diagLog("CFG", "Household code set in the setup portal");
+}
+
 // Password typed by the owner in the setup portal; empty keeps the current one.
 bool setPortalPasswordFromForm(const char* value) {
   size_t len = strlen(value);
@@ -1351,6 +1368,13 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       63,
       "type='password' minlength='8' autocomplete='new-password'");
   wm.addParameter(&pBoardPw);
+  WiFiManagerParameter pHouseCode(
+      "house_code",
+      "Код дома из кабинета (необязательно)",
+      "",
+      15,
+      "autocapitalize='characters' autocomplete='off'");
+  wm.addParameter(&pHouseCode);
 
   blinkLed(3, 120, 120);
 
@@ -1370,6 +1394,7 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     bool labelOk = applySensorLabel(pLabel.getValue());
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
     bool pwOk = setPortalPasswordFromForm(pBoardPw.getValue());
+    setHouseCodeFromForm(pHouseCode.getValue());
     saveConfig();
     if (labelOk && pwOk) break;
     if (labelOk) {
@@ -1480,6 +1505,7 @@ bool sendToVillageBot(bool online) {
   doc["reset_reason"] = g_bootResetReason;
   const bool sendPwAck = g_portalPwAck;
   if (sendPwAck) doc["portal_pw_ack"] = true;
+  if (g_cfg.household_code[0] != '\0') doc["household_code"] = g_cfg.household_code;
 
   static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
@@ -1526,6 +1552,12 @@ bool sendToVillageBot(bool online) {
         if (pushedPw[0] != '\0') {
           applyPortalPassword(pushedPw);
           g_portalPwAck = true;
+        }
+        const char* houseVerdict = respDoc["household_code"] | "";
+        if (houseVerdict[0] != '\0' && strcmp(houseVerdict, "retry") != 0) {
+          g_cfg.household_code[0] = '\0';
+          saveConfig();
+          diagLog("CFG", "Household code result: %s", houseVerdict);
         }
         if (respDoc["setup_window"] | false) g_setupWindowRequested = true;
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
