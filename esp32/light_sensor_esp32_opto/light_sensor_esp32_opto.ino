@@ -30,7 +30,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.16";
+static const char* FW_VERSION = "2.0.17";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-Opto";
@@ -67,6 +67,7 @@ static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the fla
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 90000;                // 90 sec village heartbeat (6x margin under 600s)
+static const uint32_t PAIRING_POLL_MS = 15000;              // 15 sec between pairing requests while waiting for admin approval
 static const uint32_t RETRY_SEND_MS = 15000;               // 15 sec retry on network error
 static const uint32_t OFF_BURST_INTERVAL_MS = 10000;       // after 220V_OFF: repeat report every 10 sec...
 static const uint32_t OFF_BURST_DURATION_MS = 60000;       // ...for 60 sec, so the bot gets consecutive OFF reports fast
@@ -2551,7 +2552,7 @@ void loop() {
   } else {
     g_villagePendingSend = false;
     now = millis();
-    if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS) {
+    if ((uint32_t)(now - g_lastVillageAttemptMs) >= PAIRING_POLL_MS) {
       g_lastVillageAttemptMs = now;
       if (requestVillagePairing()) {
         g_villagePendingSend = true;
