@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.34";
+static const char* FW_VERSION = "1.0.35";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -1257,29 +1257,9 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       sizeof(g_cfg.sensor_label) - 1,
       "required minlength='3' placeholder='ул. Центральная' autocomplete='off'");
 
-  WiFiManagerParameter pTgToken(
-      "tg_bot_token",
-      "Токен личного бота (опц., «-» удалить)",
-      "",
-      sizeof(g_cfg.tg_bot_token) - 1);
-  WiFiManagerParameter pTgChat(
-      "tg_chat_id",
-      "Ваш Chat ID (опц.)",
-      g_cfg.tg_chat_id,
-      sizeof(g_cfg.tg_chat_id) - 1);
-
-  WiFiManagerParameter pVillageToken(
-      "village_token",
-      "Токен посёлка X-Meter (опц., «-» удалить)",
-      "",
-      sizeof(g_cfg.village_token) - 1);
-
   wm.addParameter(&pHeader);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
-  wm.addParameter(&pTgToken);
-  wm.addParameter(&pTgChat);
-  wm.addParameter(&pVillageToken);
 
   blinkLed(3, 120, 120);
 
@@ -1298,9 +1278,6 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
 
     bool labelOk = applySensorLabel(pLabel.getValue());
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
-    applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
-    strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
-    applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
     saveConfig();
     if (labelOk) break;
 
