@@ -221,12 +221,8 @@ If the `DOIT ESP32 DEVKIT V1` board menu has no Partition Scheme option, choose 
    - A factory reset returns the board to the `lightsetup1` state.
 2. Connect from a phone; if the page does not open, go to `http://192.168.4.1`.
 3. **Configure WiFi** → a **2.4 GHz** network → password.
-4. Fill in the fields:
+4. Fill in the field:
    - **street (required)**, without a house number: the firmware strips a trailing house or flat number, so the admin sees only the street. The field is shown again, prefilled, every time the portal is reopened;
-   - personal bot token and Chat ID (optional);
-   - village token `X-Meter-Token` (optional).
-
-   An empty token field means "keep", a `-` clears the value.
 5. **Save**.
 
 Without a village token the sensor requests pairing (`/api/sensor/pair`) every 90 s and receives a token once an admin approves it in `@KorotychLightbot`.

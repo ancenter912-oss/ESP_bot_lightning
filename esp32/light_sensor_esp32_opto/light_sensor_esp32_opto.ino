@@ -1403,38 +1403,10 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       sizeof(g_cfg.sensor_label) - 1,
       "required minlength='3' placeholder='ул. Центральная' autocomplete='off'");
 
-  WiFiManagerParameter pSec2(
-      "<div class='sec-title'>2. Личный Telegram-бот (по желанию)</div>"
-      "<div class='hint'>Оставьте пустым, если личные уведомления не нужны.</div>");
-  WiFiManagerParameter pTgToken(
-      "tg_bot_token",
-      "Токен личного бота (пусто = не менять, «-» = удалить)",
-      "",
-      sizeof(g_cfg.tg_bot_token) - 1);
-  WiFiManagerParameter pTgChat(
-      "tg_chat_id",
-      "Ваш Chat ID (например: 123456789)",
-      g_cfg.tg_chat_id,
-      sizeof(g_cfg.tg_chat_id) - 1);
-
-  WiFiManagerParameter pSec3(
-      "<div class='sec-title'>3. Общий бот посёлка (по желанию)</div>"
-      "<div class='hint'>Токен X-Meter-Token (хранится только в плате, не в прошивке).</div>");
-  WiFiManagerParameter pVillageToken(
-      "village_token",
-      "Токен посёлка (пусто = не менять, «-» = удалить)",
-      "",
-      sizeof(g_cfg.village_token) - 1);
-
   wm.addParameter(&pHeader);
   wm.addParameter(&pSec1);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
-  wm.addParameter(&pSec2);
-  wm.addParameter(&pTgToken);
-  wm.addParameter(&pTgChat);
-  wm.addParameter(&pSec3);
-  wm.addParameter(&pVillageToken);
 
   blinkLed(3, 120, 120);
 
@@ -1453,9 +1425,6 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
 
     bool labelOk = applySensorLabel(pLabel.getValue());
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
-    applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
-    strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
-    applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
     saveConfig();
     if (labelOk) break;
 
