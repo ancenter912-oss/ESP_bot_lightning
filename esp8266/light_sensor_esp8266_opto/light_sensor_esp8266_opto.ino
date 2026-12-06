@@ -100,7 +100,6 @@ static const size_t DIAG_LOG_MAX_BYTES = 24576;            // 24 KB x 2 rotating
 static const char* AP_NAME = "Light-Sensor-Setup";
 static const uint8_t LABEL_MIN_LEN = 3;                     // shortest accepted street name (bytes)
 static const uint8_t LABEL_MAX_STRIP_TOKENS = 4;           // trailing house/flat tokens removed from the street
-static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // the owner must replace it on first setup
 
 // ============================================================================
 // Dark Mobile Captive Portal CSS (Russian UI)
@@ -120,7 +119,7 @@ struct UserConfig {
   char sensor_secret[40] = "";
   char server[96] = "";           // empty = DEFAULT_SERVER
   char village[48] = "";
-  char portal_password[64] = "";  // set by the owner, empty = DEFAULT_PORTAL_PASSWORD
+  char portal_password[64] = "";  // per-board, generated on first use; the owner may replace it
   bool beta = false;              // beta OTA channel
 };
 
@@ -1057,9 +1056,37 @@ bool applySensorLabel(const char* value) {
   return true;
 }
 
+static const char PORTAL_PASSWORD_ALPHABET[] = "abcdefghjkmnpqrstuvwxyz23456789";  // no look-alike characters
+static const size_t PORTAL_PASSWORD_LEN = 12;
+
+bool isWeakPortalPassword(const char* value) {
+  static const char* const kWeak[] = {"adminadmin", "password", "12345678", "123456789", "qwertyui", "00000000"};
+  for (const char* weak : kWeak) {
+    if (strcasecmp(value, weak) == 0) return true;
+  }
+  size_t len = strlen(value);
+  for (size_t i = 1; i < len; i++) {
+    if (value[i] != value[0]) return false;
+  }
+  return true;
+}
+
+// The setup access point never uses a password that ships inside the firmware: every board draws its own on first use.
+void ensurePortalPassword() {
+  size_t len = strlen(g_cfg.portal_password);
+  if (len >= 8 && !isWeakPortalPassword(g_cfg.portal_password)) return;
+  const size_t alphabetLen = sizeof(PORTAL_PASSWORD_ALPHABET) - 1;
+  for (size_t i = 0; i < PORTAL_PASSWORD_LEN; i++) {
+    g_cfg.portal_password[i] = PORTAL_PASSWORD_ALPHABET[ESP.random() % alphabetLen];
+  }
+  g_cfg.portal_password[PORTAL_PASSWORD_LEN] = '\0';
+  saveConfig();
+  diagLog("CFG", "Generated a per-board setup Wi-Fi password");
+}
+
 bool isValidOwnPortalPassword(const char* value) {
   size_t len = strlen(value);
-  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, DEFAULT_PORTAL_PASSWORD) == 0) return false;
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || isWeakPortalPassword(value)) return false;
   for (size_t i = 0; i < len; i++) {
     if (value[i] < 0x20 || value[i] > 0x7E) return false;
   }
@@ -1071,7 +1098,8 @@ bool hasOwnPortalPassword() {
 }
 
 const char* portalPassword() {
-  return hasOwnPortalPassword() ? g_cfg.portal_password : DEFAULT_PORTAL_PASSWORD;
+  ensurePortalPassword();
+  return g_cfg.portal_password;
 }
 
 void runConfigPortal(bool forcePortal) {
@@ -1174,6 +1202,7 @@ void runConfigPortal(bool forcePortal) {
       "",
       sizeof(g_cfg.village_token) - 1);
 
+  ensurePortalPassword();
   const char* pwAttrs = hasOwnPortalPassword()
       ? "type='password' autocomplete='new-password' minlength='8'"
       : "type='password' autocomplete='new-password' minlength='8' required";
@@ -1202,7 +1231,7 @@ void runConfigPortal(bool forcePortal) {
   bool connected = false;
   while (true) {
     g_shouldSaveConfig = false;
-    diagLog("WIFI", "Config portal password: %s", hasOwnPortalPassword() ? "custom" : "default");
+    Serial.printf("[PORTAL] Wi-Fi '%s' password: %s\n", AP_NAME, portalPassword());
     if (forcePortal) {
       diagLog("WIFI", "Starting forced config portal");
       connected = wm.startConfigPortal(AP_NAME, portalPassword());

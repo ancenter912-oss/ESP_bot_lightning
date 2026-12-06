@@ -74,7 +74,7 @@ Requires Python 3.11+ and the `esptool`, `pyserial`, `cryptography` packages.
 ## After flashing
 
 1. A new board opens the `Light-Sensor-Setup` Wi-Fi network. Connect from a phone, choose your home Wi-Fi, enter its password and the street (required, without a house number).
-2. Leave the token fields empty: an empty field means "keep", a `-` clears the value. ESP8266: the initial access point password is `adminadmin`, and the portal requires you to set your own (8+ characters). ESP32 uses the password pushed by the bot, otherwise `PORTAL_PASSWORD` from the repository secret or `secrets.h`.
+2. Leave the token fields empty: an empty field means "keep", a `-` clears the value. The setup access point password is unique per board and is printed to the serial console as `[PORTAL] Wi-Fi 'Light-Sensor-Setup' password: ...`; there is no default password.
 3. The sensor requests a connection to the shared bot by itself. The admin receives "New sensor requests connection" and has to press "Approve".
 4. Check: in the bot open Admin → Sensors; the sensor must be online. Without soldering you can short `D5` and `G` (ESP8266) or `D13` and `GND` (ESP32): the bot shows "power on".
 5. From then on the firmware updates itself over the air (OTA, signed images).
@@ -91,7 +91,7 @@ If the sensor does not come online after a clean flash, it has a new personal ke
 
 After a factory reset the sensor reaches the bot with a new key: the admin has to press "Accept new key". After the shared token changes, the bot sends "Sensor asks to re-issue the shared token".
 
-The ESP8266 portal password is set by the owner; the bot neither receives nor changes it. A forgotten password can only be recovered with a factory reset (back to `adminadmin`).
+The portal password is generated per board. A forgotten password is shown again on the serial console whenever the portal starts, or replaced by a factory reset.
 
 ## Update channels
 

@@ -72,7 +72,6 @@ static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP befor
 static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
 static const char* NTP_SERVER_SECONDARY = "time.google.com";
 static const char* TIME_FALLBACK_URL = "http://connectivitycheck.gstatic.com/generate_204";  // when NTP is blocked
-static const char* DEFAULT_PORTAL_PASSWORD = "adminadmin";  // used while no own password is set; never leave the AP open
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 32000;         // Software WDT heap floor
@@ -208,7 +207,7 @@ struct UserConfig {
   char sensor_secret[40] = "";
   char server[96] = "";           // empty = DEFAULT_SERVER
   char village[48] = "";
-  char portal_password[64] = "";  // pushed by the bot, empty = built-in default
+  char portal_password[64] = "";  // per-board, generated on first use; the bot may replace it
   bool beta = false;              // beta OTA channel
 };
 
@@ -1074,9 +1073,37 @@ void handleProvisionCommand(const char* cmd) {
   }
 }
 
+static const char PORTAL_PASSWORD_ALPHABET[] = "abcdefghjkmnpqrstuvwxyz23456789";  // no look-alike characters
+static const size_t PORTAL_PASSWORD_LEN = 12;
+
+bool isWeakPortalPassword(const char* value) {
+  static const char* const kWeak[] = {"adminadmin", "password", "12345678", "123456789", "qwertyui", "00000000"};
+  for (const char* weak : kWeak) {
+    if (strcasecmp(value, weak) == 0) return true;
+  }
+  size_t len = strlen(value);
+  for (size_t i = 1; i < len; i++) {
+    if (value[i] != value[0]) return false;
+  }
+  return true;
+}
+
+// The setup access point never uses a password that ships inside the firmware: every board draws its own on first use.
+void ensurePortalPassword() {
+  size_t len = strlen(g_cfg.portal_password);
+  if (len >= 8 && !isWeakPortalPassword(g_cfg.portal_password)) return;
+  const size_t alphabetLen = sizeof(PORTAL_PASSWORD_ALPHABET) - 1;
+  for (size_t i = 0; i < PORTAL_PASSWORD_LEN; i++) {
+    g_cfg.portal_password[i] = PORTAL_PASSWORD_ALPHABET[esp_random() % alphabetLen];
+  }
+  g_cfg.portal_password[PORTAL_PASSWORD_LEN] = '\0';
+  saveConfig();
+  diagLog("CFG", "Generated a per-board setup Wi-Fi password");
+}
+
 void applyPortalPassword(const char* value) {
   size_t len = strlen(value);
-  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0) return;
+  if (len < 8 || len >= sizeof(g_cfg.portal_password) || strcmp(value, g_cfg.portal_password) == 0 || isWeakPortalPassword(value)) return;
   strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
   saveConfig();
   diagLog("CFG", "Portal password updated by the bot");
@@ -1206,11 +1233,8 @@ bool applySensorLabel(const char* value) {
 }
 
 const char* portalPassword() {
-  if (strlen(g_cfg.portal_password) >= 8) return g_cfg.portal_password;
-#ifdef PORTAL_PASSWORD
-  if (strlen(PORTAL_PASSWORD) >= 8) return PORTAL_PASSWORD;
-#endif
-  return DEFAULT_PORTAL_PASSWORD;
+  ensurePortalPassword();
+  return g_cfg.portal_password;
 }
 
 void runConfigPortal(bool forcePortal) {
@@ -1335,6 +1359,7 @@ void runConfigPortal(bool forcePortal) {
   bool connected = false;
   while (true) {
     g_shouldSaveConfig = false;
+    Serial.printf("[PORTAL] Wi-Fi '%s' password: %s\n", AP_NAME, portalPassword());
     if (forcePortal) {
       diagLog("WIFI", "Starting forced config portal");
       connected = wm.startConfigPortal(AP_NAME, portalPassword());
