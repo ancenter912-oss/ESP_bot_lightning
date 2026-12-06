@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.32";
+static const char* FW_VERSION = "1.0.33";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -650,7 +650,14 @@ bool requireDiagAuth() {
   return false;
 }
 
+// The LAN status page reveals the sensor id and counters, so only the bearer holder gets it.
 void handleHttpStatus() {
+  if (!diagRequestAuthorized()) {
+    char brief[48];
+    snprintf(brief, sizeof(brief), "ok fw=v%s\n", FW_VERSION);
+    g_diagServer.send(200, "text/plain; charset=utf-8", brief);
+    return;
+  }
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
   g_diagServer.send(200, "text/plain; charset=utf-8", summary);
