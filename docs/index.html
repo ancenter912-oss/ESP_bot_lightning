@@ -230,7 +230,7 @@
           "<b>Choose the flashing mode.</b> A new or unknown board: leave \"Keep settings\" unchecked, the flash will be erased. A board already working on your network: check \"Keep Wi-Fi and Telegram settings\" so Wi-Fi and the sensor's personal key stay.",
           "<b>Connect the board and press Flash.</b> The board appears in the port list. Press \"Flash all USB boards\" or select one and press \"Flash selected\". ESP32: if it is stuck at Connecting, hold the BOOT button and release it once writing starts.",
           "<b>Wait until it finishes.</b> Do not unplug the cable until the status shows done and the firmware version appears in the log. It usually takes less than a minute.",
-          "<b>First run: board Wi-Fi.</b> A new board opens the Light-Sensor-Setup access point. Connect to it from a phone (the password is unique per board and is printed to the serial console as "[PORTAL] Wi-Fi ... password"), choose your home Wi-Fi and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value.",
+          "<b>First run: board Wi-Fi.</b> A new board opens the Light-Sensor-Setup access point for 10 minutes after every power-up (Wi-Fi password: <b>lightsetup1</b>). Connect to it from a phone, choose your home Wi-Fi and a location name (for example, a street). Leave the token fields empty: an empty field means \"keep\", a \"-\" clears the value. If the 10 minutes pass, unplug and plug the board again.",
           "<b>Connecting to the bot.</b> The sensor requests a connection to the shared bot by itself. The admin receives \"New sensor requests connection\" and has to press \"Approve\".",
           "<b>If the sensor does not come online.</b> After a clean flash the sensor has a new personal key. If the bot does not accept it, open Admin, Sensors in the bot and press the 🔑 button next to that sensor (reset personal key), then reboot the board.",
           "<b>Check that it works.</b> In the bot: Admin, Sensors. The sensor must be online. No-solder check: on ESP8266 short D5 and G, on ESP32 short D13 and GND; the bot shows \"power on\".",
@@ -239,7 +239,7 @@
         afterTitle: "After flashing",
         after: [
           "For a <b>new board</b> keep the Erase device option checked: the firmware then opens the <code>Light-Sensor-Setup</code> access point by itself.",
-          "Connect a phone to the <code>Light-Sensor-Setup</code> Wi-Fi (the password is unique per board and is printed to the serial console as <code>[PORTAL] Wi-Fi ... password</code>), choose your home Wi-Fi and a location name (for example, a street).",
+          "Connect a phone to the <code>Light-Sensor-Setup</code> Wi-Fi (password <code>lightsetup1</code>, open for 10 minutes after power-up), choose your home Wi-Fi and a location name (for example, a street).",
           "The sensor requests a connection to the shared bot <code>@KorotychLightbot</code> by itself, and the admin receives a notification with an approve button. From then on the firmware updates over the air (OTA) automatically."
         ]
       },
@@ -269,7 +269,7 @@
           "<b>Виберіть режим прошивки.</b> Нова або «чужа» плата: залиште галочку «Зберегти налаштування» вимкненою, пам'ять буде очищено. Плата вже працює в мережі: увімкніть «Зберегти налаштування Wi-Fi і Telegram», тоді Wi-Fi і особистий ключ датчика залишаться.",
           "<b>Підключіть плату і натисніть «Прошити».</b> Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або виділіть потрібну і натисніть «Прошити виділені». ESP32: якщо зависло на Connecting, затисніть кнопку BOOT і відпустіть після початку запису.",
           "<b>Дочекайтеся завершення.</b> Не від'єднуйте кабель, поки статус не стане «готово» і в журналі не з'явиться версія прошивки. Зазвичай це менше хвилини.",
-          "<b>Перший запуск: Wi-Fi плати.</b> Нова плата відкриє точку доступу Light-Sensor-Setup. Підключіться до неї з телефона (пароль унікальний для кожної плати й виводиться в серійну консоль як "[PORTAL] Wi-Fi ... password"), виберіть домашній Wi-Fi і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення.",
+          "<b>Перший запуск: Wi-Fi плати.</b> Нова плата відкриє точку доступу Light-Sensor-Setup на 10 хвилин після кожного вмикання (пароль Wi-Fi: <b>lightsetup1</b>). Підключіться до неї з телефона, виберіть домашній Wi-Fi і назву точки (наприклад, вулицю). Поля токенів залиште порожніми: порожнє поле означає «не змінювати», символ «-» видаляє значення. Якщо 10 хвилин минуло, вимкніть і ввімкніть плату знову.",
           "<b>Підключення до бота.</b> Датчик сам запросить підключення до спільного бота. Адміністратор отримає повідомлення «Новий датчик просить підключення» і має натиснути «Схвалити».",
           "<b>Якщо датчик не з'явився онлайн.</b> Після чистої прошивки у датчика новий особистий ключ. Якщо бот його не приймає, у боті відкрийте Адмінка, Датчики і натисніть кнопку 🔑 біля цього датчика (скидання особистого ключа), потім перезавантажте плату.",
           "<b>Перевірте роботу.</b> У боті: Адмінка, Датчики. Датчик має бути онлайн. Перевірка без паяння: на ESP8266 замкніть D5 і G, на ESP32 замкніть D13 і GND, у боті з'явиться «світло є».",
@@ -278,7 +278,7 @@
         afterTitle: "Що робити після прошивки",
         after: [
           "Для <b>нової плати</b> залиште галочку очищення пам'яті (Erase device): прошивка сама відкриє точку доступу <code>Light-Sensor-Setup</code>.",
-          "Підключіться до Wi-Fi <code>Light-Sensor-Setup</code> з телефона (пароль унікальний для кожної плати й виводиться в серійну консоль як <code>[PORTAL] Wi-Fi ... password</code>), виберіть домашній Wi-Fi і назву точки (наприклад, <code>Миру</code>).",
+          "Підключіться до Wi-Fi <code>Light-Sensor-Setup</code> з телефона (пароль <code>lightsetup1</code>, мережа відкрита 10 хвилин після вмикання), виберіть домашній Wi-Fi і назву точки (наприклад, <code>Миру</code>).",
           "Датчик сам запросить підключення до спільного бота <code>@KorotychLightbot</code>, адміністратору прийде сповіщення з кнопкою схвалення. Далі прошивка оновлюється по повітрю (OTA) автоматично."
         ]
       }

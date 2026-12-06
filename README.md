@@ -214,8 +214,11 @@ If the `DOIT ESP32 DEVKIT V1` board menu has no Partition Scheme option, choose 
 
 ## First setup: captive portal
 
-1. A new (clean) board starts the **`Light-Sensor-Setup`** access point (300 s timeout, then reboot).
-   - **ESP32 and ESP8266:** there is no shared or default password. Each board draws its own random password on first use and prints it to the serial console (`[PORTAL] Wi-Fi 'Light-Sensor-Setup' password: ...`) every time the portal starts, so keep the serial console open while setting up. ESP8266 lets the owner change it in the portal; ESP32 accepts a new one only from the bot. A factory reset generates a new password.
+1. A new (clean) board starts the **`Light-Sensor-Setup`** access point for **10 minutes** after every power-up, until it is paired with the bot. Wi-Fi password of that access point: **`lightsetup1`** (the same for all new boards).
+   - After 10 minutes the access point closes. Unplug and plug the board again to reopen it.
+   - Once the board is paired (the admin pressed Approve), `lightsetup1` stops working. The board then uses its own password, which the owner sees in the bot (sensor card, show portal password) and can reset there; the new password reaches the board on its next contact with the bot.
+   - To open the setup access point on a paired board: press "open setup window" in the sensor card (10 minutes), or hold the board button for 5 s. A paired board that has had no Wi-Fi for about 15 minutes (for example after a router change) opens the window once by itself, with the board password.
+   - A factory reset returns the board to the `lightsetup1` state.
 2. Connect from a phone; if the page does not open, go to `http://192.168.4.1`.
 3. **Configure WiFi** → a **2.4 GHz** network → password.
 4. Fill in the fields:
