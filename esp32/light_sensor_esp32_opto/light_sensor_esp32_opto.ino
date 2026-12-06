@@ -222,6 +222,7 @@ char g_sensorId[16] = "";
 char g_villageUrl[128] = "";
 char g_villageLogUrl[128] = "";
 char g_villagePairUrl[128] = "";
+char g_villageClaimUrl[128] = "";
 char g_otaVersionUrl[160] = "";
 char g_otaBinUrl[160] = "";
 uint8_t g_resetStage = 0;
@@ -792,6 +793,76 @@ void handleHttpClearLogs() {
   g_diagServer.send(200, "text/plain; charset=utf-8", "OK: diagnostic logs cleared\n");
 }
 
+// Claim code for binding the board to a household in the cabinet. Shown on /claim behind the portal password.
+static const uint32_t CLAIM_CACHE_MS = 600000;
+char g_claimCode[16] = "";
+uint32_t g_claimFetchedMs = 0;
+
+// Returns the HTTP code, or a negative value when the request could not be made.
+int fetchClaimCode() {
+  if (WiFi.status() != WL_CONNECTED || g_cfg.village_token[0] == '\0' || g_cfg.sensor_secret[0] == '\0') return -1;
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return -2;
+
+  prepareTlsClient(RENDER_ROOTS_PEM);
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+  if (!http.begin(g_tlsClient, g_villageClaimUrl)) {
+    releaseTlsClient();
+    return -3;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Meter-Token", activeVillageToken());
+  http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
+
+  JsonDocument doc;
+  doc["sensor_id"] = g_sensorId;
+  char body[96];
+  size_t len = serializeJson(doc, body, sizeof(body));
+  int code = http.POST(reinterpret_cast<uint8_t*>(body), len);
+  if (code == HTTP_CODE_OK) {
+    JsonDocument respDoc;
+    if (!deserializeJson(respDoc, http.getString())) {
+      const char* c = respDoc["code"] | "";
+      if (c[0] != '\0' && strlen(c) < sizeof(g_claimCode)) {
+        strlcpy(g_claimCode, c, sizeof(g_claimCode));
+        g_claimFetchedMs = millis();
+        if (g_claimFetchedMs == 0) g_claimFetchedMs = 1;
+      }
+    }
+  }
+  diagLog("CLAIM", "HTTP %d", code);
+  http.end();
+  releaseTlsClient();
+  return code;
+}
+
+void handleHttpClaim() {
+  if (!g_diagServer.authenticate("board", portalPassword())) {
+    g_diagServer.requestAuthentication(BASIC_AUTH, "board");
+    return;
+  }
+  g_diagServer.sendHeader("Cache-Control", "no-store");
+  const bool cached = g_claimCode[0] != '\0' && g_claimFetchedMs != 0 &&
+                      (uint32_t)(millis() - g_claimFetchedMs) < CLAIM_CACHE_MS;
+  int code = 200;
+  if (!cached) {
+    g_claimCode[0] = '\0';
+    code = fetchClaimCode();
+  }
+  char out[320];
+  if (g_claimCode[0] != '\0') {
+    snprintf(out, sizeof(out), "ID датчика: %s\nКод привязки: %s\nКод действует 15 минут. Введите их в кабинете: Мой дом, Датчик.\n",
+             g_sensorId, g_claimCode);
+    g_diagServer.send(200, "text/plain; charset=utf-8", out);
+  } else if (code == 409) {
+    g_diagServer.send(200, "text/plain; charset=utf-8", "Датчик уже привязан к дому или ещё не известен серверу.\n");
+  } else {
+    snprintf(out, sizeof(out), "Код сейчас недоступен (ошибка %d). Датчик должен быть подключён к серверу. Повторите позже.\n", code);
+    g_diagServer.send(503, "text/plain; charset=utf-8", out);
+  }
+}
+
 void startDiagServer() {
   if (g_diagServerRunning) return;
   static bool routesRegistered = false;
@@ -800,6 +871,7 @@ void startDiagServer() {
     g_diagServer.on("/status", HTTP_GET, handleHttpStatus);
     g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
     g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
+    g_diagServer.on("/claim", HTTP_GET, handleHttpClaim);
     routesRegistered = true;
   }
   static const char* kDiagHeaders[] = {"Authorization"};
@@ -1040,6 +1112,7 @@ void applyEndpoints() {
   snprintf(g_villageUrl, sizeof(g_villageUrl), "%s/api/meter", server);
   snprintf(g_villageLogUrl, sizeof(g_villageLogUrl), "%s/api/sensor-log", server);
   snprintf(g_villagePairUrl, sizeof(g_villagePairUrl), "%s/api/sensor/pair", server);
+  snprintf(g_villageClaimUrl, sizeof(g_villageClaimUrl), "%s/api/sensor/claim-code", server);
   buildOtaUrl(g_otaVersionUrl, sizeof(g_otaVersionUrl), OTA_VERSION_URL);
   buildOtaUrl(g_otaBinUrl, sizeof(g_otaBinUrl), OTA_BIN_URL);
 }
