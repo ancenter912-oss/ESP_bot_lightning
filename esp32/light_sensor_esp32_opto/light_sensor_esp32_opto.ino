@@ -800,7 +800,7 @@ uint32_t g_claimFetchedMs = 0;
 
 // Returns the HTTP code, or a negative value when the request could not be made.
 int fetchClaimCode() {
-  if (WiFi.status() != WL_CONNECTED || g_cfg.village_token[0] == ' ' || g_cfg.sensor_secret[0] == ' ') return -1;
+  if (WiFi.status() != WL_CONNECTED || g_cfg.village_token[0] == '\0' || g_cfg.sensor_secret[0] == '\0') return -1;
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return -2;
 
   prepareTlsClient(RENDER_ROOTS_PEM);
@@ -824,7 +824,7 @@ int fetchClaimCode() {
     JsonDocument respDoc;
     if (!deserializeJson(respDoc, http.getString())) {
       const char* c = respDoc["code"] | "";
-      if (c[0] != ' ' && strlen(c) < sizeof(g_claimCode)) {
+      if (c[0] != '\0' && strlen(c) < sizeof(g_claimCode)) {
         strlcpy(g_claimCode, c, sizeof(g_claimCode));
         g_claimFetchedMs = millis();
         if (g_claimFetchedMs == 0) g_claimFetchedMs = 1;
@@ -843,27 +843,22 @@ void handleHttpClaim() {
     return;
   }
   g_diagServer.sendHeader("Cache-Control", "no-store");
-  const bool cached = g_claimCode[0] != ' ' && g_claimFetchedMs != 0 &&
+  const bool cached = g_claimCode[0] != '\0' && g_claimFetchedMs != 0 &&
                       (uint32_t)(millis() - g_claimFetchedMs) < CLAIM_CACHE_MS;
   int code = 200;
   if (!cached) {
-    g_claimCode[0] = ' ';
+    g_claimCode[0] = '\0';
     code = fetchClaimCode();
   }
-  char out[192];
-  if (g_claimCode[0] != ' ') {
-    snprintf(out, sizeof(out), "ID датчика: %s
-Код привязки: %s
-Код действует 15 минут. Введите их в кабинете: Мой дом, Датчик.
-",
+  char out[320];
+  if (g_claimCode[0] != '\0') {
+    snprintf(out, sizeof(out), "ID датчика: %s\nКод привязки: %s\nКод действует 15 минут. Введите их в кабинете: Мой дом, Датчик.\n",
              g_sensorId, g_claimCode);
     g_diagServer.send(200, "text/plain; charset=utf-8", out);
   } else if (code == 409) {
-    g_diagServer.send(200, "text/plain; charset=utf-8", "Датчик уже привязан к дому или ещё не известен серверу.
-");
+    g_diagServer.send(200, "text/plain; charset=utf-8", "Датчик уже привязан к дому или ещё не известен серверу.\n");
   } else {
-    snprintf(out, sizeof(out), "Код сейчас недоступен (ошибка %d). Датчик должен быть подключён к серверу. Повторите позже.
-", code);
+    snprintf(out, sizeof(out), "Код сейчас недоступен (ошибка %d). Датчик должен быть подключён к серверу. Повторите позже.\n", code);
     g_diagServer.send(503, "text/plain; charset=utf-8", out);
   }
 }
