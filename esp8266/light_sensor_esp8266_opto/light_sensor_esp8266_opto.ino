@@ -48,6 +48,13 @@ static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
+static const uint32_t SETUP_WINDOW_MS = 600000UL;          // 10 min setup window (first power-up, bot request, offline fallback)
+static const uint8_t SETUP_FALLBACK_OFFLINE_RESTARTS = 3;  // consecutive offline watchdog restarts (~5 min each) before a paired board opens the window
+static const uint32_t OFFLINE_RESTART_MAGIC = 0x0FF11E5A;  // validates the RTC counter after a cold power-up
+#ifndef PORTAL_START_PASSWORD
+#define PORTAL_START_PASSWORD "lightsetup1"                // shared, public: only opens the setup AP of a board that is not paired yet
+#endif
+static const uint32_t OFFLINE_RTC_SLOT = 65;                 // RTC user memory words 65-66: validity magic and restart count
 static const uint32_t FACTORY_HOLD_MS = 15000;             // 15 sec hold and release -> factory reset
 static const uint32_t STUCK_HOLD_MS = 30000;               // longer than this is a stuck contact, not a person
 static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the flasher to send SERVER/VILLAGE/CHANNEL
@@ -121,6 +128,8 @@ struct UserConfig {
   char village[48] = "";
   char portal_password[64] = "";  // per-board, generated on first use; the owner may replace it
   bool beta = false;              // beta OTA channel
+  bool provisioned = false;       // true once the board is paired: the start password stops working
+  bool provisioned_known = false; // false on a config written by an older firmware
 };
 
 UserConfig g_cfg;
@@ -132,6 +141,7 @@ char g_otaVersionUrl[160] = "";
 char g_otaBinUrl[160] = "";
 uint8_t g_resetStage = 0;
 bool g_shouldSaveConfig = false;
+bool g_setupWindowRequested = false;
 bool g_fsMounted = false;
 
 // Single reusable BearSSL client & lightweight diagnostic HTTP server
@@ -831,6 +841,8 @@ bool loadConfig() {
   strlcpy(g_cfg.village, doc["village"] | "", sizeof(g_cfg.village));
   strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
   g_cfg.beta = doc["beta"] | false;
+  g_cfg.provisioned_known = !doc["provisioned"].isNull();
+  g_cfg.provisioned = doc["provisioned"] | false;
 
   Serial.printf("[FS] Loaded config: label='%s', tg=%s, village=%s\n",
                 g_cfg.sensor_label,
@@ -852,6 +864,7 @@ bool saveConfig() {
   doc["village"] = g_cfg.village;
   doc["portal_password"] = g_cfg.portal_password;
   doc["beta"] = g_cfg.beta;
+  doc["provisioned"] = g_cfg.provisioned;
 
   static const char* CONFIG_TMP_PATH = "/config.tmp";
   File file = LittleFS.open(CONFIG_TMP_PATH, "w");
@@ -1071,6 +1084,7 @@ bool isWeakPortalPassword(const char* value) {
   for (const char* weak : kWeak) {
     if (strcasecmp(value, weak) == 0) return true;
   }
+  if (strcmp(value, PORTAL_START_PASSWORD) == 0) return true;
   size_t len = strlen(value);
   for (size_t i = 1; i < len; i++) {
     if (value[i] != value[0]) return false;
@@ -1100,16 +1114,62 @@ bool isValidOwnPortalPassword(const char* value) {
   return true;
 }
 
-bool hasOwnPortalPassword() {
-  return isValidOwnPortalPassword(g_cfg.portal_password);
-}
-
 const char* portalPassword() {
   ensurePortalPassword();
   return g_cfg.portal_password;
 }
 
-void runConfigPortal(bool forcePortal) {
+// The bot is the source of truth: every verified village reply carries the board's password, and it replaces the local one.
+void applyPortalPassword(const char* value) {
+  if (strcmp(value, g_cfg.portal_password) == 0 || !isValidOwnPortalPassword(value)) return;
+  strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
+  saveConfig();
+  diagLog("CFG", "Portal password updated by the bot");
+}
+
+uint32_t offlineRestartCount() {
+  uint32_t words[2] = {0, 0};
+  ESP.rtcUserMemoryRead(OFFLINE_RTC_SLOT, words, sizeof(words));
+  return words[0] == OFFLINE_RESTART_MAGIC ? words[1] : 0;
+}
+
+void setOfflineRestartCount(uint32_t n) {
+  uint32_t words[2] = {OFFLINE_RESTART_MAGIC, n};
+  ESP.rtcUserMemoryWrite(OFFLINE_RTC_SLOT, words, sizeof(words));
+}
+
+bool consumeOfflineFallback() {
+  if (offlineRestartCount() < SETUP_FALLBACK_OFFLINE_RESTARTS) return false;
+  setOfflineRestartCount(0);
+  return true;
+}
+
+// First boot of this firmware on a board that was already set up keeps it provisioned: no start window, no start password.
+void loadProvisionedFlag() {
+  if (g_cfg.provisioned_known) return;
+  g_cfg.provisioned = WiFi.SSID().length() > 0 || g_cfg.village_token[0] != '\0';
+  g_cfg.provisioned_known = true;
+  saveConfig();
+  diagLog("CFG", "Provisioned flag initialised: %d", g_cfg.provisioned ? 1 : 0);
+}
+
+void markProvisioned() {
+  if (g_cfg.provisioned) return;
+  g_cfg.provisioned = true;
+  g_cfg.provisioned_known = true;
+  saveConfig();
+  diagLog("CFG", "Board paired: the start password is no longer accepted");
+}
+
+const char* portalApPassword() {
+  return g_cfg.provisioned ? portalPassword() : PORTAL_START_PASSWORD;
+}
+
+uint32_t defaultPortalTimeoutSec() {
+  return g_cfg.provisioned ? PORTAL_TIMEOUT_SEC : SETUP_WINDOW_MS / 1000UL;
+}
+
+void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
   stopDiagServer();
   releaseTlsClient();
 
@@ -1131,6 +1191,11 @@ void runConfigPortal(bool forcePortal) {
       }
       delay(100);
       yield();
+    }
+    if (!forcePortal && WiFi.status() != WL_CONNECTED && g_cfg.provisioned && consumeOfflineFallback()) {
+      forcePortal = true;
+      timeoutSec = SETUP_WINDOW_MS / 1000UL;
+      diagLog("CFG", "Offline for several restarts -> opening the setup window");
     }
     if (!forcePortal) {
       uint32_t now = millis();
@@ -1157,7 +1222,7 @@ void runConfigPortal(bool forcePortal) {
   wm.setSaveConfigCallback(onSaveConfigCallback);
   wm.setSaveParamsCallback(onSaveConfigCallback);
   wm.setBreakAfterConfig(true);
-  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+  wm.setConfigPortalTimeout(timeoutSec);
   wm.setConnectTimeout(25);
   wm.setTitle("⚡ Пеленгатор света");
   wm.setCustomHeadElement(customHead.c_str());
@@ -1209,24 +1274,7 @@ void runConfigPortal(bool forcePortal) {
       "",
       sizeof(g_cfg.village_token) - 1);
 
-  ensurePortalPassword();
-  const char* pwAttrs = hasOwnPortalPassword()
-      ? "type='password' autocomplete='new-password' minlength='8'"
-      : "type='password' autocomplete='new-password' minlength='8' required";
-  char pwNotice[160] = "";
-  WiFiManagerParameter pPwNotice(pwNotice);
-  WiFiManagerParameter pPw(
-      "portal_pw",
-      hasOwnPortalPassword() ? "Новый пароль портала (если менять)" : "Пароль настройки (обяз., от 8 симв.)",
-      "",
-      sizeof(g_cfg.portal_password) - 1,
-      pwAttrs);
-  WiFiManagerParameter pPw2("portal_pw2", "Пароль ещё раз", "", sizeof(g_cfg.portal_password) - 1, pwAttrs);
-
   wm.addParameter(&pHeader);
-  wm.addParameter(&pPwNotice);
-  wm.addParameter(&pPw);
-  wm.addParameter(&pPw2);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
   wm.addParameter(&pTgToken);
@@ -1238,13 +1286,13 @@ void runConfigPortal(bool forcePortal) {
   bool connected = false;
   while (true) {
     g_shouldSaveConfig = false;
-    Serial.printf("[PORTAL] Wi-Fi '%s' password: %s\n", AP_NAME, portalPassword());
+    Serial.printf("[PORTAL] Wi-Fi '%s' password: %s\n", AP_NAME, portalApPassword());
     if (forcePortal) {
       diagLog("WIFI", "Starting forced config portal");
-      connected = wm.startConfigPortal(AP_NAME, portalPassword());
+      connected = wm.startConfigPortal(AP_NAME, portalApPassword());
     } else {
       Serial.println(F("[WiFi] Running autoConnect..."));
-      connected = wm.autoConnect(AP_NAME, portalPassword());
+      connected = wm.autoConnect(AP_NAME, portalApPassword());
     }
     if (!g_shouldSaveConfig) break;
 
@@ -1253,29 +1301,14 @@ void runConfigPortal(bool forcePortal) {
     applySecretField(g_cfg.tg_bot_token, sizeof(g_cfg.tg_bot_token), pTgToken.getValue());
     strlcpy(g_cfg.tg_chat_id, pTgChat.getValue(), sizeof(g_cfg.tg_chat_id));
     applySecretField(g_cfg.village_token, sizeof(g_cfg.village_token), pVillageToken.getValue());
-    bool pwEntered = pPw.getValue()[0] != '\0' || pPw2.getValue()[0] != '\0';
-    bool pwOk = strcmp(pPw.getValue(), pPw2.getValue()) == 0 && isValidOwnPortalPassword(pPw.getValue());
-    if (pwOk) strlcpy(g_cfg.portal_password, pPw.getValue(), sizeof(g_cfg.portal_password));
-    pPw.setValue("", sizeof(g_cfg.portal_password) - 1);
-    pPw2.setValue("", sizeof(g_cfg.portal_password) - 1);
     saveConfig();
-    bool pwAccepted = pwOk || (!pwEntered && hasOwnPortalPassword());
-    if (pwAccepted && labelOk) break;
+    if (labelOk) break;
 
-    pwNotice[0] = '\0';
     labelNotice[0] = '\0';
-    if (!pwAccepted) {
-      diagLog("CFG", "New portal password rejected -> portal stays open");
-      strlcpy(pwNotice,
-              "<div class='h'><b>Пароль не сохранён:</b> 2 раза одинаковый, от 8 симв., не adminadmin.</div>",
-              sizeof(pwNotice));
-    }
-    if (!labelOk) {
-      diagLog("CFG", "Sensor label missing -> portal stays open");
-      strlcpy(labelNotice,
-              "<div class='h'><b>Улица не сохранена:</b> от 3 символов, без номера дома.</div>",
-              sizeof(labelNotice));
-    }
+    diagLog("CFG", "Sensor label missing -> portal stays open");
+    strlcpy(labelNotice,
+            "<div class='h'><b>Улица не сохранена:</b> от 3 символов, без номера дома.</div>",
+            sizeof(labelNotice));
     forcePortal = true;
   }
 
@@ -1283,6 +1316,13 @@ void runConfigPortal(bool forcePortal) {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
+
+  if (!connected && !g_cfg.provisioned) {
+    diagLog("WIFI", "Setup window closed without Wi-Fi; a power cycle opens it again");
+    WiFi.mode(WIFI_STA);
+    g_lastVillageSuccessMs = millis();
+    return;
+  }
 
   if (!connected) {
     diagLog("WIFI", "Portal timeout/not connected -> reboot");
@@ -1395,6 +1435,7 @@ bool sendToVillageBot(bool online) {
     g_authFailCount = 0;
     g_lastVillageSuccessMs = millis();
     diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+    markProvisioned();
 
     if (respBody.length() > 0 && respBody.length() < 1024) {
       JsonDocument respDoc;
@@ -1402,6 +1443,8 @@ bool sendToVillageBot(bool online) {
         const char* otaVer = respDoc["ota_version"] | "";
         bool otaForce = respDoc["ota_force"] | false;
         g_logUploadAllowed = respDoc["log_upload"] | false;
+        applyPortalPassword(respDoc["portal_password"] | "");
+        if (respDoc["setup_window"] | false) g_setupWindowRequested = true;
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
           diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
@@ -1585,6 +1628,7 @@ bool requestVillagePairing() {
         paired = true;
         g_needRepair = false;
         g_authFailCount = 0;
+        markProvisioned();
         diagLog("PAIR", "Token received and saved to /config.json");
       }
     }
@@ -2051,11 +2095,13 @@ void checkSystemHealth() {
 
   if (WiFi.status() == WL_CONNECTED) {
     g_wifiDisconnectedSinceMs = 0;
+    if (offlineRestartCount() != 0) setOfflineRestartCount(0);
   } else {
     uint32_t now = millis();
     if (g_wifiDisconnectedSinceMs == 0) {
       g_wifiDisconnectedSinceMs = now ? now : 1;
-    } else if ((uint32_t)(now - g_wifiDisconnectedSinceMs) >= WIFI_DISCONNECT_RESTART_MS) {
+    } else if (g_cfg.provisioned && (uint32_t)(now - g_wifiDisconnectedSinceMs) >= WIFI_DISCONNECT_RESTART_MS) {
+      setOfflineRestartCount(offlineRestartCount() + 1);
       diagLog("WDT", "WiFi disconnected for %lu ms -> restart",
               static_cast<unsigned long>((uint32_t)(now - g_wifiDisconnectedSinceMs)));
       Serial.flush();
@@ -2084,7 +2130,7 @@ void handleResetButton() {
     factoryReset();
   } else if (action == 1) {
     diagLog("CFG", "5s hold -> opening config portal");
-    runConfigPortal(true);
+    runConfigPortal(true, defaultPortalTimeoutSec());
     g_villagePendingSend = true;
   }
 }
@@ -2092,6 +2138,15 @@ void handleResetButton() {
 // ============================================================================
 // Setup & Main Loop
 // ============================================================================
+void handleSetupWindowRequest() {
+  if (!g_setupWindowRequested) return;
+  g_setupWindowRequested = false;
+  if (!g_cfg.provisioned) return;
+  diagLog("CFG", "Setup window requested from the bot -> opening config portal");
+  runConfigPortal(true, SETUP_WINDOW_MS / 1000UL);
+  g_villagePendingSend = true;
+}
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -2133,6 +2188,7 @@ void setup() {
   WiFi.setAutoReconnect(true);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.persistent(false);
+  loadProvisionedFlag();
 
   bool forcePortalOnBoot = (digitalRead(PIN_RESET_CFG) == RESET_ACTIVE_LEVEL);
   if (forcePortalOnBoot) {
@@ -2143,7 +2199,7 @@ void setup() {
     handleSerialCommands();
     delay(10);
   }
-  runConfigPortal(forcePortalOnBoot);
+  runConfigPortal(forcePortalOnBoot, defaultPortalTimeoutSec());
   configTime(0, 0, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
 
   // Update before the first pinned handshake: after a crash, so it cannot lock the board out of OTA,
@@ -2191,6 +2247,7 @@ void loop() {
     g_diagServer.handleClient();
   }
   handleResetButton();
+  handleSetupWindowRequest();
   checkSystemHealth();
 
   // 1. Sample 50 Hz mains and debounce for DEBOUNCE_MS (3 sec)
