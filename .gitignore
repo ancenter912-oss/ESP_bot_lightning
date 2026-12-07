@@ -11,6 +11,7 @@ PLAN.md
 
 # Build artifacts (keep release OTA firmware.bin tracked when published)
 build/
+dist/
 .pio/
 *.elf
 *.map

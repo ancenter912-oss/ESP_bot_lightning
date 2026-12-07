@@ -1,0 +1,116 @@
+name: Build Windows ESP32 Rust Flasher
+
+on:
+  push:
+    branches: [ main, "feature/**" ]
+    paths:
+      - "tools/esp32_flasher_rs/**"
+      - ".github/workflows/build-esp32-rust-flasher.yml"
+  workflow_run:
+    workflows: ["Build ESP32 Firmware", "Promote beta firmware to stable"]
+    types: [completed]
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-esp32-rust-flasher:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ensure Rust toolchain components
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
+
+      - name: Format, clippy, and tests
+        working-directory: tools/esp32_flasher_rs
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build release EXE
+        working-directory: tools/esp32_flasher_rs
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+
+      - name: Package release archive and verify self-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = "dist"
+          $kitDir = Join-Path $distDir "LightBotESP32Flasher"
+          $espDir = Join-Path $kitDir "esp32"
+
+          Remove-Item -Recurse -Force $distDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $espDir | Out-Null
+
+          $exeSrc = "tools/esp32_flasher_rs/target/release/LightBotESP32Flasher.exe"
+          Copy-Item $exeSrc (Join-Path $distDir "LightBotESP32Flasher.exe")
+          Copy-Item $exeSrc (Join-Path $kitDir "LightBotESP32Flasher.exe")
+          Copy-Item "tools/esp32_flasher_rs/README.md" (Join-Path $kitDir "README.md")
+
+          foreach ($f in @("firmware.bin", "firmware.bin.sig", "firmware.merged.bin", "version.txt")) {
+            Copy-Item (Join-Path "esp32" $f) (Join-Path $espDir $f)
+          }
+
+          Push-Location $kitDir
+          try {
+            & ".\LightBotESP32Flasher.exe" --self-test
+            if ($LASTEXITCODE -ne 0) {
+              throw "Release EXE self-test failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $zipPath = Join-Path $distDir "LightBotESP32Flasher-win64.zip"
+          Compress-Archive -Path (Join-Path $kitDir "*") -DestinationPath $zipPath -Force
+
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          @(
+            "LightBotESP32Flasher.exe",
+            "LightBotESP32Flasher-win64.zip"
+          ) | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $distDir $_)).Hash.ToLowerInvariant()
+            "$hash  $_"
+          } | Set-Content -Path $sumsPath -Encoding ascii
+
+          Get-Content $sumsPath
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: LightBotESP32Flasher-win64
+          path: |
+            dist/LightBotESP32Flasher.exe
+            dist/LightBotESP32Flasher-win64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish to esp32-flasher-rs-latest release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run') && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $assets = @(
+            "dist/LightBotESP32Flasher.exe",
+            "dist/LightBotESP32Flasher-win64.zip",
+            "dist/SHA256SUMS.txt"
+          )
+          $ver = (Get-Content "esp32/version.txt" -Raw).Trim()
+          $notes = "Standalone Rust Windows auto-flasher for ESP32 Opto Sensor (bundled ESP32 firmware v$ver). Always downloads the latest signed firmware from main with local bundled fallback."
+          if (gh release view esp32-flasher-rs-latest 2>$null) {
+            gh release upload esp32-flasher-rs-latest @assets --clobber
+            gh release edit esp32-flasher-rs-latest --title "LightBotESP32Flasher Rust (Windows)" --notes $notes
+          } else {
+            gh release create esp32-flasher-rs-latest @assets --title "LightBotESP32Flasher Rust (Windows)" --notes $notes
+          }
