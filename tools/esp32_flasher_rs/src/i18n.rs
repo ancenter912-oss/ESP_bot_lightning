@@ -151,12 +151,22 @@ strings! {
     CliOkFlashed => "[OK] {port}: flashed (a new board opens the Light-Sensor-Setup Wi-Fi)", "[OK] {port}: прошито (нова плата відкриє Wi-Fi Light-Sensor-Setup)";
 }
 
+fn board_text(text: &str) -> String {
+    if cfg!(feature = "c6") {
+        text.replace("DOIT DevKit V1 (30 pin) / ESP-WROOM-32", "DevKitC-1")
+            .replace("ESP32", "ESP32-C6")
+    } else {
+        text.to_string()
+    }
+}
+
 pub fn tr(lang: Lang, key: Key) -> String {
-    key.text(lang).to_string()
+    board_text(key.text(lang))
 }
 
 pub fn trf(lang: Lang, key: Key, args: &[(&str, &str)]) -> String {
-    let mut rest = key.text(lang);
+    let template = board_text(key.text(lang));
+    let mut rest = template.as_str();
     let mut out = String::with_capacity(rest.len());
     while let Some((head, tail)) = rest.split_once('{') {
         out.push_str(head);
@@ -216,7 +226,7 @@ pub fn guide_text(lang: Lang) -> String {
     guide_steps(lang)
         .iter()
         .enumerate()
-        .map(|(i, (title, body))| format!("{}. {title}\n   {body}", i + 1))
+        .map(|(i, (title, body))| board_text(&format!("{}. {title}\n   {body}", i + 1)))
         .collect::<Vec<_>>()
         .join("\n")
 }

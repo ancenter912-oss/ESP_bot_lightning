@@ -44,3 +44,12 @@ LightBotESP32Flasher.exe --cli --port COM3 --server https://svitlo.lightbot.dev 
 "Keep settings" writes the application to the first OTA slot (`0x10000`). A board that already updated
 itself over the air may be booting from the second slot and would keep running the old firmware.
 Use a clean flash in that case.
+
+## ESP32-C6 variant
+
+```
+cargo build --release --features c6
+```
+
+Accepts only ESP32-C6 and reads firmware from the `esp32c6\` folder next to the `.exe`.
+No signed C6 firmware is published, so a locally built image needs `--allow-unsigned`.

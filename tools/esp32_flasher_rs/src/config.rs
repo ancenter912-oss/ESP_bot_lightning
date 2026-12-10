@@ -7,7 +7,10 @@ pub const REPO_RAW_ROOT: &str =
     "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main";
 pub const REPO_COMMIT_API: &str =
     "https://api.github.com/repos/ancenter912-oss/ESP_bot_lightning/commits/main";
+#[cfg(not(feature = "c6"))]
 pub const BOARD_DIR: &str = "esp32";
+#[cfg(feature = "c6")]
+pub const BOARD_DIR: &str = "esp32c6";
 pub const USER_AGENT: &str = "LightBotESPFlasher/2.0-rs";
 pub const SETTINGS_DIR_NAME: &str = "LightBotESPFlasher";
 
@@ -22,7 +25,10 @@ pub const MAX_API_BYTES: u64 = 1024 * 1024;
 
 pub const MIN_FIRMWARE_BYTES: usize = 100_000;
 pub const ESP_IMAGE_MAGIC: u8 = 0xE9;
+#[cfg(not(feature = "c6"))]
 pub const BOOTLOADER_OFFSET: usize = 0x1000;
+#[cfg(feature = "c6")]
+pub const BOOTLOADER_OFFSET: usize = 0x0;
 pub const APP_OFFSET: usize = 0x10000;
 
 pub const DETECT_BAUD: u32 = 115_200;

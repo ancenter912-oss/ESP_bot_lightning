@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сборка датчика 220 В на ESP32-C6</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --card: #ffffff; --text: #1a2233; --muted: #5b667a; --line: #d9dee7;
+    --accent: #0b6bcb; --danger: #c62828; --danger-bg: #fdecec; --code: #eef1f6;
+    --w-3v3: #d32f2f; --w-5v: #8e24aa; --w-gnd: #37474f; --w-opto: #2e7d32; --w-adc: #ef6c00; --w-btn: #b58900;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f141c; --card: #171e29; --text: #e6ebf3; --muted: #9aa6b8; --line: #2a3444;
+      --accent: #6cb6ff; --danger: #ff6b6b; --danger-bg: #3a1c1f; --code: #222b39;
+      --w-3v3: #ff6b6b; --w-5v: #d58cf0; --w-gnd: #b0bec5; --w-opto: #6ddc74; --w-adc: #ffab45; --w-btn: #ffd54f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 36px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .danger { background: var(--danger-bg); border-color: var(--danger); }
+  .danger b { color: var(--danger); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  code, pre { background: var(--code); border-radius: 6px; font-family: Consolas, monospace; }
+  code { padding: 1px 5px; }
+  pre { padding: 12px; overflow-x: auto; }
+  li { margin: 6px 0; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+  svg { min-width: 900px; width: 100%; height: auto; font-family: -apple-system, "Segoe UI", sans-serif; }
+  svg text { fill: var(--text); font-size: 14px; }
+  svg .title { font-weight: 700; font-size: 15px; }
+  svg .small { fill: var(--muted); font-size: 12px; }
+  svg .box { fill: var(--card); stroke: var(--text); stroke-width: 1.5; }
+  svg .wire { fill: none; stroke-width: 3; }
+  svg .hv { stroke: var(--danger); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Датчик наличия и уровня 220 В на ESP32-C6</h1>
+  <p class="sub">Плата ESP32-C6-DevKitC-1 · модуль оптопары PC817 на 220 В · измеритель ZMPT101B · прошивка 2.0.19 (порт для C6)</p>
+
+  <div class="card danger">
+    <b>Опасно: 220 В.</b> Левая часть схемы под сетевым напряжением и может убить.
+    Подключайте и паяйте только при вынутой вилке. Берите только готовые модули с гальванической развязкой,
+    голую микросхему PC817 в сеть не включайте. Готовое устройство закрывается в изолирующий корпус,
+    сетевые провода идут через предохранитель. Если нет опыта работы с сетью, эту часть должен делать электрик.
+  </div>
+
+  <h2>1. Схема</h2>
+  <div class="card scroll">
+    <svg viewBox="0 0 1100 620" role="img" aria-label="Схема подключения модулей к ESP32-C6">
+      <line x1="320" y1="30" x2="320" y2="590" stroke="var(--danger)" stroke-width="2" stroke-dasharray="8 6"/>
+      <text x="30" y="30" style="fill:var(--danger);font-weight:700">СТОРОНА 220 В</text>
+      <text x="340" y="30" style="font-weight:700">БЕЗОПАСНАЯ СТОРОНА 3–5 В</text>
+
+      <rect class="box" x="20" y="250" width="90" height="100" rx="8"/>
+      <text class="title" x="65" y="285" text-anchor="middle">Сеть</text>
+      <text x="65" y="308" text-anchor="middle">220 В</text>
+      <text class="small" x="65" y="332" text-anchor="middle">L  N</text>
+
+      <path class="wire hv" d="M50 250 V140 H220"/>
+      <path class="wire hv" d="M85 250 V190 H220"/>
+      <path class="wire hv" d="M50 350 V410 H220"/>
+      <path class="wire hv" d="M85 350 V460 H220"/>
+
+      <rect class="box" x="220" y="80" width="200" height="150" rx="8"/>
+      <text class="title" x="320" y="100" text-anchor="middle">Оптопара PC817</text>
+      <text class="small" x="320" y="222" text-anchor="middle">есть / нет напряжения</text>
+      <text x="230" y="145">L</text><text x="230" y="195">N</text>
+      <text x="410" y="125" text-anchor="end">VCC</text>
+      <text x="410" y="165" text-anchor="end">OUT</text>
+      <text x="410" y="205" text-anchor="end">GND</text>
+
+      <rect class="box" x="220" y="360" width="200" height="150" rx="8"/>
+      <text class="title" x="320" y="380" text-anchor="middle">ZMPT101B</text>
+      <text class="small" x="320" y="502" text-anchor="middle">сколько вольт</text>
+      <text x="230" y="415">L</text><text x="230" y="465">N</text>
+      <text x="410" y="395" text-anchor="end">VCC</text>
+      <text x="410" y="435" text-anchor="end">OUT</text>
+      <text x="410" y="475" text-anchor="end">GND</text>
+
+      <rect class="box" x="800" y="60" width="260" height="530" rx="12"/>
+      <text class="title" x="945" y="90" text-anchor="middle">ESP32-C6-DevKitC-1</text>
+      <text x="812" y="125">3V3</text>
+      <text x="812" y="185">GPIO10</text>
+      <text x="812" y="335">5V</text>
+      <text x="812" y="435">GPIO2 (АЦП)</text>
+      <text x="812" y="495">GND</text>
+      <text x="812" y="545">GPIO11</text>
+      <rect x="940" y="200" width="100" height="40" rx="6" class="box"/>
+      <text class="small" x="990" y="217" text-anchor="middle">RGB на плате</text>
+      <text class="small" x="990" y="233" text-anchor="middle">GPIO8</text>
+      <rect x="940" y="255" width="100" height="40" rx="6" class="box"/>
+      <text class="small" x="990" y="272" text-anchor="middle">кнопка BOOT</text>
+      <text class="small" x="990" y="288" text-anchor="middle">GPIO9</text>
+      <rect x="900" y="590" width="80" height="20" class="box"/>
+      <text class="small" x="990" y="606">USB 5 В (порт UART)</text>
+
+      <path class="wire" stroke="var(--w-3v3)" d="M420 120 H800"/>
+      <path class="wire" stroke="var(--w-opto)" d="M420 160 H700 V180 H800"/>
+      <path class="wire" stroke="var(--w-gnd)" d="M420 200 H640 V490"/>
+      <path class="wire" stroke="var(--w-5v)" d="M420 390 H470 V330 H800"/>
+      <path class="wire" stroke="var(--w-adc)" d="M420 430 H500 M580 430 H800"/>
+      <path class="wire" stroke="var(--w-gnd)" d="M420 470 H450 V490 H800"/>
+      <path class="wire" stroke="var(--w-btn)" d="M800 545 H755"/>
+      <path class="wire" stroke="var(--w-gnd)" d="M715 545 H690 V490"/>
+
+      <rect class="box" x="500" y="420" width="80" height="20"/>
+      <text x="540" y="410" text-anchor="middle">R1 10 кОм</text>
+      <path class="wire" stroke="var(--w-adc)" d="M610 430 V440"/>
+      <rect class="box" x="600" y="440" width="20" height="40"/>
+      <path class="wire" stroke="var(--w-gnd)" d="M610 480 V490"/>
+      <text x="592" y="465" text-anchor="end">R2 20 кОм</text>
+      <circle cx="610" cy="430" r="5" fill="var(--w-adc)"/>
+      <circle cx="610" cy="490" r="5" fill="var(--w-gnd)"/>
+      <circle cx="640" cy="490" r="5" fill="var(--w-gnd)"/>
+      <circle cx="690" cy="490" r="5" fill="var(--w-gnd)"/>
+
+      <circle cx="755" cy="545" r="4" fill="var(--w-btn)"/>
+      <circle cx="715" cy="545" r="4" fill="var(--w-btn)"/>
+      <line x1="711" y1="532" x2="759" y2="532" stroke="var(--text)" stroke-width="2"/>
+      <line x1="735" y1="532" x2="735" y2="520" stroke="var(--text)" stroke-width="2"/>
+      <text x="735" y="573" text-anchor="middle">кнопка SETUP</text>
+    </svg>
+  </div>
+  <p class="sub">Провода соединяются только там, где стоит точка. Пересечение без точки не является контактом.</p>
+
+  <h2>2. Что купить</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>Деталь</th><th>Кол-во</th><th>Примечание</th></tr>
+      <tr><td>ESP32-C6-DevKitC-1</td><td>1</td><td>два разъёма USB, для прошивки нужен порт с надписью <code>UART</code></td></tr>
+      <tr><td>Модуль оптопары на 220 В (PC817 / LTV-814)</td><td>1</td><td>готовый модуль с клеммами L/N и выходом OUT, питание выхода 3,3 В</td></tr>
+      <tr><td>Модуль ZMPT101B</td><td>1</td><td>с подстроечным резистором</td></tr>
+      <tr><td>Резисторы 10 кОм и 20 кОм (0,25 Вт, 1%)</td><td>по 1</td><td>делитель, защищает вход ESP32 от 5 В</td></tr>
+      <tr><td>Тактовая кнопка</td><td>1</td><td>настройка и сброс; можно обойтись кнопкой BOOT на плате</td></tr>
+      <tr><td>Провода Dupont, макетная плата, USB-кабель, блок питания 5 В ≥ 1 А</td><td></td><td>питание лучше брать от ИБП роутера</td></tr>
+      <tr><td>Предохранитель 0,25–0,5 А и изолирующий корпус</td><td>1</td><td>для сетевой стороны</td></tr>
+    </table>
+  </div>
+
+  <h2>3. Соединения</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>Провод</th><th>Откуда</th><th>Куда</th></tr>
+      <tr><td><span class="dot" style="background:var(--w-3v3)"></span>красный</td><td>Оптопара VCC</td><td>ESP32 <code>3V3</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-opto)"></span>зелёный</td><td>Оптопара OUT</td><td>ESP32 <code>GPIO10</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-gnd)"></span>чёрный</td><td>Оптопара GND</td><td>ESP32 <code>GND</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-5v)"></span>фиолетовый</td><td>ZMPT101B VCC</td><td>ESP32 <code>5V</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-adc)"></span>оранжевый</td><td>ZMPT101B OUT → R1 10 кОм</td><td>ESP32 <code>GPIO2</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-gnd)"></span>R2 20 кОм</td><td>ESP32 <code>GPIO2</code></td><td><code>GND</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-gnd)"></span>чёрный</td><td>ZMPT101B GND</td><td>ESP32 <code>GND</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-btn)"></span>жёлтый</td><td>Кнопка SETUP</td><td><code>GPIO11</code> и <code>GND</code></td></tr>
+    </table>
+  </div>
+
+  <h2>4. Порядок сборки</h2>
+  <div class="card">
+    <ol>
+      <li>Прошейте голую плату (раздел 5), пока к ней ничего не подключено.</li>
+      <li>Соберите низковольтную часть по таблице: сначала все GND, затем питание, затем сигналы и делитель R1/R2.</li>
+      <li>Проверка без 220 В: замкните <code>GPIO10</code> на <code>GND</code> на 4 с и более — светодиод на плате загорится зелёным. Разомкните на 11 с и более — погаснет.</li>
+      <li>Отключите USB. Подключите L и N к обоим модулям через предохранитель (оба модуля параллельно, до ИБП).</li>
+      <li>Закройте корпус, затем подайте 220 В и питание платы.</li>
+      <li>Откалибруйте напряжение (раздел 6).</li>
+    </ol>
+  </div>
+
+  <h2>5. Прошивка</h2>
+  <div class="card">
+    <ol>
+      <li>Папка комплекта: <code>dist\LightBotESP32C6Flasher</code> (прошивальщик на Rust и прошивка C6).</li>
+      <li>Подключите плату кабелем к разъёму <code>UART</code> и запустите <code>flash_c6.bat</code>.</li>
+      <li>Нажмите «Прошить». Если плата не отвечает, удерживайте BOOT до начала записи.</li>
+    </ol>
+    <p>Прошивка C6 собрана на этом компьютере и не подписана ключом проекта, поэтому <code>flash_c6.bat</code> запускает программу с <code>--allow-unsigned</code>. Прошивайте только файлы, которые собрали сами.</p>
+    <pre>LightBotESP32C6Flasher.exe --cli --port COM3 --allow-unsigned --server https://svitlo.lightbot.dev --village "Название"</pre>
+  </div>
+
+  <h2>Обновление по воздуху (OTA)</h2>
+  <div class="card">
+    <p>Первый раз плату прошивают кабелем. Дальше она сама проверяет GitHub через минуту после включения и затем каждые 6 часов. Принимается только прошивка, подписанная ключом проекта; если новая версия не смогла связаться с сервером обновлений за 15 минут, плата возвращается на прежнюю.</p>
+    <ol>
+      <li>Поменяйте код и увеличьте <code>FW_VERSION</code>, отправьте изменения в <code>main</code>.</li>
+      <li>GitHub Actions «Build ESP32-C6 Firmware» соберёт, подпишет и положит файлы в <code>esp32c6/beta/</code>.</li>
+      <li>Проверьте на одной плате в бета-канале: команда <code>CHANNEL beta</code> в мониторе порта.</li>
+      <li>Запустите «Promote beta firmware to stable», плата <code>esp32c6</code>. Обновятся все остальные платы C6.</li>
+    </ol>
+    <p>Пока эти файлы не отправлены в GitHub и не прошли первую публикацию, обновлений плата не находит.</p>
+  </div>
+
+  <h2>6. Настройка и калибровка</h2>
+  <div class="card">
+    <ol>
+      <li>При первом включении плата поднимает открытую Wi-Fi сеть <code>Light-Sensor-Setup</code>. Подключитесь и заполните форму.</li>
+      <li>Откройте монитор порта на 115200 и введите <code>STATUS</code>. Строка <code>mains_volts</code> показывает вольты и «сырой» сигнал <code>raw</code>.</li>
+      <li>При поданных 220 В вращайте подстроечный резистор ZMPT101B, пока <code>raw</code> не станет около 400 мВ.</li>
+      <li>Измерьте сеть мультиметром и введите это число, например <code>VSET 228</code>. Коэффициент сохраняется в памяти платы. Без компьютера: то же число можно вписать на странице настройки платы в поле «Напряжение по мультиметру сейчас».</li>
+    </ol>
+    <p>Кнопка SETUP или BOOT: удержать 5 с и отпустить — окно настройки; 15 с — полный сброс.</p>
+  </div>
+
+  <h2>Напряжение в «Мой дом» бота «Коротыч»</h2>
+  <div class="card">
+    <ol>
+      <li>«Мой дом» сейчас в закрытой бете: раздел видят владелец сервиса, админы и одобренные тестеры.</li>
+      <li>Подключите плату к Wi-Fi. Администратор одобряет новый датчик в боте.</li>
+      <li>Владелец дома открывает «Мой дом» → «Датчик» → «Получить код для платы». Код действует 24 часа.</li>
+      <li>Откройте страницу настройки платы (кнопка SETUP 5 с) и впишите код в поле «Код дома из кабинета».</li>
+      <li>Датчик привяжется сам, на экране «Мой дом» появится напряжение и график.</li>
+    </ol>
+    <div class="scroll">
+      <table>
+        <tr><th>Что происходит</th><th>Значение</th></tr>
+        <tr><td>Замер для графика</td><td>раз в секунду</td></tr>
+        <tr><td>Отправка на сервер</td><td>раз в 30 с; раз в 5 с, пока открыт «Мой дом»</td></tr>
+        <tr><td>Пороги тревоги (меняются в «Мой дом», не в плате)</td><td>по умолчанию 190–250 В, задержка 15 с, возврат с запасом 5 В</td></tr>
+        <tr><td>Проверка на плате</td><td><code>STATUS</code> → строка <code>home_telemetry</code>: <code>last_http=200</code> значит данные приняты, <code>409</code> — плата ещё не привязана к дому</td></tr>
+      </table>
+    </div>
+    <p>Тревоги «Мой дом» приходят от самого «Коротыча». Личный бот из следующего раздела не нужен; если он настроен, выключите его пороги командой <code>VLIMITS 0 0</code>, чтобы не получать двойные сообщения.</p>
+  </div>
+
+  <h2>Напряжение в личном боте Telegram (необязательно)</h2>
+  <div class="card">
+    <ol>
+      <li>В <code>@BotFather</code> создайте своего бота и скопируйте токен. Откройте бота и нажмите <b>Start</b>.</li>
+      <li>Узнайте свой chat ID (число).</li>
+      <li>Впишите токен и chat ID в форме настройки платы, раздел «Напряжение в Telegram». Другой способ: монитор порта 115200, команды <code>TGBOT токен</code> и <code>TGCHAT число</code>.</li>
+      <li>Бот пришлёт одно сообщение и будет менять в нём цифру. Закрепите его в чате.</li>
+    </ol>
+    <div class="scroll">
+      <table>
+        <tr><th>Что настроить</th><th>Команда в мониторе порта</th><th>По умолчанию</th></tr>
+        <tr><td>Как часто обновлять, 10–3600 с; 0 — выключить</td><td><code>VLIVE 20</code></td><td>20 с</td></tr>
+        <tr><td>Пороги тревоги, нижний и верхний; <code>0 0</code> — выключить</td><td><code>VLIMITS 190 250</code></td><td>190 и 250 В</td></tr>
+      </table>
+    </div>
+    <p>Обновления цифры приходят без звука. Тревога приходит со звуком, если напряжение держится за порогом 10 с, и снимается, когда оно вернулось с запасом 5 В.</p>
+    <p>При первой настройке Wi-Fi сеть платы открытая. Если рядом посторонние, вводите токен через монитор порта.</p>
+  </div>
+
+  <h2>7. Проверка в Wokwi</h2>
+  <div class="card">
+    <p>Проект на основе <a href="https://wokwi.com/projects/new/esp32-c6" style="color:var(--accent)">wokwi.com/projects/new/esp32-c6</a>.
+    Модулей PC817 и ZMPT101B в Wokwi нет, их заменяет собственная микросхема-имитатор сети с ползунком напряжения.</p>
+    <div class="scroll">
+      <table>
+        <tr><th>Файл в <code>esp32c6\wokwi</code></th><th>Куда вставить в Wokwi</th></tr>
+        <tr><td><code>diagram.json</code></td><td>вкладка <code>diagram.json</code></td></tr>
+        <tr><td><code>mains-sim.chip.json</code>, <code>mains-sim.chip.c</code></td><td>два новых файла с теми же именами</td></tr>
+        <tr><td><code>sensor_bench.ino</code></td><td>вкладка <code>sketch.ino</code></td></tr>
+      </table>
+    </div>
+    <p><code>sensor_bench.ino</code> — это код датчиков из прошивки без Wi-Fi и сервера. Полная прошивка в Wokwi не помещается в его стандартный раздел памяти, поэтому целиком она проверяется только сборкой на компьютере. АЦП симулятора имеет другой масштаб, стенд учитывает это отдельной константой.</p>
+  </div>
+
+  <h2>8. Ограничения порта на C6</h2>
+  <div class="card">
+    <ul>
+      <li>Вольты попадают в «Мой дом» только у платы, привязанной к дому и одобренной администратором. Статус «есть / нет» для посёлка работает как раньше.</li>
+      <li>На настоящей плате, с модулями на 220 В и с боевым сервером отправка напряжения ещё не проверялась.</li>
+      <li>«Есть / нет напряжения» определяет оптопара. ZMPT101B на это решение не влияет.</li>
+      <li>Прошивка обычной ESP32 не изменялась.</li>
+    </ul>
+  </div>
+</main>
+</body>
+</html>

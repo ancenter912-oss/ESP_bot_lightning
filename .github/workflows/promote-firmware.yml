@@ -7,7 +7,7 @@ on:
         description: "Which firmware to promote"
         required: true
         type: choice
-        options: [esp8266, esp32]
+        options: [esp8266, esp32, esp32c6]
       expected_version:
         description: "Promote only if beta is still this version (empty = any)"
         required: false
@@ -40,13 +40,15 @@ jobs:
           { printf '%s\n' "$VER"; cat "$SRC/firmware.bin"; } | openssl dgst -sha256 -verify ota_public.pem -signature "$SRC/firmware.bin.sig"
           FILES="$BOARD/version.txt $BOARD/firmware.bin $BOARD/firmware.bin.sig"
           cp "$SRC/version.txt" "$SRC/firmware.bin" "$SRC/firmware.bin.sig" "$BOARD/"
-          if [ "$BOARD" = "esp32" ]; then
+          if [ "$BOARD" != "esp8266" ]; then
             cp "$SRC/firmware.merged.bin" "$BOARD/"
             FILES="$FILES $BOARD/firmware.merged.bin"
-            MANIFESTS="docs/manifest-esp32.json docs/manifest.json"
-          else
-            MANIFESTS="docs/manifest-esp8266.json"
           fi
+          case "$BOARD" in
+            esp32) MANIFESTS="docs/manifest-esp32.json docs/manifest.json" ;;
+            esp8266) MANIFESTS="docs/manifest-esp8266.json" ;;
+            *) MANIFESTS="" ;;
+          esac
           for MANIFEST in $MANIFESTS; do
             if [ -f "$MANIFEST" ]; then
               python3 -c 'import json, sys; p=sys.argv[1]; d=json.load(open(p, encoding="utf-8")); d["version"]=sys.argv[2]; json.dump(d, open(p, "w", encoding="utf-8"), indent=2); open(p, "a", encoding="utf-8").write("\n")' "$MANIFEST" "$VER"

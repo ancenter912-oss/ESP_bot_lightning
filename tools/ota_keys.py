@@ -23,6 +23,7 @@ PUBLIC_KEY = REPO_ROOT / "ota_public.pem"
 HEADERS = (
     REPO_ROOT / "esp8266" / "light_sensor_esp8266_opto" / "ota_pubkey.h",
     REPO_ROOT / "esp32" / "light_sensor_esp32_opto" / "ota_pubkey.h",
+    REPO_ROOT / "esp32c6" / "light_sensor_esp32c6_opto" / "ota_pubkey.h",
 )
 DEFAULT_REPO = "ancenter912-oss/ESP_bot_lightning"
 
