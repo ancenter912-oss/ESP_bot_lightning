@@ -72,6 +72,15 @@ mod hardware {
     use crate::i18n::{tr, trf, Key, Lang};
     use crate::serial_proto::{provision_board, verify_boot_status, BootStatus};
 
+    #[cfg(not(feature = "c6"))]
+    const TARGET_CHIP: Chip = Chip::Esp32;
+    #[cfg(not(feature = "c6"))]
+    const TARGET_NAME: &str = "ESP32";
+    #[cfg(feature = "c6")]
+    const TARGET_CHIP: Chip = Chip::Esp32c6;
+    #[cfg(feature = "c6")]
+    const TARGET_NAME: &str = "ESP32-C6";
+
     pub struct FlashPlan<'a> {
         pub data: &'a [u8],
         pub keep_config: bool,
@@ -149,7 +158,7 @@ mod hardware {
             true,
             true,
             false,
-            Some(Chip::Esp32),
+            Some(TARGET_CHIP),
             Some(plan.baud),
         )
         .map_err(|e| match e {
@@ -157,13 +166,13 @@ mod hardware {
             espflash::Error::ChipDetectError(found) => failed(Key::NotEsp32, found),
             other => with_hint(failed(Key::ConnectFailed, other.to_string())),
         })?;
-        if flasher.chip() != Chip::Esp32 {
+        if flasher.chip() != TARGET_CHIP {
             return Err(failed(Key::NotEsp32, flasher.chip().to_string()));
         }
         log(trf(
             lang,
             Key::Detected,
-            &[("port", port), ("chip", "ESP32")],
+            &[("port", port), ("chip", TARGET_NAME)],
         ));
         Ok(flasher)
     }

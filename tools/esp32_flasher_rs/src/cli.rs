@@ -9,8 +9,12 @@ use crate::i18n::{guide_text, tr, trf, Key, Lang};
 use crate::ports::list_ports;
 use crate::serial_proto::build_setup_commands;
 
-const USAGE: &str = "LightBotESP32Flasher (ESP32 only)
-  --cli                    headless flashing (without it the window opens)
+#[cfg(feature = "c6")]
+const BOARD_TITLE: &str = "LightBotESP32Flasher (ESP32-C6 only)";
+#[cfg(not(feature = "c6"))]
+const BOARD_TITLE: &str = "LightBotESP32Flasher (ESP32 only)";
+
+const USAGE: &str = "  --cli                    headless flashing (without it the window opens)
   --port <PORTS...>        one or more COM ports flashed in parallel
   --all                    flash every detected USB board
   --max-parallel <N>       boards flashed at once (default 8)
@@ -132,7 +136,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         .or_else(load_saved_lang)
         .unwrap_or_else(system_lang);
     if options.help {
-        println!("{USAGE}");
+        println!("{BOARD_TITLE}\n{USAGE}");
         ExitCode::SUCCESS
     } else if options.guide {
         println!("{}", guide_text(lang));

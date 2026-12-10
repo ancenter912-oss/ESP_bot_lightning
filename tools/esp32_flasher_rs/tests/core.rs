@@ -94,6 +94,7 @@ fn embedded_key_matches_python_flasher_and_parses() {
     assert!(python.contains(OTA_PUBLIC_KEY_PEM));
 }
 
+#[cfg(not(feature = "c6"))]
 #[test]
 fn repository_firmware_passes_with_embedded_key() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../esp32");

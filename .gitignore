@@ -22,6 +22,10 @@ dist/
 !esp8266/beta/firmware.bin
 !esp32/beta/firmware.bin
 !esp32/beta/firmware.merged.bin
+!esp32c6/firmware.bin
+!esp32c6/firmware.merged.bin
+!esp32c6/beta/firmware.bin
+!esp32c6/beta/firmware.merged.bin
 
 # Python
 __pycache__/

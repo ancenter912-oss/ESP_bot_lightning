@@ -1,0 +1,8 @@
+{
+  "name": "Mains Sim 220V",
+  "author": "ESP_bot_lightning",
+  "pins": ["VCC", "GND", "OPTO", "VOUT"],
+  "controls": [
+    { "id": "volts", "label": "Mains voltage, V", "type": "range", "min": 0, "max": 260, "step": 1 }
+  ]
+}

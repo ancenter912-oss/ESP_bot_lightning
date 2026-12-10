@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "author": "ESP_bot_lightning",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-c6-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "chip-mains-sim", "id": "mains", "top": 80, "left": -240, "attrs": {} },
+    { "type": "wokwi-pushbutton", "id": "btn", "top": 220, "left": -230, "attrs": { "color": "yellow", "label": "SETUP" } }
+  ],
+  "connections": [
+    ["esp:TX", "$serialMonitor:RX", "", []],
+    ["esp:RX", "$serialMonitor:TX", "", []],
+    ["mains:VCC", "esp:3V3", "red", ["h-30", "v-70", "h300", "*"]],
+    ["mains:GND", "esp:GND.1", "black", ["h-45", "v60", "h310", "*"]],
+    ["mains:OPTO", "esp:10", "green", ["h60", "*", "h-25"]],
+    ["mains:VOUT", "esp:2", "orange", ["h40", "*", "h-40"]],
+    ["btn:1.l", "esp:11", "yellow", []],
+    ["btn:2.l", "esp:GND.1", "black", []]
+  ],
+  "dependencies": {}
+}
