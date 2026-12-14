@@ -1898,7 +1898,7 @@ void addOtaAuthHeaders(HTTPClient& http) {
 bool fetchOtaSignature(uint8_t* sig) {
   char url[176];
   snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
-  if (!prepareTlsClient(TLS_ROOTS_RENDER, 1024, 512)) {
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
     diagLog("OTA", "Signature TLS init failed");
     releaseTlsClient();
     return false;
@@ -1961,7 +1961,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  if (!prepareTlsClient(TLS_ROOTS_RENDER, 1024, 512)) {
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
     diagLog("OTA", "Version TLS init failed");
     releaseTlsClient();
     startDiagServer();
@@ -2063,7 +2063,7 @@ void checkAndApplyOta() {
     ESP.restart();
   }
   diagLog("OTA", "Download rxBuf=%u (b=%u h=%u)", rxBuf, otaMaxBlock, otaFreeHeap);
-  if (!prepareTlsClient(TLS_ROOTS_RENDER, rxBuf, 512)) {
+  if (!prepareTlsClient(RENDER_ROOTS_PEM, rxBuf, 512)) {
     diagLog("OTA", "Download TLS init failed");
     releaseTlsClient();
     startDiagServer();

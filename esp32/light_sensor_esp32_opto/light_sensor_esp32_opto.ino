@@ -2003,7 +2003,7 @@ void addOtaAuthHeaders(HTTPClient& http) {
 bool fetchOtaSignature(uint8_t* sig) {
   char url[176];
   snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
-  prepareTlsClient(TLS_ROOTS_RENDER);
+  prepareTlsClient(RENDER_ROOTS_PEM);
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.useHTTP10(true);
@@ -2103,7 +2103,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  prepareTlsClient(TLS_ROOTS_RENDER);
+  prepareTlsClient(RENDER_ROOTS_PEM);
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -2193,7 +2193,7 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleep(false);
-  prepareTlsClient(TLS_ROOTS_RENDER);
+  prepareTlsClient(RENDER_ROOTS_PEM);
 
   int errCode = 0;
   char errMsg[96] = "";
