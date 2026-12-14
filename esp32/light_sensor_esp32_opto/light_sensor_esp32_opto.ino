@@ -30,7 +30,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "2.0.18";
+static const char* FW_VERSION = "2.0.19";
 static const char* BOARD_NAME = "ESP32 DOIT DevKit V1 (ESP-WROOM-32)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-Opto";
@@ -482,6 +482,13 @@ void prepareTlsClient(const char* rootsPem) {
   g_tlsClient.setCACert(rootsPem);
 }
 
+// GitHub stays unpinned on purpose: images are RSA-signed, the requests carry no secrets,
+// and this is the way to deliver new roots if a pinned one is replaced.
+void prepareOtaTlsClient() {
+  g_tlsClient.stop();
+  g_tlsClient.setInsecure();
+}
+
 void captureTlsError(char* dst, size_t dstSize) {
   if (!dst || dstSize == 0) return;
   dst[0] = '\0';
@@ -831,6 +838,10 @@ int fetchClaimCode() {
 }
 
 void handleHttpClaim() {
+  if (!hasValidPortalPassword()) {
+    g_diagServer.send(403, "text/plain; charset=utf-8", "Задайте пароль настройки платы в портале.\n");
+    return;
+  }
   if (!g_diagServer.authenticate("board", portalPassword())) {
     g_diagServer.requestAuthentication(BASIC_AUTH, "board");
     return;
@@ -1093,15 +1104,23 @@ bool saveConfig() {
 // ============================================================================
 // Server selection, OTA channel, provisioning and factory reset
 // ============================================================================
+void buildOtaUrl(char* dst, size_t size, const char* base) {
+  const char* slash = strrchr(base, '/');
+  if (!g_cfg.beta || !slash) {
+    strlcpy(dst, base, size);
+    return;
+  }
+  snprintf(dst, size, "%.*s/beta%s", static_cast<int>(slash - base), base, slash);
+}
+
 void applyEndpoints() {
   const char* server = g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER;
-  const char* channel = g_cfg.beta ? "beta" : "stable";
   snprintf(g_villageUrl, sizeof(g_villageUrl), "%s/api/meter", server);
   snprintf(g_villageLogUrl, sizeof(g_villageLogUrl), "%s/api/sensor-log", server);
   snprintf(g_villagePairUrl, sizeof(g_villagePairUrl), "%s/api/sensor/pair", server);
   snprintf(g_villageClaimUrl, sizeof(g_villageClaimUrl), "%s/api/sensor/claim-code", server);
-  snprintf(g_otaVersionUrl, sizeof(g_otaVersionUrl), "%s/api/ota/esp32/%s/version.txt", server, channel);
-  snprintf(g_otaBinUrl, sizeof(g_otaBinUrl), "%s/api/ota/esp32/%s/firmware.bin", server, channel);
+  buildOtaUrl(g_otaVersionUrl, sizeof(g_otaVersionUrl), OTA_VERSION_URL);
+  buildOtaUrl(g_otaBinUrl, sizeof(g_otaBinUrl), OTA_BIN_URL);
 }
 
 bool isValidServerUrl(const char* url) {
@@ -1177,10 +1196,15 @@ void setHouseCodeFromForm(const char* value) {
   diagLog("CFG", "Household code set in the setup portal");
 }
 
+bool hasValidPortalPassword() {
+  size_t len = strlen(g_cfg.portal_password);
+  return len >= 8 && len < sizeof(g_cfg.portal_password) && !isWeakPortalPassword(g_cfg.portal_password);
+}
+
 // Password typed by the owner in the setup portal; required when none is set yet, empty keeps existing.
 bool setPortalPasswordFromForm(const char* value) {
   size_t len = strlen(value);
-  if (len == 0) return strlen(g_cfg.portal_password) >= 8;
+  if (len == 0) return hasValidPortalPassword();
   if (len < 8 || len >= sizeof(g_cfg.portal_password) || isWeakPortalPassword(value)) return false;
   strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
   saveConfig();
@@ -1375,7 +1399,7 @@ void markProvisioned() {
 }
 
 const char* portalApPassword() {
-  return (g_provisioned && strlen(g_cfg.portal_password) >= 8) ? g_cfg.portal_password : "";
+  return (g_provisioned && hasValidPortalPassword()) ? g_cfg.portal_password : "";
 }
 
 uint32_t defaultPortalTimeoutSec() {
@@ -1475,7 +1499,7 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
   wm.addParameter(&pSec1);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
-  bool pwRequired = strlen(g_cfg.portal_password) < 8;
+  bool pwRequired = !hasValidPortalPassword();
   WiFiManagerParameter pBoardPw(
       "board_pw",
       pwRequired ? "Пароль настройки платы (обязательно, от 8 символов)"
@@ -1523,6 +1547,7 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     setHouseCodeFromForm(pHouseCode.getValue());
     saveConfig();
     if (labelOk && pwOk) break;
+    connected = false;
     if (labelOk) {
       strlcpy(labelNotice,
               "<div class='hint'><b>Пароль не сохранён:</b> задайте пароль от 8 символов, не из одинаковых.</div>",
@@ -1533,8 +1558,8 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
 
     diagLog("CFG", "Sensor label missing -> portal stays open");
     strlcpy(labelNotice,
-            "<div class='hint'><b>Улица не сохранена:</b> укажите название улицы (от 3 символов), "
-            "без номера дома.</div>",
+            pwOk ? "<div class='hint'><b>Улица не сохранена:</b> укажите название улицы (от 3 символов), без номера дома.</div>"
+                 : "<div class='hint'><b>Не сохранено:</b> укажите улицу (от 3 символов) и пароль платы (от 8 символов).</div>",
             sizeof(labelNotice));
     forcePortal = true;
   }
@@ -1992,18 +2017,10 @@ void onOtaProgress(int cur, int total) {
 
 static const size_t OTA_SIG_LEN = 256;
 
-void addOtaAuthHeaders(HTTPClient& http) {
-  http.addHeader("X-Meter-Token", g_cfg.village_token);
-  http.addHeader("X-Sensor-Id", g_sensorId);
-  if (g_cfg.sensor_secret[0] != '\0') {
-    http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
-  }
-}
-
 bool fetchOtaSignature(uint8_t* sig) {
   char url[176];
   snprintf(url, sizeof(url), "%s.sig", g_otaBinUrl);
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  prepareOtaTlsClient();
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.useHTTP10(true);
@@ -2012,7 +2029,6 @@ bool fetchOtaSignature(uint8_t* sig) {
   bool ok = false;
   int code = 0;
   if (http.begin(g_tlsClient, url)) {
-    addOtaAuthHeaders(http);
     code = http.GET();
     if (code == HTTP_CODE_OK) {
       WiFiClient* s = http.getStreamPtr();
@@ -2085,10 +2101,6 @@ void checkAndApplyOta() {
     diagLog("OTA", "Skip: WiFi down");
     return;
   }
-  if (!isVillageConfigured()) {
-    diagLog("OTA", "Skip: not paired");
-    return;
-  }
 
   stopDiagServer();
   releaseTlsClient();
@@ -2103,7 +2115,7 @@ void checkAndApplyOta() {
     return;
   }
 
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  prepareOtaTlsClient();
 
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -2118,7 +2130,6 @@ void checkAndApplyOta() {
     return;
   }
 
-  addOtaAuthHeaders(http);
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     char sslErr[64] = "";
@@ -2193,7 +2204,7 @@ void checkAndApplyOta() {
   }
 
   WiFi.setSleep(false);
-  prepareTlsClient(RENDER_ROOTS_PEM);
+  prepareOtaTlsClient();
 
   int errCode = 0;
   char errMsg[96] = "";
@@ -2216,7 +2227,6 @@ void checkAndApplyOta() {
     errCode = -1;
     strlcpy(errMsg, "http.begin failed", sizeof(errMsg));
   } else {
-    addOtaAuthHeaders(otaHttp);
     int code = otaHttp.GET();
     if (code != HTTP_CODE_OK) {
       errCode = code;
