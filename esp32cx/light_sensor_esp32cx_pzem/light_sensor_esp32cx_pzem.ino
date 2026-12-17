@@ -259,6 +259,7 @@ bool g_shouldSaveConfig = false;
 bool g_fsMounted = false;
 bool g_provisioned = false;
 bool g_setupWindowRequested = false;
+bool g_serialPortalRequested = false;
 RTC_NOINIT_ATTR uint32_t g_offlineRestartMagic;
 RTC_NOINIT_ATTR uint32_t g_offlineRestartCount;
 
@@ -1004,6 +1005,9 @@ void stopDiagServer() {
   yield();
 }
 
+void factoryReset();
+void saveProvisionedFlag(bool provisioned);
+
 void handleSerialCommands() {
   static char cmdBuf[128];
   static size_t cmdLen = 0;
@@ -1034,6 +1038,19 @@ void handleSerialCommands() {
           Serial.flush();
           delay(150);
           ESP.restart();
+        } else if (strcasecmp(cmdBuf, "PORTAL") == 0) {
+          diagLog("CFG", "Config portal requested via Serial");
+          g_serialPortalRequested = true;
+        } else if (strcasecmp(cmdBuf, "RESET_WIFI") == 0) {
+          diagLog("CFG", "Wi-Fi reset via Serial -> reopening setup portal");
+          g_provisioned = false;
+          saveProvisionedFlag(false);
+          WiFi.disconnect(true, true);
+          Serial.flush();
+          delay(200);
+          ESP.restart();
+        } else if (strcasecmp(cmdBuf, "FACTORY_RESET") == 0) {
+          factoryReset();
         } else {
           handleProvisionCommand(cmdBuf);
         }
@@ -2851,6 +2868,12 @@ void handleResetButton() {
 // Setup & Main Loop
 // ============================================================================
 void handleSetupWindowRequest() {
+  if (g_serialPortalRequested) {
+    g_serialPortalRequested = false;
+    runConfigPortal(true, SETUP_WINDOW_MS / 1000UL);
+    g_villagePendingSend = true;
+    return;
+  }
   if (!g_setupWindowRequested) return;
   g_setupWindowRequested = false;
   if (!g_provisioned) return;
