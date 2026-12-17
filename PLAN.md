@@ -1,61 +1,178 @@
-# PLAN: Миграция на ESP32 (Dual-Board: ESP32 + ESP8266)
+# PLAN: Датчик «свет есть/нет» + PZEM-004T v3 на ESP32-C3 Super Mini и XIAO ESP32-C6
 
-## Scope Lock (общий)
-- Вся генерация кода, CI-конфигов, веб-прошивальщика, Python-утилит, SVG-схемы и гайдов выполняется через `claude_bridge.py --mode edit --model sonnet`.
-- Контур `esp8266/` сохраняется для Pull-OTA работающих датчиков.
+## Цель
+Одна прошивка `3.0.x` для двух плат: Tenstar ROBOT ESP32-C3 Super Mini и Seeed XIAO ESP32-C6.
+- Оптопара определяет, есть ли свет.
+- PZEM-004T v3 по UART (Modbus-RTU, 9600 бод) измеряет сеть.
+- OTA с подписью обязательна.
+- Нужны схемы распиновки и пайки, а также прошивальщик: Rust `.exe` и веб-версия.
+
+## Решения (утверждены пользователем 2026-12-17)
+- Датчик напряжения: PZEM-004T v3 вместо ZMPT101B. Скетч на ZMPT101B (`esp32c6/light_sensor_esp32c6_opto/`) не трогаем.
+- Телеметрия: всё, что отдаёт PZEM: напряжение, ток, мощность, энергия, частота, коэффициент мощности.
+- Основа: новая ветка `feature/c3-xiao-pzem` от `feature/esp32c6-sensor` (`75bcde0`), в неё сразу вливается свежий `main`. Один скетч `esp32cx/light_sensor_esp32cx_pzem/`, распиновка в `board_pins.h`.
+- Ключи плат: `esp32c3` и `esp32c6xiao`. У каждой платы свои OTA-пути (`esp32c3/`, `esp32c6xiao/`), свой манифест и своя строка `board` в payload. Захардкоженное `doc["board"] = "esp32"` убрать.
+- Версии: `FW_VERSION` начинается с `3.0.0`, нумерация общая для обеих плат.
+- Питание:
+  - Основное: USB-зарядка 5 В → USB-C платы.
+  - PZEM: VCC от пина `5V` платы. Сигнал PZEM TX идёт на RX платы через делитель, ESP TX на PZEM RX подключается напрямую.
+  - Резерв: павербанк или мини-UPS на 5 В, на схеме показан пунктиром как вариант.
+- Прошивальщик: Rust (`tools/esp32_flasher_rs`) и веб (`docs/`). Плату пользователь выбирает вручную. Тип чипа (C3 или C6) проверяется перед записью.
+- Старый `PLAN.md` (миграция на ESP32 и Handoff) полностью заменяется этим планом, история остаётся в git.
+
+## Найдено при разведке (2026-12-17)
+- В `feature/esp32c6-sensor` нет 8 коммитов из `main`, среди них `05610b5`, `aeb65f8` (исправления по ревью, возврат публичного OTA с GitHub) и `ae90907` (`tools/build_local.py`). Поэтому в I0 сначала влить `main`. Ожидается конфликт в `promote-firmware.yml`.
+- Адрес OTA берётся из `secrets.h`. В `main` это `raw.githubusercontent.com/.../main/<board>/...`, то есть прямой GitHub. Значит, `ALLOWED_BOARDS` в `korotych-power-bot/app/ota_proxy.py:12` OTA не блокирует; это нужно только для приватного режима через прокси.
+- Сервер: `korotych-power-bot/api/schemas.py` `TelemetrySample {t:int, v:float 0..400}`, Pydantic по умолчанию отбрасывает лишние поля молча. Новые поля сэмпла (`i`, `p`, `e`, `f`, `pf`) безопасны для текущего сервера, но не сохраняются, пока его не доработают (I7).
+- CLI Antigravity не установлен (`%LOCALAPPDATA%\agy\bin\agy.exe` отсутствует), есть только IDE. Итерации делает Claude.
+- Тулчейн `C:\Users\POUL\esp-build` отсутствует.
+
+## Факты о платах (сверить с первоисточниками в I0, до этого [НЕ ПРОВЕРЕНО])
+- XIAO ESP32-C6:
+  - D0..D10 = GPIO0, 1, 2, 21, 22, 23, 16, 17, 19, 20, 18.
+  - UART: D6 = GPIO16 (TX), D7 = GPIO17 (RX).
+  - User LED на GPIO15, горит при низком уровне.
+  - RF-переключатель: GPIO3 `WIFI_ENABLE`, GPIO14 `WIFI_ANT_CONFIG`.
+  - BOOT на GPIO9.
+- ESP32-C3 Super Mini:
+  - Выведены GPIO0–10, 20, 21.
+  - LED на GPIO8, горит при низком уровне.
+  - BOOT на GPIO9. GPIO2, 8 и 9 — strapping, под оптопару и UART их не брать.
+  - USB — встроенный USB-Serial-JTAG.
+  - Известная проблема: Wi-Fi нестабилен на полной мощности передатчика.
+- PZEM-004T v3:
+  - TTL-сторона питается от 5 В, выход TX подтянут к 5 В.
+  - Делитель 1 кОм / 2 кОм (номиналы проверить на стенде).
+  - При пропаже сети PZEM молчит.
+- Флеш у обеих плат 4 МБ. Схема разделов обязана сохранить два OTA-слота.
 
 ## Iterations
-- [x] **Итерация 1 — Прошивка ESP32 и `.gitignore`**
-  - Scope Lock: `.gitignore`, `esp32/korotych_esp32_opto/korotych_esp32_opto.ino`, `esp32/korotych_esp32_opto/secrets.h.example`, `esp32/version.txt`
-  - Gate: `BOM=False` (48317 байт), `0` совпадений по ESP8266-символам (`ESP8266|BearSSL|getChipId|...`), `esp32/version.txt == '2.0.0\n'`; компиляция в CI `[НЕ ПРОВЕРЕНО]`.
-- [x] **Итерация 2 — CI/CD Workflows и Dual-Board Web Flasher (`docs/`)**
-  - Scope Lock: `.github/workflows/build-esp32.yml`, `.github/workflows/build-esp8266.yml`, `.github/workflows/build-flasher-exe.yml`, `docs/index.html`, `docs/manifest.json`, `docs/manifest-esp32.json`, `docs/manifest-esp8266.json`
-  - Gate: `json.load` успешен для `manifest-esp32.json` (`2.0.0`), `manifest-esp8266.json` (`1.0.15`), `manifest.json` (`2.0.0`); `yaml.safe_load` успешен для всех 3 workflow; прогон CI и отображение в браузере `[НЕ ПРОВЕРЕНО]`.
-- [x] **Итерация 3 — Dual-Board Python-утилиты (`tools/`)**
-  - Scope Lock: `tools/esp_flasher.py`, `tools/flash_esp.bat`, `tools/esp_auto_tester.py`, `tools/run_test.bat`, `tools/esp_log_grabber.py`
-  - Gate: `python -m py_compile` (exit 0) и `--self-test` на `esp_flasher.py`, `esp_auto_tester.py`, `esp_log_grabber.py` -> `PASS`.
-- [x] **Итерация 4 — Документация, 30-pin ESP32 SVG-схема и гайды (`README.md`, `.agents/`)**
-  - Scope Lock: `README.md`, `.agents/ESP32_Wiring_Diagram.svg`, `.agents/ESP32_Wiring_Guide.html`, `.agents/ESP32_NoSolder_Dummy_Guide.html`, `.agents/ESP32_Test_Guide.md`, `.agents/ESP32_Test_Guide.html`, `.agents/ESP32_AutoTester_Guide.md`, `.agents/ESP32_AutoTester_Guide.html`, `.agents/Korotych_ESP32_Flasher_Kit/Инструкция_прошивки_ESP32.html`, `.agents/HANDOFF.md`
-  - Gate: `xml.etree.ElementTree.parse` -> `{http://www.w3.org/2000/svg}svg`; все 6 HTML в UTF-8 непустые и содержат `D13`; утилиты синхронизированы в `.agents/Korotych_ESP32_Flasher_Kit/`; отрисовка и ссылки в браузере `[НЕ ПРОВЕРЕНО]`.
+
+### [~] I0 — Ветка, слияние с main, тулчейн, факты о платах (opus)
+Scope Lock: `PLAN.md` (заменяется этим файлом), `.github/workflows/promote-firmware.yml` (только разрешение конфликта слияния), `esp32cx/docs/board_facts.md` (новый); вне репозитория — `C:\Users\POUL\esp-build\`.
+Gate:
+- `git branch --show-current` = `feature/c3-xiao-pzem`.
+- `git merge-base --is-ancestor main HEAD` и `... 75bcde0 HEAD`: оба exit 0.
+- `arduino-cli core list` показывает `esp32:esp32 3.3.13`; `arduino-cli lib list` показывает `PZEM-004T-v30` с закреплённой версией.
+- grep `boards.txt` подтверждает FQBN C3 (`CDCOnBoot=cdc`) и `XIAO_ESP32C6`, а также наличие у обеих схемы разделов с двумя OTA-слотами.
+- grep `variants/XIAO_ESP32C6/` показывает, управляет ли ядро GPIO3/GPIO14 само (`initVariant`).
+- В `board_facts.md` у каждого пина указан URL первоисточника.
+Steps:
+1. `git status`: неотслеживаемые `tomzn_tob9_vap/` и `ota_public — копия.pem` переключение не затрагивает.
+2. `git checkout -b feature/c3-xiao-pzem feature/esp32c6-sensor`, `git merge main`, разрешить конфликты.
+3. Заменить `PLAN.md` содержимым этого файла и удалить `PLAN_C3_XIAO.md`.
+4. Восстановить `C:\Users\POUL\esp-build` (arduino-cli, core 3.3.13, библиотека `PZEM-004T-v30` от mandulaj), только из официальных индексов. Путь и FQBN сверить с `tools/build_local.py`.
+5. Собрать факты в `board_facts.md`. Расхождения с разделом «Факты» вынести пользователю.
+Budget: M
+Evidence (2026-12-17):
+- Ветка `feature/c3-xiao-pzem`; `merge-base --is-ancestor` main и 75bcde0 → exit 0. `git merge main` прошёл без конфликтов, `promote-firmware.yml` не менялся.
+- Тулчейн: `C:\Users\POUL\esp-build\bin\arduino-cli.exe` 1.6.0 (sha256 сверен), конфиг `C:\Users\POUL\esp-build\arduino-cli.yaml`. `core list` → esp32:esp32 3.3.13. `lib list` → `PZEM004Tv30` 1.2.1 (так называется в индексе, автор mandulaj).
+- FQBN C3: `esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=default`. FQBN XIAO: `esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc,PartitionScheme=default`. Разделы `default`: app0/app1 по 0x140000 = 1 310 720 байт.
+- Ядро XIAO само ставит GPIO3=LOW (RF вкл.) и GPIO14=LOW (встроенная антенна) в `variant.cpp` `initVariant()` до `setup()`. В I1 пункт 3 сводится к необязательному переключению на внешнюю антенну.
+- Расхождения с «Фактами» (подробно в `esp32cx/docs/board_facts.md`): полярность светодиодов обеих плат не подтверждена; список выведенных GPIO у C3 и BOOT=GPIO9 подтверждены только картинкой и esptool docs; нестабильность Wi-Fi C3 без первоисточника; GPIO8 на C3 должен быть HIGH только в режиме загрузчика; 5 В PZEM питает только оптопары TTL.
+- Для I3, `tools/build_local.py`: arduino-cli ищется только в PATH и `C:\Program Files\Arduino CLI\`; `compile` вызывается без `--config-file`; `find_boot_app0` смотрит только в `%LOCALAPPDATA%\Arduino15`; в `BOARDS` нет C3/C6; merge-bin захардкожен `--chip esp32` и загрузчик по 0x1000 (у C3/C6 0x0); ядро esp8266 не установлено. Обход без правки: `ARDUINO_CONFIG_FILE=C:\Users\POUL\esp-build\arduino-cli.yaml` и `esp-build\bin` в PATH.
+- NOT VERIFIED: тестовая компиляция (будет в I1), PDF-даташиты Espressif (взяты HTML-страницы), номиналы делителя PZEM (нужен стенд). Ревью не требуется: изменён только документ.
+
+### [ ] I1 — Скетч на две платы и распиновка (opus)
+Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/{light_sensor_esp32cx_pzem.ino, board_pins.h, ota_pubkey.h, tls_roots.h, secrets.h.example}` (новые), `.gitignore`.
+Gate:
+- `arduino-cli compile` для обеих FQBN, exit 0. Размер образа меньше OTA-слота (цифры в отчёте).
+- grep `analogReadMilliVolts|ZMPT|PIN_VOLTAGE` = 0.
+- grep `doc\["board"\]` даёт только `BOARD_ID`.
+- `secrets.h.example` указывает OTA на `.../main/esp32c3/` и `.../main/esp32c6xiao/`.
+Steps:
+1. Взять C6-скетч после слияния с `main` и удалить ZMPT101B.
+2. `board_pins.h`: ветки по `CONFIG_IDF_TARGET_ESP32C3` и `ARDUINO_XIAO_ESP32C6`; `BOARD_ID`, `PIN_OPTO`, `PIN_PZEM_RX`, `PIN_PZEM_TX`, `PIN_LED`, `LED_ACTIVE_LOW`.
+3. XIAO: инициализировать RF-переключатель, только если этого не делает ядро. Выбор антенны вынести в настраиваемую константу.
+4. C3: мощность передатчика Wi-Fi вынести в настраиваемую константу (стартовое значение `WIFI_POWER_8_5dBm`).
+5. Указать `FW_VERSION "3.0.0"`.
+Budget: L
+
+### [ ] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
+Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `board_pins.h`.
+Gate:
+- Обе FQBN компилируются, exit 0.
+- Расчёт худшего случая payload (120 сэмплов со всеми полями) укладывается в буфер; цифры в отчёте.
+- Сэмпл: `{t, v, i, p, e, f, pf}`. Поля `t` и `v` совпадают со схемой сервера `TelemetrySample` (`v` в пределах 0..400).
+- `review` без Blocker/Major.
+Steps:
+1. Работа с PZEM через `HardwareSerial(1)` на пинах из `board_pins.h`. Интервал опроса и таймаут — настраиваемые константы.
+2. Если PZEM молчит, сэмпл не добавляется, а в meter-payload уходит `pzem_ok:false`. Состояние света определяется только оптопарой.
+3. Показать значения PZEM на диагностической странице платы.
+Budget: L
+
+### [ ] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
+Scope Lock: `.github/workflows/build-esp32cx.yml` (новый), `.github/workflows/promote-firmware.yml`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt` (новые), `tools/build_local.py`, `tools/ota_keys.py`.
+Gate:
+- `yaml.safe_load` проходит для обоих workflow.
+- `build_local.py` собирает и подписывает обе платы, `ota_keys.py` проверяет подпись (verify OK).
+- Образ для другой платы отклоняется: проверка chip id в заголовке ESP-IDF и разные OTA-пути по `BOARD_ID`. Подтверждается чтением кода, на железе [НЕ ПРОВЕРЕНО].
+- `review` без Blocker/Major.
+Steps:
+1. Workflow с matrix из двух FQBN по образцу `build-esp32c6.yml`, публикация в `esp32c3/beta/` и `esp32c6xiao/beta/`.
+2. Добавить ключи плат в `promote-firmware.yml`.
+3. Подпись тем же ключом. Секреты в репозиторий не попадают.
+Budget: M
+
+### [ ] I4 — Rust-прошивальщик (opus)
+Scope Lock: `tools/esp32_flasher_rs/src/{cli,config,flasher,gui,i18n,github}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`.
+Gate:
+- `cargo test`: все тесты зелёные, есть новые тесты на выбор платы и сверку chip id.
+- `cargo build --release`, exit 0.
+Steps:
+1. Новые цели: «C3 Super Mini» → `esp32c3`, «XIAO ESP32-C6» → `esp32c6xiao`, выбор вручную в GUI и CLI.
+2. Если выбранная плата не совпадает с реальным чипом, запись не начинается, выводится понятный текст (ru/uk).
+3. Подсказка по режиму загрузки: зажать BOOT и подключить USB.
+Budget: M
+
+### [ ] I5 — Веб-прошивальщик (main session, визуально) (opus)
+Scope Lock: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые).
+Gate:
+- `json.load` проходит для обоих манифестов, `chipFamily` = `ESP32-C3` / `ESP32-C6`.
+- Версия esp-web-tools в `docs/vendor` поддерживает C3 и C6 (grep).
+- Свежий скриншот: выбор платы виден, подставляется нужный манифест.
+- Живой веб-прошивальщик появится только после merge в `main` (GitHub Pages), до этого [НЕ ПРОВЕРЕНО].
+Budget: S
+
+### [ ] I6 — Схемы распиновки и пайки (main session, визуально) (opus)
+Scope Lock: `esp32cx/wiring_c3_supermini.svg`, `esp32cx/wiring_xiao_c6.svg`, `esp32cx/assembly.html` (новые).
+Gate:
+- `xml.etree` парсит оба SVG.
+- Скрипт сверяет GPIO в SVG с `board_pins.h`: 0 расхождений.
+- Свежий скриншот каждой схемы сравнён с распиновкой из `board_facts.md`.
+Steps:
+1. На каждой схеме:
+   - USB-зарядка 5 В → USB-C;
+   - пин `5V` → PZEM VCC, GND общий;
+   - PZEM TX → делитель → RX платы, TX платы → PZEM RX;
+   - оптопара → `PIN_OPTO`;
+   - токовый трансформатор PZEM;
+   - павербанк или мини-UPS на 5 В пунктиром.
+2. `assembly.html` по образцу `esp32c6/assembly.html`: порядок пайки, проверка мультиметром без сети, предупреждения о 230 В. Отдельно отметить, что без UPS при пропаже сети плата сама теряет питание и сервер видит тишину.
+Budget: M
+
+### [ ] I7 — Контракт для сервера (opus)
+Scope Lock: `esp32cx/SERVER_CONTRACT.md` (новый).
+Gate: точные правки `korotych-power-bot` с файлами и строками:
+- `api/schemas.py` `TelemetrySample`: `i`, `p`, `e`, `f`, `pf` с типами, единицами и пределами;
+- хранение и график;
+- `app/ota_promote.py:14` `BOARDS`;
+- `app/ota_proxy.py:12` `ALLOWED_BOARDS` (для приватного OTA).
+Steps: описать контракт и предложить пользователю отдельную сессию в `korotych-power-bot`.
+Budget: S
 
 ## Verification Gate (финальный)
-- `git status --short` и `git diff --stat` в рамках Scope Lock.
-- Все `--self-test` и синтаксические/XML/JSON проверки пройдены после финальной правки.
-- Сборка `.ino` в CI (`esp32:esp32:esp32`) и физическая прошивка по `COM5` — не выполняются локально без `arduino-cli`/согласия пользователя (отмечаются как `[НЕ ПРОВЕРЕНО]`).
+- `git diff --stat main...HEAD` только в пределах Scope Lock. `tomzn_tob9_vap/`, `ota_public — копия.pem` и `dist/*.exe` не коммитятся.
+- Обе FQBN компилируются; подписи проверены `ota_keys.py`; `cargo test` зелёный; JSON и YAML парсятся.
+- [НЕ ПРОВЕРЕНО до стенда]:
+  - прошивка на реальных платах;
+  - живое OTA;
+  - показания PZEM и номиналы делителя;
+  - стабильность Wi-Fi на C3;
+  - внешняя антенна XIAO;
+  - сохранение новых полей сервером (до I7).
 
 ## Handoff
-### Current State (2026-12-02)
-- Repos: `C:\Antigravity_project\ESP_bot_lightning` (firmware/tools) and `C:\Antigravity_project\korotych-power-bot` (bot server, Render free, SQLite ephemeral, backup via Telegram).
-- Merged to ESP `main`: PR #6 (unbrand Korotych → "Light Sensor", AP `Light-Sensor-Setup`, sketch dirs `light_sensor_esp32_opto` / `light_sensor_esp8266_opto`, required street field + house-number stripping, flasher board detection, portable settings), PR #7 (flasher rejects ESP8285). Beta: ESP32 2.0.8, ESP8266 1.0.28. Stable not promoted yet.
-- In progress (committed locally, NOT pushed, NOT compiled): branch `feature/ota-auto-promote` in BOTH repos.
-  - ESP `07f8b6d`: meter payload adds `board`, `ota_channel`, `uptime_sec` (esp_timer_get_time / micros64), `reset_reason` (`g_bootResetReason`); `static char payload[512]`; `#include <esp_timer.h>`; `promote-firmware.yml` input `expected_version` (fails if beta/version.txt differs); FW ESP32 2.0.9, ESP8266 1.0.29.
-  - Bot `4003155`: `app/ota_promote.py` (OtaPromoter, build_promoter, dispatch_promote_sync, handle_promote_decision), hook `_note_ota_promote` in `app/webhook.py::_handle_meter` after `journal.note_sensor_report`, `rt.ota_promoter` built in `app/handlers.py` after `app.bot_data["rt"] = rt`, `AppRuntime.ota_promoter` in `app/services.py`, tests `tests/test_ota_promote.py`.
-### Modified Files (feature/ota-auto-promote)
-- ESP: `esp32/light_sensor_esp32_opto/light_sensor_esp32_opto.ino`, `esp8266/light_sensor_esp8266_opto/light_sensor_esp8266_opto.ino`, `.github/workflows/promote-firmware.yml`.
-- Bot: `app/ota_promote.py` (new), `app/config.py`, `app/handlers.py`, `app/services.py`, `app/webhook.py`, `render.yaml`, `tests/test_ota_promote.py` (new).
-### Env & Schema
-- Env: `GITHUB_PROMOTE_TOKEN` (fine-grained PAT, repo ESP_bot_lightning, Actions RW; absent → feature off), `OTA_PROMOTE_ENABLED`=true, `OTA_PROMOTE_REPO`=ancenter912-oss/ESP_bot_lightning, `OTA_PROMOTE_MIN_SENSORS`=1, `OTA_PROMOTE_SOAK_HOURS`=48, `OTA_PROMOTE_MAX_GAP_SEC`=300, `OTA_PROMOTE_RETRY_SEC`=3600. Versions TTL reuses `ESP_OTA_CHECK_TTL_SEC`.
-- SQLite: no new tables; JSON in `bot_state` key `ota_promote_state` = {board: {version, sensors{sid:{start,last_seen,label,uptime}}, failed, promoted_at, retry_at}}. Lost on Render redeploy (soak restarts).
-- No new deps.
-### Key Decisions & Dead Ends
-- Rule (user choice): ≥1 sensor on current beta (beta > stable), online 48 h, no gap > 300 s → dispatch `promote-firmware.yml` with `{board, expected_version}`; notify admins via `safe_send_message`.
-- Crash reasons block the version: ESP32 `Exception/Panic|Interrupt WDT|Task WDT|Other WDT`; ESP8266 `Exception|Hardware Watchdog|Software Watchdog`. Power On/Brownout/Software Restart are not crashes. Crash ignored once `promoted_at` set.
-- Tracking continues during pending/retry (bug fixed: early return lost last_seen → soak reset).
-- Bot baseline: 2 tests fail on clean `main` too (`test_runtime_backup_restores_gav_and_announces_missed_schedule_change`, `test_kooz_drives_gav_and_broadcasts_once`) — not ours.
-- External names kept: `korotych-power-bot.onrender.com`, `@KorotychLightbot`, `@korotych_dev_bot`, `~/.korotych-ota`.
-- Known gap: bot `esp_ota_version_url` checks only esp8266 stable (pre-existing).
-- No local arduino-cli/g++: firmware compiles only in CI (push to `feature/**`).
-### Exact Next Step
-- DONE: ESP PR #8 pushed, CI compile ESP32/ESP8266 4/4 pass. Bot PR #12 pushed, pytest 11/11; soak default changed to 24 h (`app/config.py`, `render.yaml`).
-- MERGED 2026-12-02: ESP PR #8 (`ffa2949`, CI published beta ESP32 2.0.9 / ESP8266 1.0.29; stable still 2.0.5 / 1.0.27), bot PR #12 (`31f7461`). User set `GITHUB_PROMOTE_TOKEN` + `OTA_PROMOTE_SOAK_HOURS=24` on Render. `/health` = 200, deployed commit NOT VERIFIED.
-1. Keep one test board per type on `--channel beta`; after ~24 h check admin notification + `promote-firmware.yml` run in Actions. Test guide: `.agents/OTA_AutoPromote_Test_Guide.html`.
-- Branch `feature/flasher-auto-board`: `tools/esp_flasher.py` `--board auto` (default; GUI "Auto" radio): per-port `resolve_board` inside the worker process, `prepare_firmware`/`fetch_firmware_set` download both boards' firmware (one board unavailable → only its ports fail with `no_board_firmware`). Self-test PASS; real `resolve_board('COM4')` → esp8266; GUI checked by screenshot. NOT VERIFIED: real flash in auto mode, EXE build. Gotcha: `detect_board(log_cb=None)` recurses (`_emit` prints into the esptool capture stream) — always pass a log_cb.
-- Scope Lock: files listed in Modified Files only. NOT VERIFIED: firmware compile, real GitHub dispatch, end-to-end on hardware.
-
-## Audit fixes (feature/audit-fixes)
-
-- [x] E1 CI, commit 9af8be4. Verified: YAML parses (PyYAML safe_load, 4 files); SHAs from git ls-remote; versions from pip index. NOT VERIFIED: real workflow runs on GitHub. Owner: create environment `ota-signing` (Settings > Environments), add required reviewers; builds on feature branches will also wait for approval. ESP8266 PORTAL_PASSWORD check skipped (sketch does not use it at build time).
-- [x] E2 Flasher, commit 69a0ac9. Verified: py_compile, `--self-test` PASS, manual downgrade-refusal check offline. NOT VERIFIED: real flashing, flash_esp.bat run, EXE build.
-- [x] E3 Web flasher, commit fb46bb8. esp-web-tools 10.5.2 + SRI on entry module only (its dynamic imports are not covered by SRI). Manifests unchanged: they point to stable (esp32 2.0.5, esp8266 1.0.27) on mutable `main` raw URLs and are rewritten by promote-firmware.yml. NOT VERIFIED: browser load of the page with SRI.
-- E1 follow-up d5d7731: `environment: ota-signing` removed from signing jobs (user: no environment for now, may return later). SHA/pip pins kept.
-- [ ] Double-check fixes (uncommitted): `SecurityStopError(RuntimeError)` for `sig_hard_stop`/`local_downgrade`, re-raised by `fetch_firmware_set` (auto mode); `--self-test` covers GitHub bad signature with valid local copy, local downgrade vs remote 9.9.9, auto-mode re-raise; `flash_esp.bat` checks `serial.__version__ == '3.5'`; esp-web-tools 10.5.2 vendored to `docs/vendor/esp-web-tools-10.5.2/` (24 js + LICENSE, Apache-2.0, ~609 KB, no runtime CDN URLs), `docs/index.html` loads it same-origin, SRI/unpkg removed. Verified: py_compile, `--self-test` PASS. NOT VERIFIED: browser load on GitHub Pages, `flash_esp.bat` run.
+- Current State: I0 выполнена, `[~]` ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`, `main` влит.
+- Modified Files: `PLAN.md`, `esp32cx/docs/board_facts.md`; вне репозитория `C:\Users\POUL\esp-build\`.
+- Exact Next Step: I1 — скетч `esp32cx/light_sensor_esp32cx_pzem/` на две FQBN из Evidence I0, компилировать с `--config-file C:\Users\POUL\esp-build\arduino-cli.yaml`.
