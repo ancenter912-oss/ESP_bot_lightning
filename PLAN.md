@@ -76,7 +76,7 @@ Evidence (2026-12-17):
 - Для I3, `tools/build_local.py`: arduino-cli ищется только в PATH и `C:\Program Files\Arduino CLI\`; `compile` вызывается без `--config-file`; `find_boot_app0` смотрит только в `%LOCALAPPDATA%\Arduino15`; в `BOARDS` нет C3/C6; merge-bin захардкожен `--chip esp32` и загрузчик по 0x1000 (у C3/C6 0x0); ядро esp8266 не установлено. Обход без правки: `ARDUINO_CONFIG_FILE=C:\Users\POUL\esp-build\arduino-cli.yaml` и `esp-build\bin` в PATH.
 - NOT VERIFIED: тестовая компиляция (будет в I1), PDF-даташиты Espressif (взяты HTML-страницы), номиналы делителя PZEM (нужен стенд). Ревью не требуется: изменён только документ.
 
-### [~] I1 — Скетч на две платы и распиновка (opus)
+### [x] I1 — Скетч на две платы и распиновка (opus)
 Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/{light_sensor_esp32cx_pzem.ino, board_pins.h, ota_pubkey.h, tls_roots.h, secrets.h.example}` (новые), `.gitignore`.
 Gate:
 - `arduino-cli compile` для обеих FQBN, exit 0. Размер образа меньше OTA-слота (цифры в отчёте).
@@ -104,7 +104,7 @@ Evidence (2026-12-17):
 - Review (reviewer, opus): Blocker 0. Major 1 — схема разделов в плане, исправлено в Evidence I0. Minor 2 — комментарий про UART и `.gitignore`, исправлены. После исправления C3 пересобран, exit 0.
 - NOT VERIFIED: железо (полярность LED, мощность Wi-Fi C3 8.5 dBm, внешняя антенна XIAO, выбранные пины); XIAO не пересобран после правки комментариев.
 
-### [ ] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
+### [~] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
 Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `board_pins.h`.
 Gate:
 - Обе FQBN компилируются, exit 0.
@@ -116,6 +116,20 @@ Steps:
 2. Если PZEM молчит, сэмпл не добавляется, а в meter-payload уходит `pzem_ok:false`. Состояние света определяется только оптопарой.
 3. Показать значения PZEM на диагностической странице платы.
 Budget: L
+Evidence (2026-12-17):
+- Компиляция `min_spiffs` (FQBN из I0): C3 exit 0, 1 424 407 / 1 966 080 (72%); XIAO exit 0, 1 402 175 / 1 966 080 (71%).
+- PZEM: `new PZEM004Tv30(Serial1, PIN_PZEM_RX, PIN_PZEM_TX)` в `setup()`. `pollPzem()` сначала вычищает `Serial1`, потом запрашивает `voltage()` (одно чтение Modbus на опрос, остальные геттеры берут кэш библиотеки 200 мс). При первом NAN опрос прерывается. Каждое значение проходит `isfinite`, `v` ограничено 0..400, энергия в кВт·ч.
+- Молчание PZEM считается по числу неудачных чтений подряд, а не по времени. Сэмпл `{t,v,i,p,e,f,pf}` (ino:2125–2131) пишется только при свежем ответе. При молчании в meter-payload уходит `pzem_ok:false`, а `mainsVolts()` = 0. Свет определяет только оптопара.
+- Изменение поведения: во время отключения на графике сервера разрыв, а не точки v=0.
+- Худший случай payload: 120 сэмплов = 9 912 Б, верхняя граница 11 592 Б. Лимит сервера 32 768 Б (`korotych-power-bot/api/app.py:205`), `max_length=120` (`api/schemas.py:256`).
+- Буферы: `METER_PAYLOAD_BYTES` 512→640 (худший случай 508 Б), `STATUS_SUMMARY_BYTES` 1024→1280 (худший 1 237 Б).
+- Inspector: `PZEM_POLL_MS=1000`, `PZEM_SILENT_POLL_MS=5000`, `PZEM_SILENT_FAILS=3`, `PZEM_MAX_AMPS=100`, `PZEM_MAX_WATTS=23000`, `PZEM_MAX_KWH=999999`, `PZEM_MAX_HZ=99.9`, `PZEM_MAX_PF=1.0` (ino:65–72). `READ_TIMEOUT` 100 мс зашит в библиотеку: молчащий PZEM блокирует `loop()` на 100 мс раз в 5 с.
+- `/status`: строки `pzem_ok` (давность ответа, счётчики ok/fail) и `pzem_last` (V, A, W, kWh, Hz, pf).
+- Review (reviewer, opus):
+  - Раунд 1: Major — не очищался буфер `Serial1`, и один мусорный байт навсегда сдвигал кадры. Исправлено в ino:2039.
+  - Раунд 2: Blocker 0, Major 0, Minor 0.
+- Для I7: `/api/meter` разбирается как dict, `pzem_ok` безопасен. Сервер уже принимает `voltage` в `/api/meter` (`app.py:486`), прошивка его не шлёт.
+- NOT VERIFIED: железо (ответы PZEM, делитель, UART1 на 20/21 и 16/17, восстановление после помех); куча на устройстве (`JsonDocument` около 14–15 КБ плюс строка до 11.6 КБ); сохранение новых полей сервером.
 
 ### [ ] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
 Scope Lock: `.github/workflows/build-esp32cx.yml` (новый), `.github/workflows/promote-firmware.yml`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt` (новые), `tools/build_local.py`, `tools/ota_keys.py`.
@@ -189,6 +203,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0 `[x]`. I1 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
-- Modified Files: `esp32cx/light_sensor_esp32cx_pzem/*` (`secrets.h` не в git), `.gitignore`, `PLAN.md`.
-- Exact Next Step: I2 — PZEM через `HardwareSerial(1)` на `PIN_PZEM_RX/TX`; библиотека `PZEM004Tv30` 1.2.1. Компилировать обе FQBN `min_spiffs` из Evidence I0 с `--config-file C:\Users\POUL\esp-build\arduino-cli.yaml`.
+- Current State: I0 и I1 `[x]`. I2 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
+- Modified Files: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `PLAN.md`.
+- Exact Next Step: I3 — workflow `build-esp32cx.yml` и `build_local.py`. Взять FQBN `min_spiffs` из I0, у XIAO с override `build.partitions`/`upload.maximum_size`. Исправить проблемы `build_local.py` из I0 Evidence: путь к arduino-cli, `--config-file`, `boot_app0`, `--chip` и смещение загрузчика 0x0. В CI поставить библиотеки `PZEM004Tv30@1.2.1`, ArduinoJson 7.3.0, WiFiManager 2.0.17.

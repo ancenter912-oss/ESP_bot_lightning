@@ -9,6 +9,7 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
+#include <PZEM004Tv30.h>
 #include <esp_system.h>
 #include <esp_ota_ops.h>
 #include <Preferences.h>
@@ -57,7 +58,19 @@ static const uint16_t TELEMETRY_MIN_SEC = 5;
 static const uint16_t TELEMETRY_MAX_SEC = 300;
 static const uint32_t TELEMETRY_UNCLAIMED_RETRY_MS = 60000;
 static const uint32_t TELEMETRY_DENIED_RETRY_MS = 600000UL;
-static const float TELEMETRY_MAX_VOLTS = 400.0f;
+static const float TELEMETRY_MAX_VOLTS = 400.0f;            // server TelemetrySample.v limit
+
+// PZEM-004T v3 (library PZEM004Tv30 1.2.1). A failed read blocks loop() for the library READ_TIMEOUT
+// (100 ms, fixed in the library .cpp), so a silent meter is polled less often.
+static const uint32_t PZEM_POLL_MS = 1000;                 // read interval while the meter answers
+static const uint32_t PZEM_SILENT_POLL_MS = 5000;          // read interval while it is silent (mains off)
+static const uint8_t PZEM_SILENT_FAILS = 3;                // failed reads in a row -> pzem_ok=false, volts=0
+static const float PZEM_MAX_AMPS = 100.0f;                 // 100 A version range
+static const float PZEM_MAX_WATTS = 23000.0f;              // 230 V x 100 A
+static const float PZEM_MAX_KWH = 999999.0f;               // below 1e7 so JSON never uses exponent form
+static const float PZEM_MAX_HZ = 99.9f;
+static const float PZEM_MAX_PF = 1.0f;
+static_assert(PZEM_POLL_MS > 250, "PZEM library serves a 200 ms cached frame; faster polls read stale data");
 
 // ============================================================================
 // Timing, Watchdog & Diagnostics Constants
@@ -88,6 +101,8 @@ static const char* NTP_SERVER_PRIMARY = "pool.ntp.org";
 static const char* NTP_SERVER_SECONDARY = "time.google.com";
 static const char* TIME_FALLBACK_URL = "http://connectivitycheck.gstatic.com/generate_204";  // when NTP is blocked
 static const uint32_t HTTP_TIMEOUT_MS = 10000;             // 10 sec HTTP timeout
+static const size_t METER_PAYLOAD_BYTES = 640;             // worst case ~508 B (label fully escaped)
+static const size_t STATUS_SUMMARY_BYTES = 1280;           // /status text; worst case ~1240 B with all counters at max
 
 static const uint32_t MIN_FREE_HEAP_BYTES = 32000;         // Software WDT heap floor
 static const uint32_t MIN_OTA_FREE_HEAP_BYTES = 60000;     // Minimum heap before starting OTA TLS
@@ -317,15 +332,47 @@ int8_t g_voltsZone = 0;
 int8_t g_voltsPendingZone = 0;
 uint32_t g_voltsPendingSinceMs = 0;
 
-// Mains voltage from the meter; 0 = no reading (meter not attached yet or silent).
-float g_mainsVolts = 0.0f;
+// PZEM-004T v3 on Serial1 = HardwareSerial(1), remapped to PIN_PZEM_RX/TX in setup(). UART0 stays with the IDF console.
+struct PzemReading {
+  float v;   // V
+  float i;   // A
+  float p;   // W
+  float e;   // kWh
+  float f;   // Hz
+  float pf;  // power factor
+};
+PZEM004Tv30* g_pzem = nullptr;
+PzemReading g_pzemLast = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+uint32_t g_pzemLastOkMs = 0;   // 0 = no valid reply yet
+uint32_t g_pzemLastPollMs = 0;
+uint32_t g_pzemReadSeq = 0;    // increments on every valid reply
+uint32_t g_pzemOkCount = 0;
+uint32_t g_pzemFailCount = 0;
+uint8_t g_pzemFailStreak = 0;  // failed reads since the last valid reply
+bool g_pzemLoggedOk = false;
 
-float mainsVolts() {
-  return g_mainsVolts;
+// The mains is the PZEM's own supply: no reply usually means no mains. Light state stays opto-only.
+// Counted in failed reads, not elapsed time, so a long blocking TLS call in loop() is not taken for silence.
+bool pzemOk() {
+  return g_pzemLastOkMs != 0 && g_pzemFailStreak < PZEM_SILENT_FAILS;
 }
 
-uint32_t g_telemetryTimes[TELEMETRY_CAPACITY];
-float g_telemetryVolts[TELEMETRY_CAPACITY];
+// Mains voltage from the meter; 0 = no reading (meter silent or not attached).
+float mainsVolts() {
+  return pzemOk() ? g_pzemLast.v : 0.0f;
+}
+
+struct TelemetrySample {
+  uint32_t t;
+  float v;
+  float i;
+  float p;
+  float e;
+  float f;
+  float pf;
+};
+TelemetrySample g_telemetry[TELEMETRY_CAPACITY];
+uint32_t g_telemetryPzemSeq = 0;
 uint8_t g_telemetryCount = 0;
 uint32_t g_telemetryLastSampleMs = 0;
 uint32_t g_telemetryLastSendMs = 0;
@@ -694,6 +741,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
   updateHeapStats();
   uint32_t heapNow = ESP.getFreeHeap();
   uint32_t blockNow = ESP.getMaxAllocHeap();
+  long pzemAgeSec = g_pzemLastOkMs == 0 ? -1L : static_cast<long>((uint32_t)(millis() - g_pzemLastOkMs) / 1000UL);
   snprintf(buf, bufSize,
            "=== Light Sensor ESP32 Diagnostics ===\n"
            "fw_version: %s\n"
@@ -703,6 +751,8 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            "uptime_sec: %lu\n"
            "mains_220v: %s\n"
            "mains_volts: %.0f V\n"
+           "pzem_ok: %s (last_reply=%ld s ago, reads ok=%lu fail=%lu)\n"
+           "pzem_last: %.1f V | %.3f A | %.1f W | %.3f kWh | %.1f Hz | pf %.2f\n"
            "home_telemetry: ok=%lu last_http=%d buffered=%u\n"
            "wifi_status: %d (ip=%s, rssi=%d dBm, disc=%lu, last_disc_reason=%u)\n"
            "heap_now: %u B (min_seen=%u B)\n"
@@ -720,6 +770,16 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            static_cast<unsigned long>(millis() / 1000UL),
            g_mainsState ? "ON" : "OFF",
            mainsVolts(),
+           pzemOk() ? "true" : "false",
+           pzemAgeSec,
+           static_cast<unsigned long>(g_pzemOkCount),
+           static_cast<unsigned long>(g_pzemFailCount),
+           g_pzemLast.v,
+           g_pzemLast.i,
+           g_pzemLast.p,
+           g_pzemLast.e,
+           g_pzemLast.f,
+           g_pzemLast.pf,
            static_cast<unsigned long>(g_telemetryOkCount),
            g_telemetryHttpCode,
            static_cast<unsigned int>(g_telemetryCount),
@@ -762,7 +822,7 @@ void streamFileToSerial(const char* path) {
 }
 
 void dumpDiagnosticsToSerial() {
-  char summary[1024];
+  char summary[STATUS_SUMMARY_BYTES];
   formatStatusSummary(summary, sizeof(summary));
   Serial.println(F("----- BEGIN ESP32 DIAG DUMP -----"));
   Serial.print(summary);
@@ -814,7 +874,7 @@ void handleHttpStatus() {
     g_diagServer.send(200, "text/plain; charset=utf-8", brief);
     return;
   }
-  char summary[1024];
+  char summary[STATUS_SUMMARY_BYTES];
   formatStatusSummary(summary, sizeof(summary));
   g_diagServer.send(200, "text/plain; charset=utf-8", summary);
 }
@@ -827,7 +887,7 @@ void handleHttpDiagDownload() {
   g_diagServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
   g_diagServer.send(200, "text/plain; charset=utf-8", "");
 
-  char summary[1024];
+  char summary[STATUS_SUMMARY_BYTES];
   formatStatusSummary(summary, sizeof(summary));
   g_diagServer.sendContent(summary);
   g_diagServer.sendContent("\n--- PERSISTED LOGS ---\n");
@@ -956,7 +1016,7 @@ void handleSerialCommands() {
         if (strcasecmp(cmdBuf, "DUMP") == 0) {
           dumpDiagnosticsToSerial();
         } else if (strcasecmp(cmdBuf, "STATUS") == 0) {
-          char summary[1024];
+          char summary[STATUS_SUMMARY_BYTES];
           formatStatusSummary(summary, sizeof(summary));
           Serial.print(summary);
         } else if (strcasecmp(cmdBuf, "CLEAR") == 0) {
@@ -1775,11 +1835,12 @@ bool sendToVillageBot(bool online) {
   doc["ota_channel"] = g_cfg.beta ? "beta" : "stable";
   doc["uptime_sec"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000ULL);
   doc["reset_reason"] = g_bootResetReason;
+  doc["pzem_ok"] = pzemOk();
   const bool sendPwAck = g_portalPwAck;
   if (sendPwAck) doc["portal_pw_ack"] = true;
   if (g_cfg.household_code[0] != '\0') doc["household_code"] = g_cfg.household_code;
 
-  static char payload[512];
+  static char payload[METER_PAYLOAD_BYTES];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
   int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
@@ -1958,22 +2019,88 @@ void maybeUploadLogs() {
   g_logUploadWaitMs = (ok && hasMore) ? LOG_UPLOAD_BACKLOG_MS : LOG_UPLOAD_INTERVAL_MS;
 }
 
+// Rounds to the meter resolution and bounds the value, so JSON never gets NAN/Inf or an exponent.
+float pzemField(float x, float scale, float maxValue) {
+  if (!isfinite(x)) return 0.0f;
+  return constrain(roundf(x * scale) / scale, 0.0f, maxValue);
+}
+
+void pollPzem() {
+  if (g_pzem == nullptr) return;
+  uint32_t now = millis();
+  uint32_t wait = pzemOk() ? PZEM_POLL_MS : PZEM_SILENT_POLL_MS;
+  if (g_pzemLastPollMs != 0 && (uint32_t)(now - g_pzemLastPollMs) < wait) return;
+  g_pzemLastPollMs = now ? now : 1;
+
+  // voltage() runs the Modbus read; the other getters return the same frame from the library cache.
+  // After a failed read that cache still holds the previous frame, so the first NAN ends the poll.
+  // The library reads exactly 25 bytes after its request; stray bytes (power-up noise, a late partial reply)
+  // would shift every later frame and fail CRC forever. Drop them first; bounded by the UART RX buffer.
+  for (int n = Serial1.available(); n > 0; n--) Serial1.read();
+
+  PzemReading r = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  r.v = g_pzem->voltage();
+  bool ok = isfinite(r.v);
+  if (ok) {
+    r.i = g_pzem->current();
+    r.p = g_pzem->power();
+    r.e = g_pzem->energy();
+    r.f = g_pzem->frequency();
+    r.pf = g_pzem->pf();
+    ok = isfinite(r.i) && isfinite(r.p) && isfinite(r.e) && isfinite(r.f) && isfinite(r.pf);
+  }
+
+  if (ok) {
+    r.v = pzemField(r.v, 10.0f, TELEMETRY_MAX_VOLTS);
+    r.i = pzemField(r.i, 1000.0f, PZEM_MAX_AMPS);
+    r.p = pzemField(r.p, 10.0f, PZEM_MAX_WATTS);
+    r.e = pzemField(r.e, 1000.0f, PZEM_MAX_KWH);
+    r.f = pzemField(r.f, 10.0f, PZEM_MAX_HZ);
+    r.pf = pzemField(r.pf, 100.0f, PZEM_MAX_PF);
+    g_pzemLast = r;
+    g_pzemLastOkMs = millis();
+    if (g_pzemLastOkMs == 0) g_pzemLastOkMs = 1;
+    g_pzemReadSeq++;
+    g_pzemOkCount++;
+    g_pzemFailStreak = 0;
+  } else {
+    g_pzemFailCount++;
+    if (g_pzemFailStreak < 255) g_pzemFailStreak++;
+  }
+
+  bool okNow = pzemOk();
+  if (okNow != g_pzemLoggedOk) {
+    g_pzemLoggedOk = okNow;
+    if (okNow) {
+      diagLog("PZEM", "Reply %.1fV %.3fA %.1fW %.1fHz", g_pzemLast.v, g_pzemLast.i, g_pzemLast.p, g_pzemLast.f);
+    } else {
+      diagLog("PZEM", "Silent: %u failed reads in a row", static_cast<unsigned int>(g_pzemFailStreak));
+    }
+  }
+}
+
+// One sample per new PZEM reply. A silent PZEM (mains off) adds nothing.
 void sampleTelemetry() {
   uint32_t now = millis();
   if (g_telemetryLastSampleMs != 0 && (uint32_t)(now - g_telemetryLastSampleMs) < TELEMETRY_SAMPLE_MS) return;
   time_t epoch = time(nullptr);
   if (epoch < TLS_MIN_VALID_EPOCH) return;
-  float volts = g_mainsState ? mainsVolts() : 0.0f;
-  if (g_mainsState && volts <= 0.0f) return;
+  if (!pzemOk() || g_pzemReadSeq == g_telemetryPzemSeq) return;
   g_telemetryLastSampleMs = now ? now : 1;
-  if (g_telemetryCount > 0 && g_telemetryTimes[g_telemetryCount - 1] == static_cast<uint32_t>(epoch)) return;
+  g_telemetryPzemSeq = g_pzemReadSeq;
+  if (g_telemetryCount > 0 && g_telemetry[g_telemetryCount - 1].t == static_cast<uint32_t>(epoch)) return;
   if (g_telemetryCount == TELEMETRY_CAPACITY) {
     g_telemetryCount--;
-    memmove(g_telemetryTimes, g_telemetryTimes + 1, g_telemetryCount * sizeof(g_telemetryTimes[0]));
-    memmove(g_telemetryVolts, g_telemetryVolts + 1, g_telemetryCount * sizeof(g_telemetryVolts[0]));
+    memmove(g_telemetry, g_telemetry + 1, g_telemetryCount * sizeof(g_telemetry[0]));
   }
-  g_telemetryTimes[g_telemetryCount] = static_cast<uint32_t>(epoch);
-  g_telemetryVolts[g_telemetryCount] = min(volts, TELEMETRY_MAX_VOLTS);
+  TelemetrySample& s = g_telemetry[g_telemetryCount];
+  s.t = static_cast<uint32_t>(epoch);
+  s.v = g_pzemLast.v;
+  s.i = g_pzemLast.i;
+  s.p = g_pzemLast.p;
+  s.e = g_pzemLast.e;
+  s.f = g_pzemLast.f;
+  s.pf = g_pzemLast.pf;
   g_telemetryCount++;
 }
 
@@ -1996,10 +2123,21 @@ int postTelemetry(uint32_t* nextIntervalSec) {
     doc["sensor_id"] = g_sensorId;
     doc["fw_version"] = FW_VERSION;
     JsonArray samples = doc["samples"].to<JsonArray>();
-    for (uint8_t i = 0; i < g_telemetryCount; i++) {
+    for (uint8_t n = 0; n < g_telemetryCount; n++) {
+      const TelemetrySample& s = g_telemetry[n];
       JsonObject sample = samples.add<JsonObject>();
-      sample["t"] = g_telemetryTimes[i];
-      sample["v"] = roundf(g_telemetryVolts[i] * 10.0f) / 10.0f;
+      sample["t"] = s.t;
+      sample["v"] = s.v;
+      sample["i"] = s.i;
+      sample["p"] = s.p;
+      sample["e"] = s.e;
+      sample["f"] = s.f;
+      sample["pf"] = s.pf;
+    }
+    if (doc.overflowed() || !payload.reserve(measureJson(doc) + 1)) {
+      http.end();
+      releaseTlsClient();
+      return -102;
     }
     serializeJson(doc, payload);
   }
@@ -2042,7 +2180,7 @@ void maybeSendTelemetry() {
     g_telemetryCount = 0;
     g_telemetryWaitMs = TELEMETRY_DENIED_RETRY_MS;
   }
-  if (code != g_telemetryHttpCode) diagLog("TELE", "voltage upload -> %d", code);
+  if (code != g_telemetryHttpCode) diagLog("TELE", "telemetry upload -> %d", code);
   g_telemetryHttpCode = code;
 }
 
@@ -2765,6 +2903,8 @@ void setup() {
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
   setLed(false);
+  // Built here, not as a global: the constructor calls Serial1.begin(9600, SERIAL_8N1, rx, tx).
+  g_pzem = new PZEM004Tv30(Serial1, PIN_PZEM_RX, PIN_PZEM_TX);
 #if defined(ARDUINO_XIAO_ESP32C6)
   if (WIFI_EXTERNAL_ANTENNA) digitalWrite(WIFI_ANT_CONFIG, HIGH);
 #endif
@@ -2827,6 +2967,7 @@ void setup() {
   g_candidateSinceMs = millis();
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
   setLed(g_mainsState);
+  pollPzem();
 
   diagLog("MAINS", "Initial=%s volts=%.0f", g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
@@ -2911,6 +3052,7 @@ void loop() {
   }
 
   maybeUploadLogs();
+  pollPzem();
   sampleTelemetry();
   maybeSendTelemetry();
   checkVoltageAlarm();
