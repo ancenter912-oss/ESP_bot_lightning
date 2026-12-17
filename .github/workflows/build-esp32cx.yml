@@ -63,15 +63,17 @@ jobs:
             --output-dir "build/${{ matrix.board }}" \
             "$SKETCH_DIR"
 
-      - name: Check chip id, OTA slot size and merged image layout
+      - name: Check chip id, board tag, OTA slot size and merged image layout
         env:
           OUT_DIR: build/${{ matrix.board }}
           CHIP_ID: ${{ matrix.chip_id }}
+          BOARD: ${{ matrix.board }}
         run: |
           python3 - <<'PY'
-          import os, struct, sys
+          import os, re, struct, sys
           out = os.environ["OUT_DIR"]
           name = os.environ["SKETCH_NAME"]
+          board = os.environ["BOARD"]
           want_chip = int(os.environ["CHIP_ID"])
           app = open(f"{out}/{name}.ino.bin", "rb").read()
           parts = open(f"{out}/{name}.ino.partitions.bin", "rb").read()
@@ -84,6 +86,9 @@ jobs:
               if cid != want_chip:
                   sys.exit(f"ERROR: {what} chip_id {cid} != expected {want_chip}")
           chip(app, "app image")
+          tags = sorted({t.decode("ascii") for t in re.findall(rb"LSBOARD=([A-Za-z0-9_]+);", app)})
+          if tags != [board]:
+              sys.exit(f"ERROR: app image board tags {tags or 'none'}, expected exactly LSBOARD={board};")
           chip(merged, "merged image at 0x0 (bootloader)")
           if merged[:len(boot)] != boot:
               sys.exit("ERROR: bootloader is not at 0x0 in the merged image")
@@ -103,7 +108,7 @@ jobs:
               sys.exit(f"ERROR: expected two OTA slots of 1966080 bytes (min_spiffs), got {slots}")
           if len(app) > 1966080:
               sys.exit(f"ERROR: app image {len(app)} bytes does not fit the OTA slot")
-          print(f"OK chip_id={want_chip} app={len(app)} bytes ota_slots={[hex(s) for s, _ in slots]}")
+          print(f"OK board={board} chip_id={want_chip} app={len(app)} bytes ota_slots={[hex(s) for s, _ in slots]}")
           PY
 
       - name: Upload compiled firmware artifact
@@ -120,6 +125,9 @@ jobs:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     environment: ota-signing
+    concurrency:
+      group: ota-publish-esp32cx
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -157,6 +165,8 @@ jobs:
           trap 'rm -f "$OTA_KEY_FILE"' EXIT
           (umask 077; printf '%s\n' "$OTA_SIGNING_KEY" > "$OTA_KEY_FILE")
           chmod 600 "$OTA_KEY_FILE"
+          git fetch origin main
+          git checkout -B main origin/main
           FILES=""
           for BOARD in esp32c3 esp32c6xiao; do
             DST="$BOARD/beta"

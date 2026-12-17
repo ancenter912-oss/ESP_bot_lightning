@@ -2522,6 +2522,13 @@ bool fetchOtaSignature(uint8_t* sig) {
   return ok;
 }
 
+bool bytesContainBoardTag(const uint8_t* data, size_t len) {
+  for (size_t i = 0; i + BOARD_TAG_LEN <= len; i++) {
+    if (data[i] == static_cast<uint8_t>(g_boardTag[0]) && memcmp(data + i, g_boardTag, BOARD_TAG_LEN) == 0) return true;
+  }
+  return false;
+}
+
 bool verifyOtaSignature(const uint8_t* hash32, const uint8_t* sig) {
   if (OTA_PUBKEY_PEM[0] == '\0') return false;
   mbedtls_pk_context pk;
@@ -2716,7 +2723,12 @@ void checkAndApplyOta() {
         snprintf(errMsg, sizeof(errMsg), "Update.begin failed (%d)", total);
       } else {
         WiFiClient* binStream = otaHttp.getStreamPtr();
-        uint8_t buf[1024];
+        static constexpr int OTA_CHUNK = 1024;
+        static constexpr size_t TAG_KEEP = BOARD_TAG_LEN - 1;
+        uint8_t buf[TAG_KEEP + OTA_CHUNK];
+        uint8_t* chunk = buf + TAG_KEEP;
+        size_t tagCarry = 0;
+        bool tagFound = false;
         int written = 0;
         uint32_t lastByteMs = millis();
 
@@ -2730,16 +2742,24 @@ void checkAndApplyOta() {
           yield();
           int avail = binStream->available();
           if (avail > 0) {
-            int toRead = (avail > static_cast<int>(sizeof(buf))) ? static_cast<int>(sizeof(buf)) : avail;
+            int toRead = (avail > OTA_CHUNK) ? OTA_CHUNK : avail;
             if (toRead > total - written) toRead = total - written;
-            int n = binStream->read(buf, toRead);
+            int n = binStream->read(chunk, toRead);
             if (n > 0) {
-              if (Update.write(buf, n) != static_cast<size_t>(n)) {
+              if (Update.write(chunk, n) != static_cast<size_t>(n)) {
                 errCode = -3;
                 strlcpy(errMsg, "Flash write error", sizeof(errMsg));
                 break;
               }
-              mbedtls_md_update(&otaMd, buf, n);
+              mbedtls_md_update(&otaMd, chunk, n);
+              if (!tagFound) {
+                uint8_t* scan = chunk - tagCarry;
+                size_t scanLen = tagCarry + static_cast<size_t>(n);
+                tagFound = bytesContainBoardTag(scan, scanLen);
+                size_t keep = (scanLen < TAG_KEEP) ? scanLen : TAG_KEEP;
+                memmove(chunk - keep, scan + scanLen - keep, keep);
+                tagCarry = keep;
+              }
               written += n;
               lastByteMs = millis();
               onOtaProgress(written, total);
@@ -2767,9 +2787,13 @@ void checkAndApplyOta() {
           if (!sigOk) {
             errCode = -7;
             strlcpy(errMsg, "Signature invalid", sizeof(errMsg));
+          } else if (!tagFound) {
+            errCode = -8;
+            snprintf(errMsg, sizeof(errMsg), "Image is not for this board (no %s)", g_boardTag);
+            diagLog("OTA", "Refused v%s: image has no %s marker", remoteVer, g_boardTag);
           }
         }
-        if (sigOk && Update.end(true)) {
+        if (sigOk && tagFound && Update.end(true)) {
           otaOk = true;
         } else if (errCode == 0) {
           errCode = -4;

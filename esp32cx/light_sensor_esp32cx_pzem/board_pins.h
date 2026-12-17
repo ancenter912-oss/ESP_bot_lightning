@@ -60,3 +60,7 @@ static const bool WIFI_EXTERNAL_ANTENNA = false;  // true = U.FL connector (GPIO
 #else
 #error "Unsupported board: build for esp32:esp32:esp32c3 (C3 Super Mini) or esp32:esp32:XIAO_ESP32C6"
 #endif
+
+#define BOARD_TAG "LSBOARD=" BOARD_ID ";"
+__attribute__((used)) static const char g_boardTag[] = BOARD_TAG;
+static constexpr size_t BOARD_TAG_LEN = sizeof(BOARD_TAG) - 1;

@@ -13,6 +13,9 @@ ESP_BUILD = Path.home() / "esp-build"
 ESP_BUILD_CONFIG = ESP_BUILD / "arduino-cli.yaml"
 DEFAULT_DATA_DIR = Path.home() / "AppData/Local/Arduino15"
 OTA_SLOT_BYTES = 1966080
+FLASH_BYTES = 4 * 1024 * 1024
+APP_OFFSET = 0x10000
+BOARD_TAG_RE = re.compile(rb"LSBOARD=([A-Za-z0-9_]+);")
 XIAO_MIN_SPIFFS = (
     "--build-property", "build.partitions=min_spiffs",
     "--build-property", f"upload.maximum_size={OTA_SLOT_BYTES}",
@@ -26,13 +29,15 @@ class Board(NamedTuple):
     chip: str | None
     core: str
     version: str
+    tagged: bool = False
+    native_merged: bool = False
 
 
 BOARDS = {
     "esp32": Board("esp32/light_sensor_esp32_opto", "esp32:esp32:esp32:PartitionScheme=default", (), "esp32", "esp32:esp32", "2.0.17"),
     "esp8266": Board("esp8266/light_sensor_esp8266_opto", "esp8266:esp8266:nodemcuv2:eesz=4M1M", (), None, "esp8266:esp8266", "3.1.2"),
-    "esp32c3": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs", (), "esp32c3", "esp32:esp32", "3.3.13"),
-    "esp32c6xiao": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc", XIAO_MIN_SPIFFS, "esp32c6", "esp32:esp32", "3.3.13"),
+    "esp32c3": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs", (), "esp32c3", "esp32:esp32", "3.3.13", True, True),
+    "esp32c6xiao": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc", XIAO_MIN_SPIFFS, "esp32c6", "esp32:esp32", "3.3.13", True, True),
 }
 STAGED_FILES = ("firmware.bin", "firmware.bin.sig", "version.txt", "firmware.merged.bin")
 CHIPS = {
@@ -111,6 +116,21 @@ def check_chip_id(bin_path: Path, chip: str) -> None:
         sys.exit(f"{bin_path} chip_id 0x{got:04X} != 0x{want:04X} expected for {chip}")
 
 
+def check_board_tag(bin_path: Path, board: str) -> None:
+    tags = sorted({t.decode("ascii") for t in BOARD_TAG_RE.findall(bin_path.read_bytes())})
+    if tags != [board]:
+        sys.exit(f"{bin_path} board tags {tags or 'none'}: expected exactly LSBOARD={board}; (the device rejects OTA images without it)")
+
+
+def check_native_merged(merged: Path, app: Path) -> None:
+    data = merged.read_bytes()
+    if len(data) != FLASH_BYTES:
+        sys.exit(f"{merged} is {len(data)} bytes, expected {FLASH_BYTES} (padded to 4 MB like CI)")
+    app_data = app.read_bytes()
+    if data[APP_OFFSET:APP_OFFSET + len(app_data)] != app_data:
+        sys.exit(f"{merged} has no app image at 0x{APP_OFFSET:X}")
+
+
 def sign_and_verify(openssl: str, fw_ver: str, bin_path: Path, sig_path: Path) -> None:
     if not KEY_FILE.exists():
         sys.exit(f"Missing private key: {KEY_FILE}")
@@ -140,14 +160,18 @@ def _build_board(cli: list[str], data_dir: Path, openssl: str | None, board: str
     ino = next(sketch_dir.glob("*.ino"))
     out_dir = ROOT / "build" / board
     out_dir.mkdir(parents=True, exist_ok=True)
+    native_merged = out_dir / f"{ino.name}.merged.bin"
     for name in STAGED_FILES:
         (out_dir / name).unlink(missing_ok=True)
+    native_merged.unlink(missing_ok=True)
     subprocess.run([*cli, "compile", "--fqbn", cfg.fqbn, *cfg.props, "--output-dir", str(out_dir), str(sketch_dir)], check=True)
     fw_ver = re.search(r'FW_VERSION\s*=\s*"([^"]+)"', ino.read_text(encoding="utf-8")).group(1)
     bin_src = out_dir / f"{ino.name}.bin"
     print(f"[{board}] built v{fw_ver} -> {bin_src} ({bin_src.stat().st_size} bytes)")
     if cfg.chip:
         check_chip_id(bin_src, cfg.chip)
+    if cfg.tagged:
+        check_board_tag(bin_src, board)
     if not (sign or channel):
         return
     staged_bin = out_dir / "firmware.bin"
@@ -156,7 +180,11 @@ def _build_board(cli: list[str], data_dir: Path, openssl: str | None, board: str
     sign_and_verify(openssl, fw_ver, staged_bin, sig_tmp)
     (out_dir / "version.txt").write_text(f"{fw_ver}\n", encoding="utf-8", newline="\n")
     merged_tmp = out_dir / "firmware.merged.bin"
-    if cfg.chip:
+    if cfg.native_merged:
+        check_native_merged(native_merged, bin_src)
+        shutil.copy2(native_merged, merged_tmp)
+        check_chip_id(merged_tmp, cfg.chip)
+    elif cfg.chip:
         _, boot_offset, flash_args = CHIPS[cfg.chip]
         subprocess.run([
             *find_esptool(data_dir), "--chip", cfg.chip, "merge-bin", "--target-offset", "0x0",
@@ -200,12 +228,12 @@ if __name__ == "__main__":
             install = " ".join([*cli, "core", "install", f"{cfg.core}@{cfg.version}"])
             missing[b] = f"[{b}] needs core {cfg.core}@{cfg.version} (same as CI), installed in {data_dir}: {found}. Install: {install}" + (
                 " (this replaces the installed version; for a side-by-side core point ARDUINO_CONFIG_FILE to a config with its own data dir)" if found != "none" else "")
-    if missing and (args.board != "all" or args.publish):
+    if missing and args.board != "all":
         sys.exit("\n".join([*missing.values(), "Refusing to build" + (" and publish" if args.publish else "") + "."]))
     built = 0
     for b in selected:
         if b in missing:
-            print(f"{missing[b]}; skipped")
+            print(f"{missing[b]}; skipped (--board all builds only boards whose core is installed)")
             continue
         print(f"[{b}] using core {BOARDS[b].core}@{BOARDS[b].version} from {data_dir}")
         build_board(cli, data_dir, openssl, b, args.sign, args.publish)
