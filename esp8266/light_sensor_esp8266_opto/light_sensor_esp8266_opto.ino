@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.37";
+static const char* FW_VERSION = "1.0.40";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -750,6 +750,10 @@ int fetchClaimCode() {
 }
 
 void handleHttpClaim() {
+  if (!hasValidPortalPassword()) {
+    g_diagServer.send(403, "text/plain; charset=utf-8", "Задайте пароль настройки платы в портале.\n");
+    return;
+  }
   if (!g_diagServer.authenticate("board", portalPassword())) {
     g_diagServer.requestAuthentication(BASIC_AUTH, "board");
     return;
@@ -1154,9 +1158,6 @@ bool applySensorLabel(const char* value) {
   return true;
 }
 
-static const char PORTAL_PASSWORD_ALPHABET[] = "abcdefghjkmnpqrstuvwxyz23456789";  // no look-alike characters
-static const size_t PORTAL_PASSWORD_LEN = 12;
-
 bool isWeakPortalPassword(const char* value) {
   static const char* const kWeak[] = {"adminadmin", "password", "12345678", "123456789", "qwertyui", "00000000"};
   for (const char* weak : kWeak) {
@@ -1169,19 +1170,6 @@ bool isWeakPortalPassword(const char* value) {
   return true;
 }
 
-// The setup access point never uses a password that ships inside the firmware: every board draws its own on first use.
-void ensurePortalPassword() {
-  size_t len = strlen(g_cfg.portal_password);
-  if (len >= 8 && !isWeakPortalPassword(g_cfg.portal_password)) return;
-  const size_t alphabetLen = sizeof(PORTAL_PASSWORD_ALPHABET) - 1;
-  for (size_t i = 0; i < PORTAL_PASSWORD_LEN; i++) {
-    g_cfg.portal_password[i] = PORTAL_PASSWORD_ALPHABET[ESP.random() % alphabetLen];
-  }
-  g_cfg.portal_password[PORTAL_PASSWORD_LEN] = '\0';
-  saveConfig();
-  diagLog("CFG", "Generated a per-board setup Wi-Fi password");
-}
-
 bool isValidOwnPortalPassword(const char* value) {
   size_t len = strlen(value);
   if (len < 8 || len >= sizeof(g_cfg.portal_password) || isWeakPortalPassword(value)) return false;
@@ -1192,7 +1180,6 @@ bool isValidOwnPortalPassword(const char* value) {
 }
 
 const char* portalPassword() {
-  ensurePortalPassword();
   return g_cfg.portal_password;
 }
 
@@ -1211,10 +1198,14 @@ void setHouseCodeFromForm(const char* value) {
   diagLog("CFG", "Household code set in the setup portal");
 }
 
-// Password typed by the owner in the setup portal; empty keeps the current one.
+bool hasValidPortalPassword() {
+  return isValidOwnPortalPassword(g_cfg.portal_password);
+}
+
+// Password typed by the owner in the setup portal; required when none is set yet, empty keeps existing.
 bool setPortalPasswordFromForm(const char* value) {
   size_t len = strlen(value);
-  if (len == 0) return true;
+  if (len == 0) return hasValidPortalPassword();
   if (len < 8 || len >= sizeof(g_cfg.portal_password) || isWeakPortalPassword(value)) return false;
   strlcpy(g_cfg.portal_password, value, sizeof(g_cfg.portal_password));
   saveConfig();
@@ -1264,7 +1255,7 @@ void markProvisioned() {
 }
 
 const char* portalApPassword() {
-  return g_cfg.provisioned ? portalPassword() : "";
+  return (g_cfg.provisioned && hasValidPortalPassword()) ? g_cfg.portal_password : "";
 }
 
 uint32_t defaultPortalTimeoutSec() {
@@ -1362,12 +1353,15 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
   wm.addParameter(&pHeader);
   wm.addParameter(&pLabelNotice);
   wm.addParameter(&pLabel);
+  bool pwRequired = !hasValidPortalPassword();
   WiFiManagerParameter pBoardPw(
       "board_pw",
-      "Пароль настройки платы (от 8 символов, пусто = не менять)",
+      pwRequired ? "Пароль настройки платы (обязательно, от 8 символов)"
+                 : "Пароль настройки платы (от 8 символов, пусто = не менять)",
       "",
       63,
-      "type='password' minlength='8' autocomplete='new-password'");
+      pwRequired ? "type='password' required minlength='8' autocomplete='new-password'"
+                 : "type='password' minlength='8' autocomplete='new-password'");
   wm.addParameter(&pBoardPw);
   WiFiManagerParameter pHouseCode(
       "house_code",
@@ -1379,17 +1373,27 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
 
   blinkLed(3, 120, 120);
 
+  wm.setConfigPortalBlocking(false);
   bool connected = false;
   while (true) {
     g_shouldSaveConfig = false;
     Serial.printf("[PORTAL] Wi-Fi '%s' password: %s\n", AP_NAME, portalApPassword()[0] ? portalApPassword() : "(open)");
     if (forcePortal) {
       diagLog("WIFI", "Starting forced config portal");
-      connected = wm.startConfigPortal(AP_NAME, portalApPassword());
+      wm.startConfigPortal(AP_NAME, portalApPassword());
     } else {
       Serial.println(F("[WiFi] Running autoConnect..."));
       connected = wm.autoConnect(AP_NAME, portalApPassword());
     }
+    while (wm.getConfigPortalActive()) {
+      wm.process();
+      uint8_t action = pollResetButton();
+      if (action == 2) factoryReset();
+      ESP.wdtFeed();
+      delay(10);
+      yield();
+    }
+    if (WiFi.status() == WL_CONNECTED) connected = true;
     if (!g_shouldSaveConfig) break;
 
     bool labelOk = applySensorLabel(pLabel.getValue());
@@ -1398,9 +1402,10 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     setHouseCodeFromForm(pHouseCode.getValue());
     saveConfig();
     if (labelOk && pwOk) break;
+    connected = false;
     if (labelOk) {
       strlcpy(labelNotice,
-              "<div class='h'><b>Пароль не сохранён:</b> от 8 символов, не из одинаковых.</div>",
+              "<div class='h'><b>Пароль не сохранён:</b> задайте пароль от 8 символов, не из одинаковых.</div>",
               sizeof(labelNotice));
       forcePortal = true;
       continue;
@@ -1409,7 +1414,8 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     labelNotice[0] = '\0';
     diagLog("CFG", "Sensor label missing -> portal stays open");
     strlcpy(labelNotice,
-            "<div class='h'><b>Улица не сохранена:</b> от 3 символов, без номера дома.</div>",
+            pwOk ? "<div class='h'><b>Улица не сохранена:</b> от 3 символов, без номера дома.</div>"
+                 : "<div class='h'><b>Не сохранено:</b> укажите улицу (от 3 символов) и пароль (от 8 символов).</div>",
             sizeof(labelNotice));
     forcePortal = true;
   }
