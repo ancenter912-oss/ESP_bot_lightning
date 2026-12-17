@@ -4,7 +4,10 @@ use rsa::signature::Verifier;
 use rsa::RsaPublicKey;
 use sha2::Sha256;
 
-use crate::config::{Board, APP_OFFSET, ESP_IMAGE_MAGIC, IMAGE_CHIP_ID_OFFSET, MIN_FIRMWARE_BYTES};
+use crate::config::{
+    Board, APP_OFFSET, BOARD_TAG_END, BOARD_TAG_PREFIX, ESP_IMAGE_MAGIC, IMAGE_CHIP_ID_OFFSET,
+    MAX_BOARD_TAG_LEN, MIN_FIRMWARE_BYTES,
+};
 use crate::i18n::{tr, trf, Key, Lang};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +59,62 @@ fn check_image_chip(
     )))
 }
 
+pub fn board_tags(data: &[u8]) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut start = 0;
+    while let Some(found) = data.get(start..).and_then(|rest| {
+        rest.windows(BOARD_TAG_PREFIX.len())
+            .position(|w| w == BOARD_TAG_PREFIX)
+    }) {
+        let name_start = start + found + BOARD_TAG_PREFIX.len();
+        let name: Vec<u8> = data[name_start..]
+            .iter()
+            .copied()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .take(MAX_BOARD_TAG_LEN + 1)
+            .collect();
+        let closed = data.get(name_start + name.len()) == Some(&BOARD_TAG_END);
+        if closed && !name.is_empty() && name.len() <= MAX_BOARD_TAG_LEN {
+            let tag = String::from_utf8_lossy(&name).into_owned();
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        start = name_start;
+    }
+    tags.sort_unstable();
+    tags
+}
+
+fn check_board_tag(app: &[u8], board: Board, lang: Lang) -> Result<(), VerifyError> {
+    let tags = board_tags(app);
+    let own = tags.iter().all(|t| t == board.key());
+    if own && (!tags.is_empty() || !board.requires_board_tag()) {
+        return Ok(());
+    }
+    let key = if own {
+        Key::ImageTagMissing
+    } else if board.requires_board_tag() {
+        Key::ImageTagWrong
+    } else {
+        Key::ImageTagForeign
+    };
+    let found = tags
+        .iter()
+        .map(|t| format!("LSBOARD={t};"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(VerifyError::Image(trf(
+        lang,
+        key,
+        &[
+            ("found", &found),
+            ("board", board.label()),
+            ("tag", &board.board_tag()),
+        ],
+    )))
+}
+
 pub fn validate_image(
     data: &[u8],
     keep_config: bool,
@@ -81,7 +140,8 @@ pub fn validate_image(
         if data.first() != Some(&ESP_IMAGE_MAGIC) {
             return Err(VerifyError::Image(tr(lang, Key::BadHeader)));
         }
-        return check_image_chip(data, 0, board, lang);
+        check_image_chip(data, 0, board, lang)?;
+        return check_board_tag(data, board, lang);
     }
     for offset in [board.bootloader_offset(), APP_OFFSET] {
         if data.get(offset) != Some(&ESP_IMAGE_MAGIC) {
@@ -93,7 +153,7 @@ pub fn validate_image(
         }
         check_image_chip(data, offset, board, lang)?;
     }
-    Ok(())
+    check_board_tag(&data[APP_OFFSET..], board, lang)
 }
 
 pub fn verify_signature(

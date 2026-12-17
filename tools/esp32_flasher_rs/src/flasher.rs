@@ -30,6 +30,12 @@ pub fn check_chip(board: Board, detected: &str, port: &str, lang: Lang) -> Resul
     ))
 }
 
+pub fn same_chip_note(detected: &str, lang: Lang) -> Option<String> {
+    Board::Esp32c6Xiao
+        .accepts_chip(detected)
+        .then(|| tr(lang, Key::BoardSameChip))
+}
+
 pub fn boot_hint(board: Board, lang: Lang) -> String {
     if board.native_usb() {
         trf(lang, Key::BootHintUsb, &[("board", board.label())])
@@ -92,7 +98,7 @@ mod hardware {
     use espflash::target::{Chip, ProgressCallbacks};
     use serialport::{FlowControl, SerialPortType, UsbPortInfo};
 
-    use super::{boot_hint, check_chip};
+    use super::{boot_hint, check_chip, same_chip_note};
     use crate::config::{Board, APP_OFFSET, DETECT_BAUD};
     use crate::i18n::{tr, trf, Key, Lang};
     use crate::serial_proto::{provision_board, verify_boot_status, BootStatus};
@@ -194,13 +200,16 @@ mod hardware {
         let detected = flasher.chip().to_string();
         check_chip(board, &detected, port, lang)?;
         if flasher.chip() != target {
-            return Err(failed(Key::NotEsp32, detected));
+            return Err(failed(Key::NotEsp32, detected.clone()));
         }
         log(trf(
             lang,
             Key::Detected,
             &[("port", port), ("chip", board.chip_name())],
         ));
+        if let Some(note) = same_chip_note(&detected, lang) {
+            log(note);
+        }
         Ok(flasher)
     }
 

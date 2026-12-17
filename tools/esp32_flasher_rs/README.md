@@ -41,7 +41,8 @@ LightBotESP32Flasher.exe --cli --board esp32c3 --port COM5
 LightBotESP32Flasher.exe --cli --board esp32c6xiao --all
 ```
 
-`--help` lists every flag. `--self-test` checks the built-in key and a bundled `esp32\` folder without hardware.
+`--help` lists every flag. `--self-test` checks the built-in key and the bundled folder of every board (`esp32\`, `esp32c3\`,
+`esp32c6xiao\`; `esp32c6\` in the `c6` build) without hardware.
 
 ## Safety rules
 
@@ -49,8 +50,12 @@ LightBotESP32Flasher.exe --cli --board esp32c6xiao --all
   nothing is written and the log names the selected board and the chip that was found.
 - The image header chip id (offset 12) must match the board, in `firmware.bin` and in both the bootloader and
   the application of `firmware.merged.bin`.
-- XIAO ESP32-C6 and ESP32-C6 DevKitC-1 have the same chip (id 13): neither check can tell them apart, so pick
-  the board carefully.
+- The board tag `LSBOARD=<key>;` in the application (`firmware.bin` and the application part of
+  `firmware.merged.bin`): `esp32c3` and `esp32c6xiao` images must carry their own tag and no other;
+  `esp32` and `esp32c6` images may have no tag, but a tag of another board is refused.
+- XIAO ESP32-C6 and ESP32-C6 DevKitC-1 have the same chip (id 13): the chip check cannot tell the connected
+  boards apart (the log says so for every ESP32-C6). The tag check only guarantees that the file matches the
+  selected board, so pick the board carefully.
 - Firmware must carry a valid RSA signature (`--allow-unsigned` is for development only).
 - A signature failure stops the run; the bundled copy is never used after it.
 - The bundled copy (`esp32\`, `esp32c3\` or `esp32c6xiao\` next to the `.exe`, one level up, or in the

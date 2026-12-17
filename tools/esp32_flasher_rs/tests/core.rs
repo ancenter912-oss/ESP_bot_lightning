@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use esp32_flasher::config::*;
 use esp32_flasher::crypto::{
-    image_chip_id, validate_image, verify_image_set, verify_signature, Trust, VerifyError,
+    board_tags, image_chip_id, validate_image, verify_image_set, verify_signature, Trust,
+    VerifyError,
 };
-use esp32_flasher::flasher::{boot_hint, check_chip, run_parallel, Event};
+use esp32_flasher::flasher::{boot_hint, check_chip, run_parallel, same_chip_note, Event};
 use esp32_flasher::github::{fetch_firmware, Fetch, FirmwareError, Request, Source};
 use esp32_flasher::i18n::{guide_steps, guide_text, trf, Key, Lang};
 use esp32_flasher::ports::{score_port, sort_ports, PortEntry};
@@ -41,20 +42,41 @@ fn put_header(image: &mut [u8], offset: usize, board: Board) {
     image[id..id + 2].copy_from_slice(&board.chip_id().to_le_bytes());
 }
 
+const TAG_AT: usize = 0x1F2E0;
+
+fn own_tags(board: Board) -> Vec<&'static str> {
+    if board.requires_board_tag() {
+        vec![board.key()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn images(board: Board, tags: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    let mut app = vec![0x11; TAG_AT + 0x100];
+    put_header(&mut app, 0, board);
+    let mut at = TAG_AT;
+    for tag in tags {
+        let bytes = format!("LSBOARD={tag};\0\0\0\0").into_bytes();
+        app[at..at + bytes.len()].copy_from_slice(&bytes);
+        at += bytes.len();
+    }
+    let mut merged = vec![0xFF; APP_OFFSET];
+    put_header(&mut merged, board.bootloader_offset(), board);
+    merged.extend_from_slice(&app);
+    (app, merged)
+}
+
 fn make_fixture(board: Board) -> Fixture {
     let key = signing_key().clone();
     let pem = key
         .to_public_key()
         .to_public_key_pem(LineEnding::LF)
         .unwrap();
-    let mut app = vec![0x11; MIN_FIRMWARE_BYTES + 32];
-    put_header(&mut app, 0, board);
+    let (app, merged) = images(board, &own_tags(board));
     let mut message = format!("{VERSION}\n").into_bytes();
     message.extend_from_slice(&app);
     let signature = SigningKey::<Sha256>::new(key).sign(&message).to_vec();
-    let mut merged = vec![0xFF; APP_OFFSET];
-    put_header(&mut merged, board.bootloader_offset(), board);
-    merged.extend_from_slice(&app);
     Fixture {
         pem,
         app,
@@ -739,7 +761,14 @@ fn image_chip_id_and_bootloader_offset_follow_board() {
         }
     }
     let xiao = make_fixture(Board::Esp32c6Xiao);
-    assert!(validate_image(&xiao.merged, false, Board::Esp32c6DevKit, Lang::En).is_ok());
+    for keep in [false, true] {
+        let data = if keep { &xiao.app } else { &xiao.merged };
+        let result = validate_image(data, keep, Board::Esp32c6DevKit, Lang::En);
+        assert!(
+            matches!(&result, Err(VerifyError::Image(m)) if m.contains("LSBOARD=esp32c6xiao;")),
+            "{result:?}"
+        );
+    }
     let c3 = make_fixture(Board::Esp32c3);
     let mut moved = vec![0xFF; 0x1000];
     moved.extend_from_slice(&c3.merged[..APP_OFFSET - 0x1000]);
@@ -809,4 +838,83 @@ fn firmware_is_fetched_from_the_selected_board_folder() {
         matches!(&result, Err(FirmwareError::Unavailable(_))),
         "a C3 image must not be accepted for XIAO: {result:?}"
     );
+}
+
+#[test]
+fn board_tag_rules_for_every_board() {
+    let all = [
+        Board::Esp32,
+        Board::Esp32c6DevKit,
+        Board::Esp32c3,
+        Board::Esp32c6Xiao,
+    ];
+    for board in all {
+        let other = if board == Board::Esp32c3 {
+            "esp32c6xiao"
+        } else {
+            "esp32c3"
+        };
+        let own = board.key();
+        let cases: [(&[&str], bool); 5] = [
+            (&[own], true),
+            (&[], !board.requires_board_tag()),
+            (&[other], false),
+            (&[own, other], false),
+            (&[own, own], true),
+        ];
+        for (tags, expected) in cases {
+            let (app, merged) = images(board, tags);
+            for (data, keep) in [(&app, true), (&merged, false)] {
+                let result = validate_image(data, keep, board, Lang::En);
+                assert_eq!(
+                    result.is_ok(),
+                    expected,
+                    "{board:?} {tags:?} keep={keep} {result:?}"
+                );
+                if let Err(VerifyError::Image(message)) = &result {
+                    let expected = if board.requires_board_tag() {
+                        board.board_tag()
+                    } else {
+                        format!("LSBOARD={other};")
+                    };
+                    assert!(message.contains(&expected), "{message}");
+                    assert!(message.contains("Nothing was written"), "{message}");
+                }
+            }
+        }
+    }
+    let (app, _) = images(Board::Esp32c3, &[]);
+    let uk = validate_image(&app, true, Board::Esp32c3, Lang::Uk).unwrap_err();
+    assert!(uk.message().contains("LSBOARD=esp32c3;"), "{uk:?}");
+    let (app, _) = images(Board::Esp32c6Xiao, &["esp32c3"]);
+    let uk = validate_image(&app, true, Board::Esp32c6Xiao, Lang::Uk).unwrap_err();
+    assert!(uk.message().contains("іншої плати"), "{uk:?}");
+}
+
+#[test]
+fn board_tag_scanner_matches_the_ci_format() {
+    let data = b"xxLSBOARD=esp32c3;\0\0LSBOARD=esp32c6xiao;LSBOARD=;LSBOARD=bad-\0LSBOARD=esp32c3;LSBOARD=open";
+    assert_eq!(board_tags(data), vec!["esp32c3", "esp32c6xiao"]);
+    assert!(board_tags(b"LSBOARD").is_empty());
+    assert!(board_tags(b"").is_empty());
+    let long = format!("LSBOARD={};", "a".repeat(64));
+    assert!(board_tags(long.as_bytes()).is_empty());
+    assert_eq!(Board::Esp32c3.board_tag(), "LSBOARD=esp32c3;");
+}
+
+#[test]
+fn esp32c6_detection_always_warns_about_xiao_and_devkit() {
+    for lang in Lang::ALL {
+        let note = same_chip_note("esp32c6", lang).unwrap();
+        assert!(
+            note.contains("XIAO ESP32-C6") && note.contains("DevKitC-1"),
+            "{note}"
+        );
+    }
+    assert!(same_chip_note("esp32c6", Lang::En)
+        .unwrap()
+        .contains("cannot tell"));
+    assert!(same_chip_note("esp32c3", Lang::En).is_none());
+    assert!(same_chip_note("esp32", Lang::En).is_none());
+    assert!(same_chip_note("esp32c61", Lang::En).is_none());
 }

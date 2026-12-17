@@ -22,6 +22,9 @@ pub const MAX_API_BYTES: u64 = 1024 * 1024;
 pub const MIN_FIRMWARE_BYTES: usize = 100_000;
 pub const ESP_IMAGE_MAGIC: u8 = 0xE9;
 pub const IMAGE_CHIP_ID_OFFSET: usize = 12;
+pub const BOARD_TAG_PREFIX: &[u8] = b"LSBOARD=";
+pub const BOARD_TAG_END: u8 = b';';
+pub const MAX_BOARD_TAG_LEN: usize = 32;
 pub const BOOTLOADER_OFFSET: usize = Board::DEFAULT.bootloader_offset();
 pub const APP_OFFSET: usize = 0x10000;
 
@@ -89,6 +92,14 @@ impl Board {
             Board::Esp32 => 0x1000,
             Board::Esp32c6DevKit | Board::Esp32c3 | Board::Esp32c6Xiao => 0x0,
         }
+    }
+
+    pub const fn requires_board_tag(self) -> bool {
+        matches!(self, Board::Esp32c3 | Board::Esp32c6Xiao)
+    }
+
+    pub fn board_tag(self) -> String {
+        format!("LSBOARD={};", self.key())
     }
 
     pub const fn native_usb(self) -> bool {

@@ -103,8 +103,8 @@ strings! {
         "Назва селища задовга (до 47 байт, приблизно 23 літери кирилицею) або містить службові символи";
     BadChannel => "Channel must be stable or beta", "Канал має бути stable або beta";
     SetupOk => "Setting accepted: {cmd}", "Налаштування прийнято: {cmd}";
-    SetupFailed => "The board did not confirm the setting \"{cmd}\". Firmware 2.0.7 (ESP32) or newer is required.",
-        "Плата не підтвердила налаштування «{cmd}». Потрібна прошивка 2.0.7 (ESP32) чи новіша.";
+    SetupFailed => "The board did not confirm the setting \"{cmd}\". Setup over USB needs firmware ESP32 2.0.7+ or C3 Super Mini / XIAO ESP32-C6 3.0.0+.",
+        "Плата не підтвердила налаштування «{cmd}». Для налаштування по USB потрібна прошивка ESP32 2.0.7+ або C3 Super Mini / XIAO ESP32-C6 3.0.0+.";
     JobCrashed => "The flashing thread crashed", "Потік прошивки аварійно завершився";
     VersionChecking => "Latest {board} firmware: checking GitHub...", "Актуальна прошивка {board}: перевірка GitHub...";
     VersionRemote => "Latest {board} firmware on GitHub: v{ver}", "Актуальна прошивка {board} на GitHub: v{ver}";
@@ -113,11 +113,17 @@ strings! {
         "Прошивку {board} на GitHub не знайдено (немає інтернету або для цієї плати її ще не опубліковано)";
     IdleBanner => "Choose the board type, connect one or more boards through a USB hub and press \"Flash all USB boards\".",
         "Виберіть тип плати, підключіть одну або кілька плат через USB-хаб і натисніть «Прошити всі USB-плати».";
+    ImageTagWrong => "The firmware file is for another board (board tag {found}); the selected board {board} needs {tag}. Nothing was written.",
+        "Файл прошивки призначено для іншої плати (мітка плати {found}); для вибраної плати {board} потрібна {tag}. Нічого не записано.";
+    ImageTagForeign => "The firmware file is for another board (board tag {found}); {board} firmware carries no such tag. Nothing was written.",
+        "Файл прошивки призначено для іншої плати (мітка плати {found}); прошивка {board} такої мітки не має. Нічого не записано.";
+    ImageTagMissing => "The firmware file has no board tag {tag}, so it is not built for {board}. Nothing was written.",
+        "У файлі прошивки немає мітки плати {tag}, тож його зібрано не для {board}. Нічого не записано.";
     BoardCaption => "Board", "Плата";
     BoardUsbHint => "Not detected? Unplug USB, hold BOOT, plug USB in, release BOOT. A clean flash erases Wi-Fi settings: the board then opens the Light-Sensor-Setup Wi-Fi again.",
         "Не знаходиться? Від'єднайте USB, затисніть BOOT, підключіть USB, відпустіть BOOT. Чиста прошивка стирає налаштування Wi-Fi: після неї плата знову відкриє Wi-Fi Light-Sensor-Setup.";
-    BoardSameChip => "The chip check cannot tell XIAO ESP32-C6 from ESP32-C6 DevKitC-1: both are ESP32-C6. Make sure the selected board is the one you connected.",
-        "Перевірка чипа не відрізнить XIAO ESP32-C6 від ESP32-C6 DevKitC-1: в обох ESP32-C6. Переконайтеся, що вибрано саме ту плату, яку підключено.";
+    BoardSameChip => "The chip check cannot tell XIAO ESP32-C6 from ESP32-C6 DevKitC-1: both are ESP32-C6. The board tag check only guarantees that the firmware file matches the selected board, not the connected one. Make sure the selected board is the one you connected.",
+        "Перевірка чипа не відрізнить XIAO ESP32-C6 від ESP32-C6 DevKitC-1: в обох ESP32-C6. Перевірка мітки плати гарантує лише, що файл прошивки відповідає вибраній платі, а не підключеній. Переконайтеся, що вибрано саме ту плату, яку підключено.";
     GuideButton => "Step-by-step guide", "Покрокова інструкція";
     Language => "Language", "Мова";
     PortsBox => "Boards (USB): select some or flash all", "Плати (USB): виберіть потрібні або прошийте всі";
@@ -139,7 +145,7 @@ strings! {
     LogBox => "Flashing log", "Журнал прошивки";
     GuideTitle => "Step-by-step flashing guide", "Покрокова інструкція з прошивки";
     PortsFound => "USB boards found: {count} ({ports})", "Знайдено USB-плат: {count} ({ports})";
-    PortsOther => "COM ports present, but none looks like CH340/CP2102/CH9102", "Є COM-порти, але жоден не схожий на CH340/CP2102/CH9102";
+    PortsOther => "COM ports present, but none looks like a board (CH340/CP2102/CH9102 adapter or built-in ESP32-C3/C6 USB)", "Є COM-порти, але жоден не схожий на плату (адаптер CH340/CP2102/CH9102 або вбудований USB ESP32-C3/C6)";
     PortsNone => "Connect the boards over USB (ESP32: CH340/CP2102/CH9102 driver; C3/XIAO: built-in USB)...", "Підключіть плати по USB (ESP32: драйвер CH340/CP2102/CH9102; C3/XIAO: вбудований USB)...";
     NoFreePorts => "No free COM ports found. Connect the board over USB and try again.", "Вільних COM-портів не знайдено. Підключіть плату по USB і спробуйте знову.";
     StatusQueued => "Queued", "У черзі";
@@ -156,7 +162,7 @@ strings! {
     PartialBanner => "Succeeded: {ok}, failed: {bad}. See the log for details.", "Успішно: {ok}, помилки: {bad}. Подробиці в журналі.";
     SummaryLog => "=== Total: OK {ok}/{total} ===", "=== Підсумок: OK {ok}/{total} ===";
     CliNoPorts => "[ERROR] No COM ports found. Connect the board over USB.", "[ERROR] COM-порти не знайдено. Підключіть плату по USB.";
-    CliNoUsb => "[ERROR] No USB boards (CH340/CP2102/CH9102) found.", "[ERROR] USB-плати (CH340/CP2102/CH9102) не знайдено.";
+    CliNoUsb => "[ERROR] No USB boards found (CH340/CP2102/CH9102 adapter or built-in ESP32-C3/C6 USB).", "[ERROR] USB-плати не знайдено (адаптер CH340/CP2102/CH9102 або вбудований USB ESP32-C3/C6).";
     CliFound => "[INFO] USB boards found: {count} ({ports})", "[INFO] Знайдено USB-плат: {count} ({ports})";
     CliSelected => "[INFO] Selected port: {port} ({desc})", "[INFO] Вибрано порт: {port} ({desc})";
     CliSummary => "=== Summary (v{ver}, {src}) ===", "=== Підсумок (v{ver}, {src}) ===";
@@ -193,7 +199,7 @@ pub fn trf(lang: Lang, key: Key, args: &[(&str, &str)]) -> String {
 }
 
 const GUIDE_EN: &[(&str, &str)] = &[
-    ("Prepare the cable and the computer", "Use a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 or CP210x driver. Close the serial monitor, Arduino IDE and other programs that hold the COM port."),
+    ("Prepare the cable and the computer", "Use a USB cable that carries data (not charge-only). If the board does not show up as a COM port: ESP32 needs the CH340 or CP210x driver; C3 Super Mini and XIAO use built-in USB and need no extra driver on Windows 10/11, but if no port appears, unplug USB, hold BOOT and plug USB back in. Close the serial monitor, Arduino IDE and other programs that hold the COM port."),
     ("Choose the board", "Pick the board type in the list (--board in the command line): {boards}. The chip is checked before anything is written; a wrong chip is rejected. XIAO ESP32-C6 and ESP32-C6 DevKitC-1 have the same chip, so the check cannot tell them apart: pick the board carefully."),
     ("Choose the flashing mode", "A new or unknown board: use \"Clean flash\", the flash will be erased. A board already working on your network: choose \"Keep Wi-Fi and Telegram settings\" so Wi-Fi and the sensor's personal key stay."),
     ("Connect the board and press Flash", "The board appears in the port list. Press \"Flash all USB boards\" or tick one and press \"Flash selected\". If it is stuck at Connecting: ESP32 - hold the BOOT button and release it once writing starts; C3 Super Mini and XIAO - unplug USB, hold BOOT, plug USB back in, release BOOT and press Flash again."),
@@ -206,7 +212,7 @@ const GUIDE_EN: &[(&str, &str)] = &[
 ];
 
 const GUIDE_UK: &[(&str, &str)] = &[
-    ("Підготуйте кабель і комп'ютер", "Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата не видна як COM-порт, встановіть драйвер CH340 або CP210x. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт."),
+    ("Підготуйте кабель і комп'ютер", "Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата не видна як COM-порт: для ESP32 потрібен драйвер CH340 або CP210x; C3 Super Mini і XIAO мають вбудований USB і в Windows 10/11 окремого драйвера не потребують, але якщо порт не з'явився, від'єднайте USB, затисніть BOOT і знову підключіть USB. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт."),
     ("Виберіть плату", "Виберіть тип плати у списку (--board у командному рядку): {boards}. Чип перевіряється ще до запису; чужий чип відхиляється. У XIAO ESP32-C6 і ESP32-C6 DevKitC-1 однаковий чип, тому перевірка їх не розрізнить: вибирайте плату уважно."),
     ("Виберіть режим прошивки", "Нова або «чужа» плата: виберіть «Чиста прошивка», пам'ять буде очищено. Плата вже працює в мережі: виберіть «Зберегти налаштування Wi-Fi і Telegram», тоді Wi-Fi і особистий ключ датчика залишаться."),
     ("Підключіть плату і натисніть «Прошити»", "Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або позначте потрібну і натисніть «Прошити вибрані». Якщо зависло на Connecting: ESP32 - затисніть кнопку BOOT і відпустіть після початку запису; C3 Super Mini і XIAO - від'єднайте USB, затисніть BOOT, знову підключіть USB, відпустіть BOOT і ще раз натисніть «Прошити»."),
