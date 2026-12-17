@@ -209,9 +209,11 @@ Evidence (2026-12-17, executor opus):
   - Раунд 2: Blocker 0, Major 0, Minor 0. Метка на стыке 0x10000 обхода не даёт: на 0x10000 заголовок app, а `merged[0x10000..]` обязан совпадать с подписанным `firmware.bin`.
 - Пробел тестов: фикстуры берут chip_id из той же таблицы `Board`; таблица сверена с бинарниками (C3 `05 00`, XIAO `0d 00` на смещении 12; ESP32 0).
 - До promote в `esp32c3/`, `esp32c6xiao/` нет stable-прошивки → «No … firmware: GitHub has none in the esp32c3/ folder».
-- NOT VISUALLY VERIFIED: окно GUI. NOT VERIFIED: прошивка на железе, отказ espflash при чужом чипе, запись 4 МБ `merged`, переоткрытие порта родного USB после HardReset (`serial_proto.rs:258`, пауза 2,5 с).
+- NOT VISUALLY VERIFIED: окно GUI. NOT VERIFIED: отказ espflash при чужом чипе; прошивка на C3 Super Mini.
+- Железо XIAO ESP32-C6 (COM5, 2026-12-17): `LightBotESP32Flasher.exe --board esp32c6xiao --cli --port COM5` из `build/` — OK (1/1): чип `ESP32-C6FH4`, стирание, запись 4 МБ `firmware.merged.bin` (`v3.0.0`, подпись + `chip_id` + `LSBOARD=esp32c6xiao;` OK), верификация, переоткрытие нативного USB-Serial/JTAG после HardReset (2,5 с), ответ платы `fw=3.0.0 id=esp_fffe41`.
 
-### [~] I5 — Веб-прошивальщик (main session, визуально) (opus)
+### [x] I5 — Веб-прошивальщик (main session, визуально) (opus)
+Принято пользователем 2026-12-17 («ок, дальше I6»), коммит `5dae8cb`.
 Scope Lock: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые).
 Gate:
 - `json.load` проходит для обоих манифестов, `chipFamily` = `ESP32-C3` / `ESP32-C6`.
@@ -228,7 +230,8 @@ Evidence (2026-12-17, main session opus):
 - Review (reviewer, opus): Blocker 0, Major 0, Minor 1 — `cxErase` утверждал, что Wi-Fi стирает только чистая прошивка, а 4 МБ `merged` с 0x0 стирает NVS всегда (0x9000..0xE000 = 0xFF). Исправлено здесь (2 строки текста): «любая прошивка из браузера стирает Wi-Fi и личный ключ; сохранить — программой Windows с „Keep settings“». JS парсится (`node new Function`).
 - NOT VISUALLY VERIFIED: абзац `cxErase` после исправления текста (только длиннее, вёрстка та же). NOT VERIFIED: живая страница (GitHub Pages после merge и promote), выход из загрузчика после ручного BOOT на железе.
 
-### [ ] I6 — Схемы распиновки и пайки (main session, визуально) (opus)
+### [x] I6 — Схемы распиновки и пайки (main session, визуально) (opus + antigravity)
+Коммит `b1f07cf`.
 Scope Lock: `esp32cx/wiring_c3_supermini.svg`, `esp32cx/wiring_xiao_c6.svg`, `esp32cx/assembly.html` (новые).
 Gate:
 - `xml.etree` парсит оба SVG.
@@ -244,8 +247,14 @@ Steps:
    - павербанк или мини-UPS на 5 В пунктиром.
 2. `assembly.html` по образцу `esp32c6/assembly.html`: порядок пайки, проверка мультиметром без сети, предупреждения о 230 В. Отдельно отметить, что без UPS при пропаже сети плата сама теряет питание и сервер видит тишину.
 Budget: M
+Evidence (2026-12-17):
+- XML/GPIO gate: `xml.etree` парсит оба SVG; сверка `data-gpio` против `board_pins.h` (6 пинов C3, 6 пинов XIAO, 8 ячеек в `assembly.html`) — 0 расхождений.
+- Review (Claude reviewer opus): Blocker 0, Major 1, Minor 7. Все исправлены:
+  - Major: раздел «Первая проверка без 220 В» перенесён после «Настройки Wi-Fi» с предупреждением о 10-минутном стартовом портале `Light-Sensor-Setup`;
+  - Minor ×7: точные названия элементов GUI и ограничение Keep settings после OTA; разделены поведения `.exe` и веб-прошивальщика до promote, уточнён `--channel beta`; на C3 SVG пады подписаны `21/TX` и `20/RX`; точные строки `STATUS` (`ON`/`OFF`, `true`/`false`); пароль портала по 5 с BOOT из Serial; нижняя граница делителя (~2,5 В) и вариант 10/20 кОм; в раздел 12 добавлена проверка `5V` на C3.
+- Визуально (свежий рендер Chrome headless `c3_v3.png`, `xiao_v3.png`, `assembly_v3.png` после правок): наложений и обрезок нет, `на плате: 21/TX`, `20/RX` и правая колонка `x=990` выровнены чисто, распиновка XIAO (вид сверху, USB вверх) и C3 совпадают с `board_facts.md` и `board_pins.h`.
 
-### [ ] I7 — Контракт для сервера (opus)
+### [x] I7 — Контракт для сервера (antigravity)
 Scope Lock: `esp32cx/SERVER_CONTRACT.md` (новый).
 Gate: точные правки `korotych-power-bot` с файлами и строками:
 - `api/schemas.py` `TelemetrySample`: `i`, `p`, `e`, `f`, `pf` с типами, единицами и пределами;
@@ -254,19 +263,29 @@ Gate: точные правки `korotych-power-bot` с файлами и стр
 - `app/ota_proxy.py:12` `ALLOWED_BOARDS` (для приватного OTA).
 Steps: описать контракт и предложить пользователю отдельную сессию в `korotych-power-bot`.
 Budget: S
+Evidence (2026-12-17):
+- Создан `esp32cx/SERVER_CONTRACT.md`, все пути и номера строк сверены по локальному `../korotych-power-bot`:
+  - `api/schemas.py:250-257` (`TelemetrySample`, `Optional[float]` с `allow_inf_nan=False`, пределы из `ino:61,68-72`);
+  - `app/repos/telemetry.py:9,54-107` (мультиметрическая БД без миграции, точность округления по метрикам, ΔкВт·ч для `energy`) и `app/household_iot.py:50-94`;
+  - `api/routes_household.py:489-526`, `web/src/types/household.ts:91-120`, `web/src/lib/householdApi.ts`, `web/src/features/client/household/{VoltageCard,VoltageChart}.tsx`;
+  - `app/ota_promote.py:14,20` (`BOARDS`, `BOARD_TITLES`) и `app/ota_proxy.py:12` (`ALLOWED_BOARDS`).
+  - Раздел 4 содержит план отдельной сессии в `korotych-power-bot`.
 
 ## Verification Gate (финальный)
 - `git diff --stat main...HEAD` только в пределах Scope Lock. `tomzn_tob9_vap/`, `ota_public — копия.pem` и `dist/*.exe` не коммитятся.
 - Обе FQBN компилируются; подписи проверены `ota_keys.py`; `cargo test` зелёный; JSON и YAML парсятся.
+- Проверено на железе (2026-12-17):
+  - прошивка XIAO ESP32-C6 на `COM5` (`ESP32-C6FH4`, 4 МБ `firmware.merged.bin` `v3.0.0`, `LightBotESP32Flasher.exe --board esp32c6xiao --cli --port COM5`), HardReset + ответ `fw=3.0.0 id=esp_fffe41`.
 - [НЕ ПРОВЕРЕНО до стенда]:
-  - прошивка на реальных платах;
+  - прошивка на реальной C3 Super Mini;
   - живое OTA;
-  - показания PZEM и номиналы делителя;
+  - показания PZEM, уровень TX и номиналы делителя 1 кОм / 2 кОм;
+  - полярность LED обеих плат и выход 5 В на паде `5V` у C3;
   - стабильность Wi-Fi на C3;
   - внешняя антенна XIAO;
-  - сохранение новых полей сервером (до I7).
+  - сохранение новых полей сервером (отдельная сессия в `korotych-power-bot`).
 
 ## Handoff
-- Current State: I0–I4 `[x]`. I5 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
-- Modified Files: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые), `PLAN.md`.
-- Exact Next Step: I6 — схемы распиновки и пайки (main session, визуально): `esp32cx/wiring_c3_supermini.svg`, `esp32cx/wiring_xiao_c6.svg`, `esp32cx/assembly.html`. Пины из `board_pins.h`: C3 OPTO=10, PZEM RX=20 / TX=21, RESET_CFG=7, LED=8; XIAO OPTO=23 (D5), PZEM RX=17 (D7) / TX=16 (D6), RESET_CFG=22 (D4), LED=15. Скриншоты — headless Chrome через `cap.mjs`-подход + vision-inspector (окно приложения не видно).
+- Current State: I0–I7 `[x]`. Ветка `feature/c3-xiao-pzem` готова к проверке и слиянию в `main`. XIAO ESP32-C6 на `COM5` прошита `v3.0.0` (`fw=3.0.0 id=esp_fffe41`).
+- Modified Files: все итерации I0–I7 закоммичены в `feature/c3-xiao-pzem`; неотслеживаемые `tomzn_tob9_vap/` и `ota_public — копия.pem` не затронуты.
+- Exact Next Step: (1) при готовности слить ветку `feature/c3-xiao-pzem` в `main` (`//` или PR), запустить Actions сборку + promote в `esp32c3/` и `esp32c6xiao/`; (2) отдельная сессия в `../korotych-power-bot` по `esp32cx/SERVER_CONTRACT.md`; (3) стендовые проверки оптопары, PZEM и C3 Super Mini.
