@@ -3,8 +3,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
 
-use crate::config::MAX_PARALLEL_LIMIT;
-use crate::i18n::{tr, Key, Lang};
+use crate::config::{Board, MAX_PARALLEL_LIMIT};
+use crate::i18n::{tr, trf, Key, Lang};
 use crate::serial_proto::BootStatus;
 
 #[derive(Debug)]
@@ -12,6 +12,30 @@ pub enum Event {
     Start(String),
     Log(String, String),
     Done(String, Result<BootStatus, String>),
+}
+
+pub fn check_chip(board: Board, detected: &str, port: &str, lang: Lang) -> Result<(), String> {
+    if board.accepts_chip(detected) {
+        return Ok(());
+    }
+    Err(trf(
+        lang,
+        Key::WrongChip,
+        &[
+            ("port", port),
+            ("board", board.label()),
+            ("chip", board.chip_name()),
+            ("found", detected),
+        ],
+    ))
+}
+
+pub fn boot_hint(board: Board, lang: Lang) -> String {
+    if board.native_usb() {
+        trf(lang, Key::BootHintUsb, &[("board", board.label())])
+    } else {
+        tr(lang, Key::BootHint)
+    }
 }
 
 pub fn unique_ports(ports: &[String]) -> Vec<String> {
@@ -68,20 +92,21 @@ mod hardware {
     use espflash::target::{Chip, ProgressCallbacks};
     use serialport::{FlowControl, SerialPortType, UsbPortInfo};
 
-    use crate::config::{APP_OFFSET, DETECT_BAUD};
+    use super::{boot_hint, check_chip};
+    use crate::config::{Board, APP_OFFSET, DETECT_BAUD};
     use crate::i18n::{tr, trf, Key, Lang};
     use crate::serial_proto::{provision_board, verify_boot_status, BootStatus};
 
-    #[cfg(not(feature = "c6"))]
-    const TARGET_CHIP: Chip = Chip::Esp32;
-    #[cfg(not(feature = "c6"))]
-    const TARGET_NAME: &str = "ESP32";
-    #[cfg(feature = "c6")]
-    const TARGET_CHIP: Chip = Chip::Esp32c6;
-    #[cfg(feature = "c6")]
-    const TARGET_NAME: &str = "ESP32-C6";
+    fn target_chip(board: Board) -> Chip {
+        match board {
+            Board::Esp32 => Chip::Esp32,
+            Board::Esp32c3 => Chip::Esp32c3,
+            Board::Esp32c6DevKit | Board::Esp32c6Xiao => Chip::Esp32c6,
+        }
+    }
 
     pub struct FlashPlan<'a> {
+        pub board: Board,
         pub data: &'a [u8],
         pub keep_config: bool,
         pub baud: u32,
@@ -138,8 +163,10 @@ mod hardware {
 
     fn connect(port: &str, plan: &FlashPlan<'_>, log: &dyn Fn(String)) -> Result<Flasher, String> {
         let lang = plan.lang;
+        let board = plan.board;
+        let target = target_chip(board);
         let failed = |key: Key, error: String| trf(lang, key, &[("port", port), ("error", &error)]);
-        let with_hint = |message: String| format!("{message}\n{}", tr(lang, Key::BootHint));
+        let with_hint = |message: String| format!("{message}\n{}", boot_hint(board, lang));
         log(trf(lang, Key::Detecting, &[("port", port)]));
         let serial = serialport::new(port, DETECT_BAUD)
             .flow_control(FlowControl::None)
@@ -153,26 +180,26 @@ mod hardware {
             ResetBeforeOperation::DefaultReset,
             DETECT_BAUD,
         );
-        let flasher = Flasher::connect(
-            connection,
-            true,
-            true,
-            false,
-            Some(TARGET_CHIP),
-            Some(plan.baud),
-        )
-        .map_err(|e| match e {
-            espflash::Error::ChipMismatch(_, found) => failed(Key::NotEsp32, found),
-            espflash::Error::ChipDetectError(found) => failed(Key::NotEsp32, found),
-            other => with_hint(failed(Key::ConnectFailed, other.to_string())),
-        })?;
-        if flasher.chip() != TARGET_CHIP {
-            return Err(failed(Key::NotEsp32, flasher.chip().to_string()));
+        let flasher =
+            Flasher::connect(connection, true, true, false, Some(target), Some(plan.baud))
+                .map_err(|e| match e {
+                    espflash::Error::ChipMismatch(_, found) => {
+                        check_chip(board, &found, port, lang)
+                            .err()
+                            .unwrap_or_else(|| failed(Key::NotEsp32, found))
+                    }
+                    espflash::Error::ChipDetectError(found) => failed(Key::NotEsp32, found),
+                    other => with_hint(failed(Key::ConnectFailed, other.to_string())),
+                })?;
+        let detected = flasher.chip().to_string();
+        check_chip(board, &detected, port, lang)?;
+        if flasher.chip() != target {
+            return Err(failed(Key::NotEsp32, detected));
         }
         log(trf(
             lang,
             Key::Detected,
-            &[("port", port), ("chip", TARGET_NAME)],
+            &[("port", port), ("chip", board.chip_name())],
         ));
         Ok(flasher)
     }
@@ -182,7 +209,7 @@ mod hardware {
         let mut flasher = connect(port, plan, log)?;
         let offset = if plan.keep_config { APP_OFFSET } else { 0 };
         let offset = u32::try_from(offset).map_err(|e| e.to_string())?;
-        let hint = |e: espflash::Error| format!("{e}\n{}", tr(lang, Key::BootHint));
+        let hint = |e: espflash::Error| format!("{e}\n{}", boot_hint(plan.board, lang));
         if !plan.keep_config {
             log(trf(lang, Key::Erasing, &[("port", port)]));
             flasher.erase_flash().map_err(hint)?;

@@ -131,7 +131,7 @@ Evidence (2026-12-17):
 - Для I7: `/api/meter` разбирается как dict, `pzem_ok` безопасен. Сервер уже принимает `voltage` в `/api/meter` (`app.py:486`), прошивка его не шлёт.
 - NOT VERIFIED: железо (ответы PZEM, делитель, UART1 на 20/21 и 16/17, восстановление после помех); куча на устройстве (`JsonDocument` около 14–15 КБ плюс строка до 11.6 КБ); сохранение новых полей сервером.
 
-### [~] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
+### [x] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
 Scope Lock: `.github/workflows/build-esp32cx.yml` (новый), `.github/workflows/promote-firmware.yml`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt` (новые), `tools/build_local.py`, `tools/ota_keys.py`.
 Gate:
 - `yaml.safe_load` проходит для обоих workflow.
@@ -179,8 +179,13 @@ Evidence (2026-12-17):
   - Раунд 2: Major 0; Minor `secrets.h` исправлен. Отложены: дополнение `merged` (I5) и пара C6↔XIAO.
 - NOT VERIFIED: запуск workflow в Actions (секрет есть только на main); OTA на железе; отказ чужого образа на устройстве.
 
-### [ ] I4 — Rust-прошивальщик (opus)
-Scope Lock: `tools/esp32_flasher_rs/src/{cli,config,flasher,gui,i18n,github}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`.
+### [~] I4 — Rust-прошивальщик (opus)
+Scope Lock: `tools/esp32_flasher_rs/src/{cli,config,flasher,gui,i18n,github,crypto}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`; вне репозитория — Rust-тулчейн (rustup gnu + w64devkit) в профиле пользователя.
+Решения пользователя (2026-12-17):
+- Rust на машине отсутствует; пользователь разрешил поставить всё нужное (rustup `stable-x86_64-pc-windows-gnu` с static.rust-lang.org и w64devkit с официального релиза GitHub).
+- `crypto.rs` добавлен в Scope Lock: `validate_image` (`crypto.rs:51`, `BOOTLOADER_OFFSET` = 0x1000) получает офсет загрузчика по выбранной плате (C3/XIAO 0x0).
+- Новые тексты только en + uk (`Lang::Ru` не добавляется; «ru/uk» в шаге 2 читать как en/uk).
+- Выбор платы: enum в `config.rs`, CLI `--board <esp32|esp32c3|esp32c6xiao>` по умолчанию `esp32`, в GUI выпадающий список; две проверки — реальный чип через espflash до стирания и chip_id в заголовке образа (ESP32 0, C3 5, C6 13).
 Gate:
 - `cargo test`: все тесты зелёные, есть новые тесты на выбор платы и сверку chip id.
 - `cargo build --release`, exit 0.
@@ -189,6 +194,20 @@ Steps:
 2. Если выбранная плата не совпадает с реальным чипом, запись не начинается, выводится понятный текст (ru/uk).
 3. Подсказка по режиму загрузки: зажать BOOT и подключить USB.
 Budget: M
+Evidence (2026-12-17, executor opus):
+- Тулчейн: rustc/cargo 1.100.1 `stable-x86_64-pc-windows-gnu` (уже был установлен, rustup ничего не менял); w64devkit 2.12.1 в `C:\Users\POUL\w64devkit` (sha256 сверен). В PATH пользователя добавлены `C:\Users\POUL\.cargo\bin` и `C:\Users\POUL\w64devkit\rust-binutils` (только `as.exe`, `dlltool.exe`). Весь `w64devkit\bin` в PATH класть нельзя: его gcc подменяет линкер, ошибка `cannot find -lgcc_eh`.
+- `config.rs`: enum плат `esp32` / `esp32c3` / `esp32c6xiao` (с feature `c6` вместо `esp32` — `esp32c6` DevKit); у каждой папка, chip_id 0/5/13, офсет загрузчика 0x1000/0x0; `BOARD_DIR` удалён.
+- `crypto.rs`: офсет загрузчика по плате; chip_id проверяется в `firmware.bin` и в `merged` (у загрузчика и у app). `validate_image` идёт до ветки `allow_unsigned`.
+- `flasher.rs`: `connect()` передаёт target в espflash 4.7 (`ChipMismatch` до создания Flasher), затем `check_chip`; `erase_flash` только после (`flasher.rs:164-212`). Подсказка BOOT для плат с родным USB.
+- `github.rs`: загрузка из `<board>/`; при отсутствии — ошибка с именем платы и папки. `cli.rs`: `--board <esp32|esp32c3|esp32c6xiao>` (по умолчанию `esp32`, с `c6` — `esp32c6`), `--self-test` по всем платам. `gui.rs`: список «Плата», подсказки «BOOT + USB, чистая прошивка стирает Wi-Fi» и «XIAO и DevKit не различаются». `i18n.rs`: en + uk.
+- Gate: `cargo test` 22/22 (5 новых: плата, `--board`, проверка чипа, chip_id + офсет, папка); `--features c6` 21/21; `--no-default-features` 21/21; `cargo build --release` exit 0; `cargo fmt --check` и `clippy --all-targets -D warnings` (default, c6, no-default) чисто. `--self-test` на реальных подписанных 3.0.0 из `build/esp32c3`, `build/esp32c6xiao` — OK; с переставленными папками — отказ «chip id 13 at 0x0; … needs ESP32-C3 (chip id 5)».
+- Review (reviewer, opus): Blocker 0, Major 0, Minor 3 (не исправлены, ждут решения пользователя):
+  1. `crypto.rs:57-96`: метка `LSBOARD=<board>;` не проверяется — подписанный образ XIAO в `esp32c6/` (или DevKit в `esp32c6xiao/`) запишется на чужую плату. Фикс: для `esp32c3`/`esp32c6xiao` требовать ровно одну `LSBOARD=<key>;`, для `esp32c6` запрещать `esp32c6xiao`.
+  2. `cli.rs:303`: предупреждение `BoardSameChip` только в GUI (`gui.rs:418`); `--cli --all --board esp32c6xiao` молча прошьёт DevKit в хабе.
+  3. `i18n.rs`: ESP32-центричные тексты — `SetupFailed` «2.0.7 (ESP32)», `CliNoUsb`/`PortsOther` только CH340/CP2102/CH9102, шаг 1 инструкции про драйвер; README `--self-test` упоминает только `esp32\`. (`SetupFailed` частично в `serial_proto.rs`, вне Scope Lock.)
+  - Пробел тестов: фикстуры берут chip_id из той же таблицы `Board`; таблица сверена с бинарниками (C3 `05 00`, XIAO `0d 00` на смещении 12; ESP32 0).
+- До promote в `esp32c3/`, `esp32c6xiao/` нет stable-прошивки → «No … firmware: GitHub has none in the esp32c3/ folder».
+- NOT VISUALLY VERIFIED: окно GUI. NOT VERIFIED: прошивка на железе, отказ espflash при чужом чипе, запись 4 МБ `merged`, переоткрытие порта родного USB после HardReset (`serial_proto.rs:258`, пауза 2,5 с).
 
 ### [ ] I5 — Веб-прошивальщик (main session, визуально) (opus)
 Scope Lock: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые).
@@ -238,6 +257,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0–I2 `[x]`. I3 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
-- Modified Files: `.github/workflows/{build-esp32cx.yml,promote-firmware.yml}`, `tools/{build_local.py,ota_keys.py}`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt`, `PLAN.md`.
-- Exact Next Step: I4 — Rust-прошивальщик. Цели `esp32c3` и `esp32c6xiao`; chip_id: C3 = 5, C6 = 13. Плату выбирает пользователь, при несовпадении с реальным чипом запись не начинается. Учесть, что у XIAO и C6 DevKit одинаковый chip_id 13.
+- Current State: I0–I3 `[x]`. I4 выполнена, стоит `[~]` и ждёт «ок» пользователя (и решения по 3 Minor из ревью). Ветка `feature/c3-xiao-pzem`.
+- Modified Files: `tools/esp32_flasher_rs/src/{cli,config,crypto,flasher,github,gui,i18n}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`, `PLAN.md`.
+- Exact Next Step: решение по Minor I4 (проверка `LSBOARD=` в `crypto.rs`, `BoardSameChip` в CLI, общие тексты i18n); затем I5 — веб-прошивальщик (main session, визуально): `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json`; `merged` 4 МБ пишется с 0x0 и стирает Wi-Fi.

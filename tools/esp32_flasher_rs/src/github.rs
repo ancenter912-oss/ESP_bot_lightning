@@ -50,6 +50,7 @@ impl std::fmt::Display for FirmwareError {
 }
 
 pub struct Request<'a> {
+    pub board: Board,
     pub keep_config: bool,
     pub trust: Trust<'a>,
     pub local_dirs: Vec<PathBuf>,
@@ -76,14 +77,15 @@ fn parse_commit_sha(json: &str) -> Option<&str> {
     is_sha.then_some(sha)
 }
 
-pub fn resolve_raw_base(fetcher: &dyn Fetch) -> String {
-    let fallback = format!("{REPO_RAW_ROOT}/{BOARD_DIR}");
+pub fn resolve_raw_base(fetcher: &dyn Fetch, board: Board) -> String {
+    let dir = board.dir();
+    let fallback = format!("{REPO_RAW_ROOT}/{dir}");
     let Ok(body) = fetcher.get(REPO_COMMIT_API, MAX_API_BYTES, Duration::from_secs(6)) else {
         return fallback;
     };
     let text = String::from_utf8_lossy(&body);
     match (parse_commit_sha(&text), REPO_RAW_ROOT.rsplit_once('/')) {
-        (Some(sha), Some((root, _))) => format!("{root}/{sha}/{BOARD_DIR}"),
+        (Some(sha), Some((root, _))) => format!("{root}/{sha}/{dir}"),
         _ => fallback,
     }
 }
@@ -170,8 +172,12 @@ fn download(
     let lang = request.lang;
     let keep = request.keep_config;
     let name = bin_name(keep);
-    log(trf(lang, Key::CheckVersion, &[]));
-    let base = resolve_raw_base(fetcher);
+    log(trf(
+        lang,
+        Key::CheckVersion,
+        &[("board", request.board.label())],
+    ));
+    let base = resolve_raw_base(fetcher, request.board);
     let version = fetch_remote_version(fetcher, &base).map_err(Attempt::Network)?;
     *remote_version = Some(version.clone());
     log(trf(
@@ -207,6 +213,7 @@ fn download(
         &version,
         &signature,
         keep,
+        request.board,
         &request.trust,
         lang,
     )
@@ -294,7 +301,11 @@ fn load_local(
         FirmwareError::Unavailable(trf(
             lang,
             Key::NoFirmware,
-            &[("path", &format!("{BOARD_DIR}/{name}"))],
+            &[
+                ("board", request.board.label()),
+                ("dir", request.board.dir()),
+                ("path", &format!("{}/{name}", request.board.dir())),
+            ],
         ))
     };
     let dir = request
@@ -330,6 +341,7 @@ fn load_local(
         &version,
         &signature,
         keep,
+        request.board,
         &request.trust,
         lang,
     )

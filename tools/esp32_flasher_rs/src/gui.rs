@@ -24,9 +24,10 @@ const PORT_LIST_HEIGHT: f32 = 130.0;
 const COLOR_OK: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x9E, 0x5B);
 const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(0xD6, 0x45, 0x45);
 const COLOR_BUSY: egui::Color32 = egui::Color32::from_rgb(0x3B, 0x82, 0xC4);
+const COLOR_HINT: egui::Color32 = egui::Color32::from_rgb(0xC4, 0x8A, 0x1E);
 
 enum Message {
-    Version(bool, VersionInfo),
+    Version(Board, bool, VersionInfo),
     Log(String),
     Job(Event),
     BatchDone(Result<(String, &'static str), String>),
@@ -63,6 +64,7 @@ enum Banner {
 
 struct App {
     lang: Lang,
+    board: Board,
     allow_unsigned: bool,
     baud: u32,
     max_parallel: usize,
@@ -111,6 +113,7 @@ impl App {
         };
         let mut app = App {
             lang,
+            board: options.board,
             allow_unsigned: options.allow_unsigned,
             baud: options.baud,
             max_parallel: options.max_parallel,
@@ -153,14 +156,15 @@ impl App {
         self.version = None;
         let sender = self.sender.clone();
         let keep = self.keep_config;
+        let board = self.board;
         std::thread::spawn(move || {
-            let base = resolve_raw_base(&HttpFetch);
+            let base = resolve_raw_base(&HttpFetch, board);
             let info = match fetch_remote_version(&HttpFetch, &base) {
                 Ok(version) => VersionInfo::Remote(version),
-                Err(_) => read_local_version(&local_firmware_dirs(), keep)
+                Err(_) => read_local_version(&local_firmware_dirs(board), keep)
                     .map_or(VersionInfo::Unreachable, VersionInfo::Offline),
             };
-            let _ = sender.send(Message::Version(keep, info));
+            let _ = sender.send(Message::Version(board, keep, info));
         });
     }
 
@@ -214,6 +218,7 @@ impl App {
         self.banner = Banner::Flashing(ports.clone());
 
         let sender = self.sender.clone();
+        let board = self.board;
         let (keep_config, baud, max_parallel, allow_unsigned) = (
             self.keep_config,
             self.baud,
@@ -222,12 +227,13 @@ impl App {
         );
         std::thread::spawn(move || {
             let request = Request {
+                board,
                 keep_config,
                 trust: Trust {
                     public_key_pem: OTA_PUBLIC_KEY_PEM,
                     allow_unsigned,
                 },
-                local_dirs: local_firmware_dirs(),
+                local_dirs: local_firmware_dirs(board),
                 lang,
             };
             let log = |m: String| {
@@ -236,6 +242,7 @@ impl App {
             let outcome = match fetch_firmware(&HttpFetch, &request, &std::thread::sleep, &log) {
                 Ok(firmware) => {
                     let plan = FlashPlan {
+                        board,
                         data: &firmware.data,
                         keep_config,
                         baud,
@@ -265,8 +272,8 @@ impl App {
     fn handle_messages(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
-                Message::Version(keep, info) => {
-                    if keep == self.keep_config {
+                Message::Version(board, keep, info) => {
+                    if board == self.board && keep == self.keep_config {
                         self.version = Some(info);
                     }
                 }
@@ -373,14 +380,46 @@ impl App {
             });
         });
         let lang = self.lang;
+        let board = [("board", self.board.label())];
         ui.label(match &self.version {
-            None => tr(lang, Key::VersionChecking),
-            Some(VersionInfo::Remote(v)) => trf(lang, Key::VersionRemote, &[("ver", v)]),
-            Some(VersionInfo::Offline(v)) => trf(lang, Key::VersionOffline, &[("ver", v)]),
-            Some(VersionInfo::Unreachable) => tr(lang, Key::VersionUnreachable),
+            None => trf(lang, Key::VersionChecking, &board),
+            Some(VersionInfo::Remote(v)) => trf(lang, Key::VersionRemote, &[board[0], ("ver", v)]),
+            Some(VersionInfo::Offline(v)) => {
+                trf(lang, Key::VersionOffline, &[board[0], ("ver", v)])
+            }
+            Some(VersionInfo::Unreachable) => trf(lang, Key::VersionUnreachable, &board),
         });
         if self.allow_unsigned {
             ui.colored_label(COLOR_ERROR, "--allow-unsigned");
+        }
+    }
+
+    fn board_picker(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let busy = self.busy();
+        let before = self.board;
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong(tr(lang, Key::BoardCaption));
+            ui.add_enabled_ui(!busy, |ui| {
+                egui::ComboBox::from_id_salt("board")
+                    .selected_text(self.board.label())
+                    .show_ui(ui, |ui| {
+                        for board in Board::ALL {
+                            let text = format!("{} ({})", board.label(), board.chip_name());
+                            ui.selectable_value(&mut self.board, board, text);
+                        }
+                    });
+            });
+        });
+        if self.board.native_usb() {
+            ui.colored_label(COLOR_HINT, tr(lang, Key::BoardUsbHint));
+        }
+        if self.board.chip_name() == "ESP32-C6" {
+            ui.colored_label(COLOR_HINT, tr(lang, Key::BoardSameChip));
+        }
+        if self.board != before {
+            self.check_version();
         }
     }
 
@@ -598,6 +637,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().show(ui, |ui| {
             self.header(ui);
+            self.board_picker(ui);
             self.port_list(ui);
             self.settings(ui);
             self.banner_and_log(ui);

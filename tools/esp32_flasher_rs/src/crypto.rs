@@ -4,7 +4,7 @@ use rsa::signature::Verifier;
 use rsa::RsaPublicKey;
 use sha2::Sha256;
 
-use crate::config::{APP_OFFSET, BOOTLOADER_OFFSET, ESP_IMAGE_MAGIC, MIN_FIRMWARE_BYTES};
+use crate::config::{Board, APP_OFFSET, ESP_IMAGE_MAGIC, IMAGE_CHIP_ID_OFFSET, MIN_FIRMWARE_BYTES};
 use crate::i18n::{tr, trf, Key, Lang};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +26,42 @@ pub struct Trust<'a> {
     pub allow_unsigned: bool,
 }
 
-pub fn validate_image(data: &[u8], keep_config: bool, lang: Lang) -> Result<(), VerifyError> {
+pub fn image_chip_id(data: &[u8], header_offset: usize) -> Option<u16> {
+    let start = header_offset.checked_add(IMAGE_CHIP_ID_OFFSET)?;
+    let bytes = data.get(start..start.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn check_image_chip(
+    data: &[u8],
+    header_offset: usize,
+    board: Board,
+    lang: Lang,
+) -> Result<(), VerifyError> {
+    let found = image_chip_id(data, header_offset);
+    if found == Some(board.chip_id()) {
+        return Ok(());
+    }
+    let found = found.map_or_else(|| "?".to_string(), |id| id.to_string());
+    Err(VerifyError::Image(trf(
+        lang,
+        Key::ImageWrongChip,
+        &[
+            ("offset", &format!("0x{header_offset:X}")),
+            ("found", &found),
+            ("board", board.label()),
+            ("chip", board.chip_name()),
+            ("expected", &board.chip_id().to_string()),
+        ],
+    )))
+}
+
+pub fn validate_image(
+    data: &[u8],
+    keep_config: bool,
+    board: Board,
+    lang: Lang,
+) -> Result<(), VerifyError> {
     let min_size = if keep_config {
         MIN_FIRMWARE_BYTES
     } else {
@@ -46,9 +81,9 @@ pub fn validate_image(data: &[u8], keep_config: bool, lang: Lang) -> Result<(), 
         if data.first() != Some(&ESP_IMAGE_MAGIC) {
             return Err(VerifyError::Image(tr(lang, Key::BadHeader)));
         }
-        return Ok(());
+        return check_image_chip(data, 0, board, lang);
     }
-    for offset in [BOOTLOADER_OFFSET, APP_OFFSET] {
+    for offset in [board.bootloader_offset(), APP_OFFSET] {
         if data.get(offset) != Some(&ESP_IMAGE_MAGIC) {
             return Err(VerifyError::Image(trf(
                 lang,
@@ -56,6 +91,7 @@ pub fn validate_image(data: &[u8], keep_config: bool, lang: Lang) -> Result<(), 
                 &[("offset", &format!("0x{offset:X}"))],
             )));
         }
+        check_image_chip(data, offset, board, lang)?;
     }
     Ok(())
 }
@@ -78,16 +114,18 @@ pub fn verify_signature(
         .map_err(|_| VerifyError::Signature(tr(lang, Key::BadSignature)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_image_set(
     data: &[u8],
     app: &[u8],
     version: &str,
     signature: &[u8],
     keep_config: bool,
+    board: Board,
     trust: &Trust<'_>,
     lang: Lang,
 ) -> Result<(), VerifyError> {
-    validate_image(data, keep_config, lang)?;
+    validate_image(data, keep_config, board, lang)?;
     if trust.allow_unsigned {
         return Ok(());
     }

@@ -7,8 +7,10 @@ use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
 use esp32_flasher::config::*;
-use esp32_flasher::crypto::{verify_image_set, verify_signature, Trust, VerifyError};
-use esp32_flasher::flasher::{run_parallel, Event};
+use esp32_flasher::crypto::{
+    image_chip_id, validate_image, verify_image_set, verify_signature, Trust, VerifyError,
+};
+use esp32_flasher::flasher::{boot_hint, check_chip, run_parallel, Event};
 use esp32_flasher::github::{fetch_firmware, Fetch, FirmwareError, Request, Source};
 use esp32_flasher::i18n::{guide_steps, guide_text, trf, Key, Lang};
 use esp32_flasher::ports::{score_port, sort_ports, PortEntry};
@@ -28,29 +30,42 @@ struct Fixture {
     signature: Vec<u8>,
 }
 
+fn signing_key() -> &'static RsaPrivateKey {
+    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+}
+
+fn put_header(image: &mut [u8], offset: usize, board: Board) {
+    image[offset] = ESP_IMAGE_MAGIC;
+    let id = offset + IMAGE_CHIP_ID_OFFSET;
+    image[id..id + 2].copy_from_slice(&board.chip_id().to_le_bytes());
+}
+
+fn make_fixture(board: Board) -> Fixture {
+    let key = signing_key().clone();
+    let pem = key
+        .to_public_key()
+        .to_public_key_pem(LineEnding::LF)
+        .unwrap();
+    let mut app = vec![0x11; MIN_FIRMWARE_BYTES + 32];
+    put_header(&mut app, 0, board);
+    let mut message = format!("{VERSION}\n").into_bytes();
+    message.extend_from_slice(&app);
+    let signature = SigningKey::<Sha256>::new(key).sign(&message).to_vec();
+    let mut merged = vec![0xFF; APP_OFFSET];
+    put_header(&mut merged, board.bootloader_offset(), board);
+    merged.extend_from_slice(&app);
+    Fixture {
+        pem,
+        app,
+        merged,
+        signature,
+    }
+}
+
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
-        let pem = key
-            .to_public_key()
-            .to_public_key_pem(LineEnding::LF)
-            .unwrap();
-        let mut app = vec![0x11; MIN_FIRMWARE_BYTES + 32];
-        app[0] = ESP_IMAGE_MAGIC;
-        let mut message = format!("{VERSION}\n").into_bytes();
-        message.extend_from_slice(&app);
-        let signature = SigningKey::<Sha256>::new(key).sign(&message).to_vec();
-        let mut merged = vec![0xFF; APP_OFFSET];
-        merged[BOOTLOADER_OFFSET] = ESP_IMAGE_MAGIC;
-        merged.extend_from_slice(&app);
-        Fixture {
-            pem,
-            app,
-            merged,
-            signature,
-        }
-    })
+    FIXTURE.get_or_init(|| make_fixture(Board::DEFAULT))
 }
 
 fn trust(fx: &Fixture) -> Trust<'_> {
@@ -101,6 +116,7 @@ fn repository_firmware_passes_with_embedded_key() {
     for dir in [root.clone(), root.join("beta")] {
         for keep in [false, true] {
             let request = Request {
+                board: Board::Esp32,
                 keep_config: keep,
                 trust: Trust {
                     public_key_pem: OTA_PUBLIC_KEY_PEM,
@@ -125,6 +141,7 @@ fn image_set_rejects_bad_headers_sizes_and_app_mismatch() {
             VERSION,
             &fx.signature,
             keep,
+            Board::DEFAULT,
             &trust(fx),
             Lang::En,
         )
@@ -153,13 +170,32 @@ fn image_set_rejects_bad_headers_sizes_and_app_mismatch() {
 #[test]
 fn unsigned_is_rejected_unless_explicitly_allowed() {
     let fx = fixture();
-    let strict = verify_image_set(&fx.app, &fx.app, VERSION, &[], true, &trust(fx), Lang::En);
+    let strict = verify_image_set(
+        &fx.app,
+        &fx.app,
+        VERSION,
+        &[],
+        true,
+        Board::DEFAULT,
+        &trust(fx),
+        Lang::En,
+    );
     assert!(matches!(strict, Err(VerifyError::Signature(_))));
     let relaxed = Trust {
         public_key_pem: &fx.pem,
         allow_unsigned: true,
     };
-    assert!(verify_image_set(&fx.app, &fx.app, VERSION, &[], true, &relaxed, Lang::En).is_ok());
+    assert!(verify_image_set(
+        &fx.app,
+        &fx.app,
+        VERSION,
+        &[],
+        true,
+        Board::DEFAULT,
+        &relaxed,
+        Lang::En
+    )
+    .is_ok());
 }
 
 struct Files {
@@ -255,6 +291,7 @@ fn fetch(
     dir: Option<PathBuf>,
 ) -> Result<Source, FirmwareError> {
     let request = Request {
+        board: Board::DEFAULT,
         keep_config: keep,
         trust: trust(fx),
         local_dirs: dir.into_iter().collect(),
@@ -571,4 +608,205 @@ fn saved_language_parser() {
     assert_eq!(parse_saved_lang("{\"lang\": \"uk\"}"), Some(Lang::Uk));
     assert_eq!(parse_saved_lang("{\"lang\":\"xx\"}"), None);
     assert_eq!(parse_saved_lang("garbage"), None);
+}
+
+#[test]
+fn board_keys_dirs_offsets_and_chip_ids() {
+    let c3 = Board::from_key("esp32c3").unwrap();
+    assert_eq!(c3, Board::Esp32c3);
+    assert_eq!(
+        (c3.dir(), c3.chip_id(), c3.bootloader_offset()),
+        ("esp32c3", 5, 0x0)
+    );
+    let xiao = Board::from_key(" ESP32C6XIAO ").unwrap();
+    assert_eq!(xiao, Board::Esp32c6Xiao);
+    assert_eq!(
+        (xiao.dir(), xiao.chip_id(), xiao.bootloader_offset()),
+        ("esp32c6xiao", 13, 0x0)
+    );
+    assert_eq!(
+        (
+            Board::Esp32.dir(),
+            Board::Esp32.chip_id(),
+            Board::Esp32.bootloader_offset()
+        ),
+        ("esp32", 0, 0x1000)
+    );
+    assert_eq!(Board::Esp32c6DevKit.chip_id(), xiao.chip_id());
+    assert_eq!(Board::ALL[0], Board::DEFAULT);
+    assert_eq!(BOOTLOADER_OFFSET, Board::DEFAULT.bootloader_offset());
+    assert!(Board::ALL.contains(&Board::Esp32c3) && Board::ALL.contains(&Board::Esp32c6Xiao));
+    assert_eq!(Board::from_key("esp32c6x"), None);
+    assert_eq!(Board::from_key(""), None);
+    for board in Board::ALL {
+        assert_eq!(Board::from_key(board.key()), Some(board));
+        assert!(Board::keys().contains(board.key()));
+        assert!(board.native_usb() == (board.bootloader_offset() == 0));
+    }
+    assert!(guide_text(Lang::En).contains("XIAO ESP32-C6 (esp32c6xiao)"));
+    assert!(guide_text(Lang::Uk).contains("ESP32-C3 Super Mini (esp32c3)"));
+    assert!(!guide_text(Lang::En).contains("{boards}"));
+}
+
+#[cfg(feature = "app")]
+#[test]
+fn cli_board_flag() {
+    use esp32_flasher::cli::parse_args;
+    let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    assert_eq!(parse_args(&args(&[])).unwrap().board, Board::DEFAULT);
+    let options = parse_args(&args(&["--cli", "--board", "esp32c3", "--port", "COM5"])).unwrap();
+    assert_eq!(options.board, Board::Esp32c3);
+    assert_eq!(options.ports, vec!["COM5".to_string()]);
+    let options = parse_args(&args(&["--board", "esp32c6xiao"])).unwrap();
+    assert_eq!(options.board, Board::Esp32c6Xiao);
+    let error = parse_args(&args(&["--board", "esp32s3"])).unwrap_err();
+    assert!(
+        error.contains("esp32c3") && error.contains("esp32c6xiao"),
+        "{error}"
+    );
+    assert!(parse_args(&args(&["--board"])).is_err());
+}
+
+#[test]
+fn detected_chip_must_match_selected_board() {
+    assert!(check_chip(Board::Esp32c3, "esp32c3", "COM5", Lang::En).is_ok());
+    assert!(check_chip(Board::Esp32c6Xiao, "esp32c6", "COM5", Lang::En).is_ok());
+    assert!(check_chip(Board::Esp32, "esp32", "COM5", Lang::En).is_ok());
+    assert!(Board::Esp32c3.accepts_chip("ESP32-C3"));
+    assert!(!Board::Esp32c6Xiao.accepts_chip("esp32c61"));
+    let en = check_chip(Board::Esp32c3, "esp32c6", "COM5", Lang::En).unwrap_err();
+    for part in [
+        "COM5",
+        "ESP32-C3 Super Mini",
+        "esp32c6",
+        "nothing was written",
+    ] {
+        assert!(en.contains(part), "{en}");
+    }
+    let uk = check_chip(Board::Esp32c6Xiao, "esp32c3", "COM7", Lang::Uk).unwrap_err();
+    for part in ["COM7", "XIAO ESP32-C6", "esp32c3", "нічого не записано"] {
+        assert!(uk.contains(part), "{uk}");
+    }
+    for (board, found) in [
+        (Board::Esp32, "esp32c3"),
+        (Board::Esp32c3, "esp32"),
+        (Board::Esp32c6Xiao, "esp32"),
+        (Board::Esp32c3, ""),
+    ] {
+        assert!(
+            check_chip(board, found, "COM1", Lang::En).is_err(),
+            "{board:?} {found}"
+        );
+    }
+    assert!(boot_hint(Board::Esp32c3, Lang::En).contains("plug USB back in"));
+    assert!(boot_hint(Board::Esp32, Lang::En).contains("press Flash and release BOOT"));
+}
+
+#[test]
+fn image_chip_id_and_bootloader_offset_follow_board() {
+    let boards = [Board::Esp32, Board::Esp32c3, Board::Esp32c6Xiao];
+    for board in boards {
+        let fx = make_fixture(board);
+        assert_eq!(image_chip_id(&fx.app, 0), Some(board.chip_id()));
+        assert_eq!(
+            image_chip_id(&fx.merged, board.bootloader_offset()),
+            Some(board.chip_id())
+        );
+        let check = |data: &[u8], keep: bool, target: Board| {
+            verify_image_set(
+                data,
+                &fx.app,
+                VERSION,
+                &fx.signature,
+                keep,
+                target,
+                &trust(&fx),
+                Lang::En,
+            )
+        };
+        assert!(check(&fx.merged, false, board).is_ok(), "{board:?}");
+        assert!(check(&fx.app, true, board).is_ok(), "{board:?}");
+        for other in boards.into_iter().filter(|o| *o != board) {
+            assert!(
+                matches!(check(&fx.merged, false, other), Err(VerifyError::Image(_))),
+                "{board:?} merged accepted as {other:?}"
+            );
+            let result = check(&fx.app, true, other);
+            assert!(
+                matches!(&result, Err(VerifyError::Image(m)) if m.contains(other.chip_name())),
+                "{board:?} app accepted as {other:?}: {result:?}"
+            );
+        }
+    }
+    let xiao = make_fixture(Board::Esp32c6Xiao);
+    assert!(validate_image(&xiao.merged, false, Board::Esp32c6DevKit, Lang::En).is_ok());
+    let c3 = make_fixture(Board::Esp32c3);
+    let mut moved = vec![0xFF; 0x1000];
+    moved.extend_from_slice(&c3.merged[..APP_OFFSET - 0x1000]);
+    moved.extend_from_slice(&c3.app);
+    assert!(validate_image(&moved, false, Board::Esp32c3, Lang::En).is_err());
+    assert_eq!(image_chip_id(&[0xE9; 13], 0), None);
+}
+
+struct Recorder {
+    inner: Files,
+    urls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Fetch for Recorder {
+    fn get(&self, url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.urls.lock().unwrap().push(url.to_string());
+        self.inner.get(url, max_bytes, timeout)
+    }
+}
+
+#[test]
+fn firmware_is_fetched_from_the_selected_board_folder() {
+    let fx = make_fixture(Board::Esp32c3);
+    for keep in [false, true] {
+        let server = Recorder {
+            inner: Files::github(&fx),
+            urls: std::sync::Mutex::new(Vec::new()),
+        };
+        let request = Request {
+            board: Board::Esp32c3,
+            keep_config: keep,
+            trust: trust(&fx),
+            local_dirs: Vec::new(),
+            lang: Lang::En,
+        };
+        let firmware = fetch_firmware(&server, &request, &|_| {}, &|_| {}).unwrap();
+        assert_eq!(firmware.source, Source::GitHub);
+        let urls = server.urls.lock().unwrap();
+        let files: Vec<&String> = urls.iter().filter(|u| *u != REPO_COMMIT_API).collect();
+        assert!(!files.is_empty());
+        for url in files {
+            assert!(url.contains("/esp32c3/"), "{url}");
+        }
+    }
+    let request = Request {
+        board: Board::Esp32c6Xiao,
+        keep_config: false,
+        trust: trust(&fx),
+        local_dirs: Vec::new(),
+        lang: Lang::En,
+    };
+    let result = fetch_firmware(&Files::offline(), &request, &|_| {}, &|_| {});
+    assert!(
+        matches!(&result, Err(FirmwareError::Unavailable(m))
+            if m.contains("XIAO ESP32-C6") && m.contains("esp32c6xiao/firmware.merged.bin")),
+        "{result:?}"
+    );
+    let request = Request {
+        board: Board::Esp32c6Xiao,
+        keep_config: true,
+        trust: trust(&fx),
+        local_dirs: Vec::new(),
+        lang: Lang::En,
+    };
+    let result = fetch_firmware(&Files::github(&fx), &request, &|_| {}, &|_| {});
+    assert!(
+        matches!(&result, Err(FirmwareError::Unavailable(_))),
+        "a C3 image must not be accepted for XIAO: {result:?}"
+    );
 }

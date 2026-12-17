@@ -9,12 +9,8 @@ use crate::i18n::{guide_text, tr, trf, Key, Lang};
 use crate::ports::list_ports;
 use crate::serial_proto::build_setup_commands;
 
-#[cfg(feature = "c6")]
-const BOARD_TITLE: &str = "LightBotESP32Flasher (ESP32-C6 only)";
-#[cfg(not(feature = "c6"))]
-const BOARD_TITLE: &str = "LightBotESP32Flasher (ESP32 only)";
-
-const USAGE: &str = "  --cli                    headless flashing (without it the window opens)
+const USAGE: &str = "  --board <KEY>            board type, chosen by hand (keys below)
+  --cli                    headless flashing (without it the window opens)
   --port <PORTS...>        one or more COM ports flashed in parallel
   --all                    flash every detected USB board
   --max-parallel <N>       boards flashed at once (default 8)
@@ -30,6 +26,7 @@ const USAGE: &str = "  --cli                    headless flashing (without it th
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub board: Board,
     pub cli: bool,
     pub ports: Vec<String>,
     pub all: bool,
@@ -48,6 +45,7 @@ pub struct Options {
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
+        board: Board::DEFAULT,
         cli: false,
         ports: Vec::new(),
         all: false,
@@ -78,6 +76,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--allow-unsigned" => options.allow_unsigned = true,
             "--self-test" => options.self_test = true,
             "--help" | "-h" => options.help = true,
+            "--board" => {
+                let key = value()?;
+                options.board = Board::from_key(&key)
+                    .ok_or_else(|| format!("--board must be one of: {}", Board::keys()))?;
+            }
             "--server" => options.server = value()?,
             "--village" => options.village = value()?,
             "--channel" => {
@@ -124,7 +127,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let options = match parse_args(&args) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("[ERROR] {error}\n{USAGE}");
+            eprintln!("[ERROR] {error}\n{USAGE}\n{}", board_list());
             return ExitCode::from(2);
         }
     };
@@ -136,7 +139,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         .or_else(load_saved_lang)
         .unwrap_or_else(system_lang);
     if options.help {
-        println!("{BOARD_TITLE}\n{USAGE}");
+        println!("{SETTINGS_DIR_NAME}\n{USAGE}\n{}", board_list());
         ExitCode::SUCCESS
     } else if options.guide {
         println!("{}", guide_text(lang));
@@ -155,6 +158,24 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         }
     }
+}
+
+pub fn board_list() -> String {
+    let mut lines = vec!["boards (--board):".to_string()];
+    for board in Board::ALL {
+        let default = if board == Board::DEFAULT {
+            ", default"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  {:<24} {} ({}{default})",
+            board.key(),
+            board.label(),
+            board.chip_name()
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(windows)]
@@ -186,27 +207,29 @@ fn self_test() -> ExitCode {
         if key_ok { "OK" } else { "FAIL" }
     );
     let mut passed = key_ok;
-    for keep_config in [false, true] {
+    for (board, keep_config) in Board::ALL.into_iter().flat_map(|b| [(b, false), (b, true)]) {
         let request = Request {
+            board,
             keep_config,
             trust: Trust {
                 public_key_pem: OTA_PUBLIC_KEY_PEM,
                 allow_unsigned: false,
             },
-            local_dirs: local_firmware_dirs(),
+            local_dirs: local_firmware_dirs(board),
             lang: Lang::En,
         };
+        let board = board.key();
         let result = fetch_firmware(&Offline, &request, &|_| {}, &|_| {});
         match result {
             Ok(fw) => println!(
-                "bundled firmware (keep_config={keep_config}): OK v{}",
+                "bundled {board} firmware (keep_config={keep_config}): OK v{}",
                 fw.version
             ),
             Err(crate::github::FirmwareError::Unavailable(e)) => {
-                println!("bundled firmware (keep_config={keep_config}): skipped, {e}")
+                println!("bundled {board} firmware (keep_config={keep_config}): skipped, {e}")
             }
             Err(e) => {
-                println!("bundled firmware (keep_config={keep_config}): FAIL, {e}");
+                println!("bundled {board} firmware (keep_config={keep_config}): FAIL, {e}");
                 passed = false;
             }
         }
@@ -280,13 +303,15 @@ fn run_flash(options: &Options, lang: Lang) -> ExitCode {
         }
     }
 
+    println!("[INFO] {} ({})", options.board.label(), options.board.key());
     let request = Request {
+        board: options.board,
         keep_config: options.keep_config,
         trust: Trust {
             public_key_pem: OTA_PUBLIC_KEY_PEM,
             allow_unsigned: options.allow_unsigned,
         },
-        local_dirs: local_firmware_dirs(),
+        local_dirs: local_firmware_dirs(options.board),
         lang,
     };
     let firmware = match fetch_firmware(&HttpFetch, &request, &std::thread::sleep, &|m| {
@@ -300,6 +325,7 @@ fn run_flash(options: &Options, lang: Lang) -> ExitCode {
     };
 
     let plan = FlashPlan {
+        board: options.board,
         data: &firmware.data,
         keep_config: options.keep_config,
         baud: options.baud,
