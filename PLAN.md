@@ -48,7 +48,7 @@
 
 ## Iterations
 
-### [~] I0 — Ветка, слияние с main, тулчейн, факты о платах (opus)
+### [x] I0 — Ветка, слияние с main, тулчейн, факты о платах (opus)
 Scope Lock: `PLAN.md` (заменяется этим файлом), `.github/workflows/promote-firmware.yml` (только разрешение конфликта слияния), `esp32cx/docs/board_facts.md` (новый); вне репозитория — `C:\Users\POUL\esp-build\`.
 Gate:
 - `git branch --show-current` = `feature/c3-xiao-pzem`.
@@ -67,13 +67,16 @@ Budget: M
 Evidence (2026-12-17):
 - Ветка `feature/c3-xiao-pzem`; `merge-base --is-ancestor` main и 75bcde0 → exit 0. `git merge main` прошёл без конфликтов, `promote-firmware.yml` не менялся.
 - Тулчейн: `C:\Users\POUL\esp-build\bin\arduino-cli.exe` 1.6.0 (sha256 сверен), конфиг `C:\Users\POUL\esp-build\arduino-cli.yaml`. `core list` → esp32:esp32 3.3.13. `lib list` → `PZEM004Tv30` 1.2.1 (так называется в индексе, автор mandulaj).
-- FQBN C3: `esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=default`. FQBN XIAO: `esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc,PartitionScheme=default`. Разделы `default`: app0/app1 по 0x140000 = 1 310 720 байт.
+- ~~Разделы `default` (app 1 310 720 байт)~~ — образ 3.0.0 не помещается (C3 106%, XIAO 105%). **Решение пользователя 2026-12-17: `min_spiffs` для обеих плат.**
+- FQBN C3: `esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs`.
+- FQBN XIAO: `esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc` + `--build-property build.partitions=min_spiffs --build-property upload.maximum_size=1966080` (в меню XIAO нет `min_spiffs`). Без этого override первая прошивка по кабелю запишет `default`, и через OTA таблицу разделов уже не поменять — только перешивка по USB. Override обязателен в CI, `build_local.py` и манифестах прошивальщиков (I3–I5).
+- Разделы `min_spiffs`: app0 `0x10000`, app1 `0x1F0000`, оба по 0x1E0000 = 1 966 080 байт; LittleFS 128 КБ.
 - Ядро XIAO само ставит GPIO3=LOW (RF вкл.) и GPIO14=LOW (встроенная антенна) в `variant.cpp` `initVariant()` до `setup()`. В I1 пункт 3 сводится к необязательному переключению на внешнюю антенну.
 - Расхождения с «Фактами» (подробно в `esp32cx/docs/board_facts.md`): полярность светодиодов обеих плат не подтверждена; список выведенных GPIO у C3 и BOOT=GPIO9 подтверждены только картинкой и esptool docs; нестабильность Wi-Fi C3 без первоисточника; GPIO8 на C3 должен быть HIGH только в режиме загрузчика; 5 В PZEM питает только оптопары TTL.
 - Для I3, `tools/build_local.py`: arduino-cli ищется только в PATH и `C:\Program Files\Arduino CLI\`; `compile` вызывается без `--config-file`; `find_boot_app0` смотрит только в `%LOCALAPPDATA%\Arduino15`; в `BOARDS` нет C3/C6; merge-bin захардкожен `--chip esp32` и загрузчик по 0x1000 (у C3/C6 0x0); ядро esp8266 не установлено. Обход без правки: `ARDUINO_CONFIG_FILE=C:\Users\POUL\esp-build\arduino-cli.yaml` и `esp-build\bin` в PATH.
 - NOT VERIFIED: тестовая компиляция (будет в I1), PDF-даташиты Espressif (взяты HTML-страницы), номиналы делителя PZEM (нужен стенд). Ревью не требуется: изменён только документ.
 
-### [ ] I1 — Скетч на две платы и распиновка (opus)
+### [~] I1 — Скетч на две платы и распиновка (opus)
 Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/{light_sensor_esp32cx_pzem.ino, board_pins.h, ota_pubkey.h, tls_roots.h, secrets.h.example}` (новые), `.gitignore`.
 Gate:
 - `arduino-cli compile` для обеих FQBN, exit 0. Размер образа меньше OTA-слота (цифры в отчёте).
@@ -87,6 +90,19 @@ Steps:
 4. C3: мощность передатчика Wi-Fi вынести в настраиваемую константу (стартовое значение `WIFI_POWER_8_5dBm`).
 5. Указать `FW_VERSION "3.0.0"`.
 Budget: L
+Evidence (2026-12-17):
+- Компиляция с FQBN `min_spiffs` из I0: C3 exit 0, 1 401 489 / 1 966 080 байт (71%); XIAO exit 0, 1 376 589 / 1 966 080 байт (70%). В `partitions.csv` сборок по два слота 0x1E0000.
+- grep `analogReadMilliVolts|ZMPT|PIN_VOLTAGE` = 0. `doc["board"]` = `BOARD_ID`, одна строка. `secrets.h.example`: OTA `.../main/esp32c3/` и `.../main/esp32c6xiao/`. `secrets.h` игнорируется (`.gitignore:2`).
+- `board_pins.h`:
+  - C3: `PIN_OPTO=10`, `PIN_PZEM_RX=20`, `PIN_PZEM_TX=21`, `PIN_RESET_CFG=7`, `PIN_LED=8`, `LED_ACTIVE_LOW=true`, `WIFI_TX_POWER_LIMIT=true`, `WIFI_TX_POWER=WIFI_POWER_8_5dBm`.
+  - XIAO: `PIN_OPTO=23` (D5), `PIN_PZEM_RX=17` (D7), `PIN_PZEM_TX=16` (D6), `PIN_RESET_CFG=22` (D4), `PIN_LED=15`, `LED_ACTIVE_LOW=true`, `WIFI_EXTERNAL_ANTENNA=false`.
+  - Внешняя кнопка сброса Wi-Fi на C3 GPIO7 и XIAO D4 утверждена пользователем; BOOT, удержанный 5 с, тоже работает.
+- `g_mainsVolts = 0` до I2: тревога, телеметрия и live-сообщение при нуле выходят раньше.
+- Для I2: консоль и panic IDF идут в UART0 (C3: TX GPIO21; XIAO: GPIO16/17 — стандартные пины UART0). PZEM подключать только через `HardwareSerial(1)` на этих пинах, никогда через `Serial0`.
+- `.gitignore`: исключения `*.bin` для `esp32c3/` и `esp32c6xiao/`, чтобы OTA-workflow могли добавлять образы.
+- Вне репозитория в `esp-build` поставлены ArduinoJson 7.3.0 и WiFiManager 2.0.17 (те же версии, что в CI).
+- Review (reviewer, opus): Blocker 0. Major 1 — схема разделов в плане, исправлено в Evidence I0. Minor 2 — комментарий про UART и `.gitignore`, исправлены. После исправления C3 пересобран, exit 0.
+- NOT VERIFIED: железо (полярность LED, мощность Wi-Fi C3 8.5 dBm, внешняя антенна XIAO, выбранные пины); XIAO не пересобран после правки комментариев.
 
 ### [ ] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
 Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `board_pins.h`.
@@ -173,6 +189,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0 выполнена, `[~]` ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`, `main` влит.
-- Modified Files: `PLAN.md`, `esp32cx/docs/board_facts.md`; вне репозитория `C:\Users\POUL\esp-build\`.
-- Exact Next Step: I1 — скетч `esp32cx/light_sensor_esp32cx_pzem/` на две FQBN из Evidence I0, компилировать с `--config-file C:\Users\POUL\esp-build\arduino-cli.yaml`.
+- Current State: I0 `[x]`. I1 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
+- Modified Files: `esp32cx/light_sensor_esp32cx_pzem/*` (`secrets.h` не в git), `.gitignore`, `PLAN.md`.
+- Exact Next Step: I2 — PZEM через `HardwareSerial(1)` на `PIN_PZEM_RX/TX`; библиотека `PZEM004Tv30` 1.2.1. Компилировать обе FQBN `min_spiffs` из Evidence I0 с `--config-file C:\Users\POUL\esp-build\arduino-cli.yaml`.
