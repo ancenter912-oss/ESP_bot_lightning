@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Light Sensor ESP32 / ESP8266 web flasher</title>
+  <title>Light Sensor ESP32 / C3 / C6 / ESP8266 web flasher</title>
   <script type="module" src="vendor/esp-web-tools-10.5.2/install-button.js"></script>
   <style>
     :root {
@@ -159,6 +159,12 @@
         <button type="button" class="tab" data-board="esp8266" aria-pressed="false">
           ESP8266 <small>LoLin NodeMCU v3 / D1 Mini</small>
         </button>
+        <button type="button" class="tab" data-board="esp32c3" aria-pressed="false">
+          ESP32-C3 <small>Super Mini + PZEM-004T</small>
+        </button>
+        <button type="button" class="tab" data-board="esp32c6xiao" aria-pressed="false">
+          XIAO ESP32-C6 <small>Seeed Studio + PZEM-004T</small>
+        </button>
       </div>
 
       <h1 data-i18n="title">Light Sensor: 220 V sensor flashing</h1>
@@ -179,6 +185,19 @@
       <div class="hint" id="hint-esp8266" hidden>
         <p data-i18n="esp8266Port"></p>
         <p data-i18n="esp8266Test"></p>
+      </div>
+      <div class="hint" id="hint-esp32c3" hidden>
+        <p data-i18n="cxPort"></p>
+        <p data-i18n="cxBoot"></p>
+        <p data-i18n="cxErase"></p>
+        <p data-i18n="c3Test"></p>
+      </div>
+      <div class="hint" id="hint-esp32c6xiao" hidden>
+        <p data-i18n="cxPort"></p>
+        <p data-i18n="cxBoot"></p>
+        <p data-i18n="cxErase"></p>
+        <p data-i18n="xiaoSameChip"></p>
+        <p data-i18n="xiaoTest"></p>
       </div>
 
       <div style="margin-top: 16px;">
@@ -201,11 +220,13 @@
   <script>
     const BOARDS = {
       esp32: { label: "ESP32", manifest: "manifest-esp32.json" },
-      esp8266: { label: "ESP8266", manifest: "manifest-esp8266.json" }
+      esp8266: { label: "ESP8266", manifest: "manifest-esp8266.json" },
+      esp32c3: { label: "ESP32-C3 Super Mini", manifest: "manifest-esp32c3.json" },
+      esp32c6xiao: { label: "XIAO ESP32-C6", manifest: "manifest-esp32c6xiao.json" }
     };
     const I18N = {
       en: {
-        pageTitle: "Light Sensor ESP32 / ESP8266 web flasher",
+        pageTitle: "Light Sensor ESP32 / C3 / C6 / ESP8266 web flasher",
         boardChoice: "Board",
         title: "Light Sensor: 220 V sensor flashing",
         version: "Latest version: ",
@@ -220,20 +241,26 @@
         esp32Test: "No-solder check: short <b><code>D13</code> + <code>GND</code></b> (adjacent pins at the bottom left).",
         esp8266Port: "The COM port is usually named <code>USB-SERIAL CH340</code>.",
         esp8266Test: "No-solder check: short <b><code>D5</code> + <code>G</code></b>.",
+        cxPort: "The board uses its built-in USB, no driver needed: the port is usually named <code>USB JTAG/serial debug unit</code> or <code>USB Serial Device</code>.",
+        cxBoot: "If the port does not appear or the connection hangs, hold <b><code>BOOT</code></b>, plug in the USB cable, then release <code>BOOT</code> and press the button again.",
+        cxErase: "Any browser flash (with or without Erase) writes the whole 4 MB memory and erases the Wi-Fi settings and the sensor's personal key: after flashing the board opens <code>Light-Sensor-Setup</code> again. To keep the settings, use the Windows program with \"Keep settings\" checked.",
+        c3Test: "No-solder check: short <b><code>GPIO10</code> + <code>GND</code></b>. PZEM-004T is optional for the check: without it the sensor still reports power from the optocoupler.",
+        xiaoSameChip: "The browser checks only the chip family: XIAO ESP32-C6 and ESP32-C6 DevKitC-1 look the same. Make sure the board in your hand is a XIAO.",
+        xiaoTest: "No-solder check: short <b><code>D5</code> + <code>GND</code></b>. PZEM-004T is optional for the check: without it the sensor still reports power from the optocoupler.",
         downloadExe: "Download the Windows auto-flasher (.exe)",
         driverCp210x: "CP210x driver (Silicon Labs)",
         driverCh340: "CH340 / CH9102 driver (WCH)",
         guideTitle: "Step-by-step flashing guide",
         guide: [
-          "<b>Prepare the cable and the computer.</b> Use a USB cable that carries data (not charge-only). If the board does not show up as a COM port, install the CH340 or CP210x driver. Close the serial monitor, Arduino IDE and other programs that hold the COM port.",
-          "<b>Choose the board.</b> ESP8266: LoLin NodeMCU v3 or Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). The platform is selected with the buttons at the top of the window.",
+          "<b>Prepare the cable and the computer.</b> Use a USB cable that carries data (not charge-only). If an ESP32 or ESP8266 board does not show up as a COM port, install the CH340 or CP210x driver; ESP32-C3 Super Mini and XIAO ESP32-C6 use built-in USB and need no driver. Close the serial monitor, Arduino IDE and other programs that hold the COM port.",
+          "<b>Choose the board.</b> ESP8266: LoLin NodeMCU v3 or Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). ESP32-C3 Super Mini or Seeed XIAO ESP32-C6 with PZEM-004T. The platform is selected with the buttons at the top of the window.",
           "<b>Choose the flashing mode.</b> A new or unknown board: leave \"Keep settings\" unchecked, the flash will be erased. A board already working on your network: check \"Keep Wi-Fi and Telegram settings\" so Wi-Fi and the sensor's personal key stay.",
-          "<b>Connect the board and press Flash.</b> The board appears in the port list. Press \"Flash all USB boards\" or select one and press \"Flash selected\". ESP32: if it is stuck at Connecting, hold the BOOT button and release it once writing starts.",
+          "<b>Connect the board and press Flash.</b> The board appears in the port list. Press \"Flash all USB boards\" or select one and press \"Flash selected\". ESP32: if it is stuck at Connecting, hold the BOOT button and release it once writing starts. ESP32-C3 and XIAO ESP32-C6: hold BOOT while plugging in the USB cable.",
           "<b>Wait until it finishes.</b> Do not unplug the cable until the status shows done and the firmware version appears in the log. It usually takes less than a minute.",
           "<b>First run: board Wi-Fi.</b> A new board opens the Light-Sensor-Setup access point for 10 minutes after every power-up (no Wi-Fi password; set a board password in the setup form). Connect to it from a phone, choose your home Wi-Fi and a location name (for example, a street). If the 10 minutes pass, unplug and plug the board again.",
           "<b>Connecting to the bot.</b> The sensor requests a connection to the shared bot by itself. The admin receives \"New sensor requests connection\" and has to press \"Approve\".",
           "<b>If the sensor does not come online.</b> After a clean flash the sensor has a new personal key. If the bot does not accept it, open Admin, Sensors in the bot and press the 🔑 button next to that sensor (reset personal key), then reboot the board.",
-          "<b>Check that it works.</b> In the bot: Admin, Sensors. The sensor must be online. No-solder check: on ESP8266 short D5 and G, on ESP32 short D13 and GND; the bot shows \"power on\".",
+          "<b>Check that it works.</b> In the bot: Admin, Sensors. The sensor must be online. No-solder check: on ESP8266 short D5 and G, on ESP32 short D13 and GND, on ESP32-C3 short GPIO10 and GND, on XIAO ESP32-C6 short D5 and GND; the bot shows \"power on\".",
           "<b>Over-the-air updates from now on.</b> New versions install themselves (OTA), the firmware is signed. A cable is needed only if auto-update fails or the board was reset."
         ],
         afterTitle: "After flashing",
@@ -244,7 +271,7 @@
         ]
       },
       uk: {
-        pageTitle: "Light Sensor ESP32 / ESP8266: веб-прошивальник",
+        pageTitle: "Light Sensor ESP32 / C3 / C6 / ESP8266: веб-прошивальник",
         boardChoice: "Вибір плати",
         title: "Light Sensor: прошивка датчика 220 В",
         version: "Актуальна версія: ",
@@ -259,20 +286,26 @@
         esp32Test: "Перевірка без паяння: замкніть <b><code>D13</code> + <code>GND</code></b> (сусідні піни зліва внизу).",
         esp8266Port: "COM-порт зазвичай називається <code>USB-SERIAL CH340</code>.",
         esp8266Test: "Перевірка без паяння: замкніть <b><code>D5</code> + <code>G</code></b>.",
+        cxPort: "Плата має вбудований USB, драйвер не потрібен: порт зазвичай називається <code>USB JTAG/serial debug unit</code> або <code>USB Serial Device</code>.",
+        cxBoot: "Якщо порт не з'являється або підключення зависло, затисніть <b><code>BOOT</code></b>, вставте USB-кабель, відпустіть <code>BOOT</code> і натисніть кнопку ще раз.",
+        cxErase: "Будь-яка прошивка з браузера (зі стиранням чи без) записує всю пам'ять 4 МБ і стирає налаштування Wi-Fi та особистий ключ датчика: після прошивки плата знову відкриє <code>Light-Sensor-Setup</code>. Щоб зберегти налаштування, використовуйте програму для Windows з галочкою «Зберегти налаштування».",
+        c3Test: "Перевірка без паяння: замкніть <b><code>GPIO10</code> + <code>GND</code></b>. PZEM-004T для перевірки не обов'язковий: без нього датчик все одно повідомляє про світло з оптопари.",
+        xiaoSameChip: "Браузер перевіряє лише сімейство чипа: XIAO ESP32-C6 і ESP32-C6 DevKitC-1 для нього однакові. Переконайтеся, що у вас саме XIAO.",
+        xiaoTest: "Перевірка без паяння: замкніть <b><code>D5</code> + <code>GND</code></b>. PZEM-004T для перевірки не обов'язковий: без нього датчик все одно повідомляє про світло з оптопари.",
         downloadExe: "Завантажити автопрошивальник для Windows (.exe)",
         driverCp210x: "Драйвер CP210x (Silicon Labs)",
         driverCh340: "Драйвер CH340 / CH9102 (WCH)",
         guideTitle: "Покрокова інструкція з прошивки",
         guide: [
-          "<b>Підготуйте кабель і комп'ютер.</b> Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата не видна як COM-порт, встановіть драйвер CH340 або CP210x. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт.",
-          "<b>Виберіть плату.</b> ESP8266: LoLin NodeMCU v3 або Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). Платформа вибирається кнопками вгорі вікна.",
+          "<b>Підготуйте кабель і комп'ютер.</b> Потрібен USB-кабель, який передає дані (не лише заряджання). Якщо плата ESP32 або ESP8266 не видна як COM-порт, встановіть драйвер CH340 або CP210x; ESP32-C3 Super Mini і XIAO ESP32-C6 мають вбудований USB і драйвера не потребують. Закрийте монітор порту, Arduino IDE та інші програми, які тримають COM-порт.",
+          "<b>Виберіть плату.</b> ESP8266: LoLin NodeMCU v3 або Wemos D1 Mini. ESP32: DOIT DevKit V1 (30 pin). ESP32-C3 Super Mini або Seeed XIAO ESP32-C6 з PZEM-004T. Платформа вибирається кнопками вгорі вікна.",
           "<b>Виберіть режим прошивки.</b> Нова або «чужа» плата: залиште галочку «Зберегти налаштування» вимкненою, пам'ять буде очищено. Плата вже працює в мережі: увімкніть «Зберегти налаштування Wi-Fi і Telegram», тоді Wi-Fi і особистий ключ датчика залишаться.",
-          "<b>Підключіть плату і натисніть «Прошити».</b> Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або виділіть потрібну і натисніть «Прошити виділені». ESP32: якщо зависло на Connecting, затисніть кнопку BOOT і відпустіть після початку запису.",
+          "<b>Підключіть плату і натисніть «Прошити».</b> Плата з'явиться у списку портів. Натисніть «Прошити всі USB-плати» або виділіть потрібну і натисніть «Прошити виділені». ESP32: якщо зависло на Connecting, затисніть кнопку BOOT і відпустіть після початку запису. ESP32-C3 і XIAO ESP32-C6: тримайте BOOT, коли вставляєте USB-кабель.",
           "<b>Дочекайтеся завершення.</b> Не від'єднуйте кабель, поки статус не стане «готово» і в журналі не з'явиться версія прошивки. Зазвичай це менше хвилини.",
           "<b>Перший запуск: Wi-Fi плати.</b> Нова плата відкриє точку доступу Light-Sensor-Setup на 10 хвилин після кожного вмикання (без пароля Wi-Fi; задайте пароль плати у формі налаштування). Підключіться до неї з телефона, виберіть домашній Wi-Fi і назву точки (наприклад, вулицю). Якщо 10 хвилин минуло, вимкніть і ввімкніть плату знову.",
           "<b>Підключення до бота.</b> Датчик сам запросить підключення до спільного бота. Адміністратор отримає повідомлення «Новий датчик просить підключення» і має натиснути «Схвалити».",
           "<b>Якщо датчик не з'явився онлайн.</b> Після чистої прошивки у датчика новий особистий ключ. Якщо бот його не приймає, у боті відкрийте Адмінка, Датчики і натисніть кнопку 🔑 біля цього датчика (скидання особистого ключа), потім перезавантажте плату.",
-          "<b>Перевірте роботу.</b> У боті: Адмінка, Датчики. Датчик має бути онлайн. Перевірка без паяння: на ESP8266 замкніть D5 і G, на ESP32 замкніть D13 і GND, у боті з'явиться «світло є».",
+          "<b>Перевірте роботу.</b> У боті: Адмінка, Датчики. Датчик має бути онлайн. Перевірка без паяння: на ESP8266 замкніть D5 і G, на ESP32 замкніть D13 і GND, на ESP32-C3 замкніть GPIO10 і GND, на XIAO ESP32-C6 замкніть D5 і GND, у боті з'явиться «світло є».",
           "<b>Далі оновлення по повітрю.</b> Нові версії встановлюються самі (OTA), прошивка підписана. Кабель потрібен лише якщо автооновлення не проходить або плату скинуто."
         ],
         afterTitle: "Що робити після прошивки",

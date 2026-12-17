@@ -179,7 +179,7 @@ Evidence (2026-12-17):
   - Раунд 2: Major 0; Minor `secrets.h` исправлен. Отложены: дополнение `merged` (I5) и пара C6↔XIAO.
 - NOT VERIFIED: запуск workflow в Actions (секрет есть только на main); OTA на железе; отказ чужого образа на устройстве.
 
-### [~] I4 — Rust-прошивальщик (opus)
+### [x] I4 — Rust-прошивальщик (opus)
 Scope Lock: `tools/esp32_flasher_rs/src/{cli,config,flasher,gui,i18n,github,crypto,serial_proto}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`; вне репозитория — Rust-тулчейн (rustup gnu + w64devkit) в профиле пользователя.
 Решения пользователя (2026-12-17):
 - Rust на машине отсутствует; пользователь разрешил поставить всё нужное (rustup `stable-x86_64-pc-windows-gnu` с static.rust-lang.org и w64devkit с официального релиза GitHub).
@@ -211,7 +211,7 @@ Evidence (2026-12-17, executor opus):
 - До promote в `esp32c3/`, `esp32c6xiao/` нет stable-прошивки → «No … firmware: GitHub has none in the esp32c3/ folder».
 - NOT VISUALLY VERIFIED: окно GUI. NOT VERIFIED: прошивка на железе, отказ espflash при чужом чипе, запись 4 МБ `merged`, переоткрытие порта родного USB после HardReset (`serial_proto.rs:258`, пауза 2,5 с).
 
-### [ ] I5 — Веб-прошивальщик (main session, визуально) (opus)
+### [~] I5 — Веб-прошивальщик (main session, визуально) (opus)
 Scope Lock: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые).
 Gate:
 - `json.load` проходит для обоих манифестов, `chipFamily` = `ESP32-C3` / `ESP32-C6`.
@@ -219,6 +219,14 @@ Gate:
 - Свежий скриншот: выбор платы виден, подставляется нужный манифест.
 - Живой веб-прошивальщик появится только после merge в `main` (GitHub Pages), до этого [НЕ ПРОВЕРЕНО].
 Budget: S
+Evidence (2026-12-17, main session opus):
+- `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json`: `chipFamily` `ESP32-C3` / `ESP32-C6`, `version` 3.0.0, `new_install_prompt_erase: true`, одна часть `https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main/<board>/firmware.merged.bin` с `offset` 0. `json.load` — OK; структура как у `manifest-esp32.json`, перезапись `version` в `promote-firmware.yml:56` совместима. До первого promote URL дают 404 (ожидаемо).
+- `docs/vendor/esp-web-tools-10.5.2`: есть модули `esp32c3`, `esp32c6`; `CHIP_NAME` совпадает (ревьюер).
+- `docs/index.html`: вкладки `esp32c3` («ESP32-C3 / Super Mini + PZEM-004T») и `esp32c6xiao` («XIAO ESP32-C6 / Seeed Studio + PZEM-004T»); подсказки `hint-esp32c3` (4 абзаца) и `hint-esp32c6xiao` (5); i18n-ключи `cxPort`, `cxBoot`, `cxErase`, `c3Test` (GPIO10 + GND), `xiaoSameChip`, `xiaoTest` (D5 + GND) в en и uk; общий гайд дополнен C3/XIAO (встроенный USB без драйвера, BOOT при подключении USB, проверка пинов).
+- Функционально (localhost, JS): каждая вкладка ставит свой манифест, свою подсказку и подпись кнопки; бейдж C3/XIAO v3.0.0, ESP32 v2.0.5, ESP8266 v1.0.32; `esp-web-install-button` зарегистрирован.
+- Визуально: headless Chrome 1100 px (`scratchpad/cap.mjs`), vision-inspector (sonnet): uk C3, uk XIAO, en XIAO — вкладки 2×2 равного размера, подсвечена только выбранная, тексты без обрезки, смешения языков нет. Дефектов 0.
+- Review (reviewer, opus): Blocker 0, Major 0, Minor 1 — `cxErase` утверждал, что Wi-Fi стирает только чистая прошивка, а 4 МБ `merged` с 0x0 стирает NVS всегда (0x9000..0xE000 = 0xFF). Исправлено здесь (2 строки текста): «любая прошивка из браузера стирает Wi-Fi и личный ключ; сохранить — программой Windows с „Keep settings“». JS парсится (`node new Function`).
+- NOT VISUALLY VERIFIED: абзац `cxErase` после исправления текста (только длиннее, вёрстка та же). NOT VERIFIED: живая страница (GitHub Pages после merge и promote), выход из загрузчика после ручного BOOT на железе.
 
 ### [ ] I6 — Схемы распиновки и пайки (main session, визуально) (opus)
 Scope Lock: `esp32cx/wiring_c3_supermini.svg`, `esp32cx/wiring_xiao_c6.svg`, `esp32cx/assembly.html` (новые).
@@ -259,6 +267,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0–I3 `[x]`. I4 выполнена (f038a95, исправления Minor из ревью — следующий коммит), стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
-- Modified Files: `tools/esp32_flasher_rs/src/{cli,config,crypto,flasher,github,gui,i18n,serial_proto(не менялся)}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`, `PLAN.md`.
-- Exact Next Step: I5 — веб-прошивальщик (main session, визуально): `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json`; `merged` 4 МБ пишется с 0x0 и стирает Wi-Fi.
+- Current State: I0–I4 `[x]`. I5 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
+- Modified Files: `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json` (новые), `PLAN.md`.
+- Exact Next Step: I6 — схемы распиновки и пайки (main session, визуально): `esp32cx/wiring_c3_supermini.svg`, `esp32cx/wiring_xiao_c6.svg`, `esp32cx/assembly.html`. Пины из `board_pins.h`: C3 OPTO=10, PZEM RX=20 / TX=21, RESET_CFG=7, LED=8; XIAO OPTO=23 (D5), PZEM RX=17 (D7) / TX=16 (D6), RESET_CFG=22 (D4), LED=15. Скриншоты — headless Chrome через `cap.mjs`-подход + vision-inspector (окно приложения не видно).

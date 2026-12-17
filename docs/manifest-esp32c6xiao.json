@@ -1,0 +1,16 @@
+{
+  "name": "Light Sensor XIAO ESP32-C6",
+  "version": "3.0.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C6",
+      "parts": [
+        {
+          "path": "https://raw.githubusercontent.com/ancenter912-oss/ESP_bot_lightning/main/esp32c6xiao/firmware.merged.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}
