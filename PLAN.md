@@ -257,6 +257,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0–I3 `[x]`. I4 выполнена, стоит `[~]` и ждёт «ок» пользователя (и решения по 3 Minor из ревью). Ветка `feature/c3-xiao-pzem`.
+- Current State: I0–I3 `[x]`. I4 выполнена (commit f038a95), стоит `[~]` и ждёт «ок» пользователя (и решения по 3 Minor из ревью). Ветка `feature/c3-xiao-pzem`.
 - Modified Files: `tools/esp32_flasher_rs/src/{cli,config,crypto,flasher,github,gui,i18n}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`, `PLAN.md`.
 - Exact Next Step: решение по Minor I4 (проверка `LSBOARD=` в `crypto.rs`, `BoardSameChip` в CLI, общие тексты i18n); затем I5 — веб-прошивальщик (main session, визуально): `docs/index.html`, `docs/manifest-esp32c3.json`, `docs/manifest-esp32c6xiao.json`; `merged` 4 МБ пишется с 0x0 и стирает Wi-Fi.
