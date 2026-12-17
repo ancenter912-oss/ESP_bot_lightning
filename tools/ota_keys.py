@@ -8,10 +8,12 @@ and stores the private key as the GitHub Actions secret OTA_SIGNING_KEY.
 Usage:
     python tools/ota_keys.py setup [--repo OWNER/NAME] [--no-secret]
     python tools/ota_keys.py headers          # regenerate ota_pubkey.h from ota_public.pem
+    python tools/ota_keys.py verify build/esp32c3 esp32c6xiao/beta   # check firmware.bin.sig
 """
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -24,7 +26,9 @@ HEADERS = (
     REPO_ROOT / "esp8266" / "light_sensor_esp8266_opto" / "ota_pubkey.h",
     REPO_ROOT / "esp32" / "light_sensor_esp32_opto" / "ota_pubkey.h",
     REPO_ROOT / "esp32c6" / "light_sensor_esp32c6_opto" / "ota_pubkey.h",
+    REPO_ROOT / "esp32cx" / "light_sensor_esp32cx_pzem" / "ota_pubkey.h",
 )
+OPENSSL_FALLBACKS = (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe")
 DEFAULT_REPO = "ancenter912-oss/ESP_bot_lightning"
 
 
@@ -76,6 +80,27 @@ def setup(repo: str, set_secret: bool) -> int:
     return 0
 
 
+def find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for p in OPENSSL_FALLBACKS:
+        if Path(p).exists():
+            return p
+    sys.exit("openssl not found in PATH or known locations")
+
+
+def verify(folder: Path) -> int:
+    version = (folder / "version.txt").read_text(encoding="utf-8").strip()
+    payload = f"{version}\n".encode("utf-8") + (folder / "firmware.bin").read_bytes()
+    result = subprocess.run(
+        [find_openssl(), "dgst", "-sha256", "-verify", str(PUBLIC_KEY), "-signature", str(folder / "firmware.bin.sig")],
+        input=payload,
+    )
+    print(f"{folder}: v{version} signature {'OK' if result.returncode == 0 else 'INVALID'}")
+    return result.returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -83,9 +108,13 @@ def main() -> int:
     p_setup.add_argument("--repo", default=DEFAULT_REPO)
     p_setup.add_argument("--no-secret", action="store_true")
     sub.add_parser("headers")
+    p_verify = sub.add_parser("verify", help="check firmware.bin.sig against ota_public.pem in each folder")
+    p_verify.add_argument("folders", nargs="+", type=Path)
     args = parser.parse_args()
     if args.cmd == "setup":
         return setup(args.repo, not args.no_secret)
+    if args.cmd == "verify":
+        return max(verify(f) for f in args.folders)
     write_headers()
     return 0
 

@@ -104,7 +104,7 @@ Evidence (2026-12-17):
 - Review (reviewer, opus): Blocker 0. Major 1 — схема разделов в плане, исправлено в Evidence I0. Minor 2 — комментарий про UART и `.gitignore`, исправлены. После исправления C3 пересобран, exit 0.
 - NOT VERIFIED: железо (полярность LED, мощность Wi-Fi C3 8.5 dBm, внешняя антенна XIAO, выбранные пины); XIAO не пересобран после правки комментариев.
 
-### [~] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
+### [x] I2 — PZEM-004T v3 и телеметрия [REVIEW] (opus)
 Scope Lock: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `board_pins.h`.
 Gate:
 - Обе FQBN компилируются, exit 0.
@@ -131,7 +131,7 @@ Evidence (2026-12-17):
 - Для I7: `/api/meter` разбирается как dict, `pzem_ok` безопасен. Сервер уже принимает `voltage` в `/api/meter` (`app.py:486`), прошивка его не шлёт.
 - NOT VERIFIED: железо (ответы PZEM, делитель, UART1 на 20/21 и 16/17, восстановление после помех); куча на устройстве (`JsonDocument` около 14–15 КБ плюс строка до 11.6 КБ); сохранение новых полей сервером.
 
-### [ ] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
+### [~] I3 — OTA: сборка в CI, подпись, промоут [REVIEW] (opus)
 Scope Lock: `.github/workflows/build-esp32cx.yml` (новый), `.github/workflows/promote-firmware.yml`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt` (новые), `tools/build_local.py`, `tools/ota_keys.py`.
 Gate:
 - `yaml.safe_load` проходит для обоих workflow.
@@ -143,6 +143,35 @@ Steps:
 2. Добавить ключи плат в `promote-firmware.yml`.
 3. Подпись тем же ключом. Секреты в репозиторий не попадают.
 Budget: M
+Evidence (2026-12-17):
+- `build-esp32cx.yml`:
+  - matrix из `esp32c3` и `esp32c6xiao`, FQBN `min_spiffs` из I0; у XIAO override;
+  - ядро 3.3.13, библиотеки `PZEM004Tv30@1.2.1`, ArduinoJson 7.3.0, WiFiManager 2.0.17;
+  - в CI проверяется: chip_id (5 у C3, 13 у C6), загрузчик по 0x0, два слота по 1 966 080;
+  - один publish-job подписывает обе платы и делает один коммит `[skip ci]`; ключ удаляется через `trap EXIT`, файл создаётся с `umask 077`.
+- `promote-firmware.yml`: в options и case добавлены `esp32c3` и `esp32c6xiao`, манифесты под проверкой `-f`. `esp32c3/beta/version.txt` и `esp32c6xiao/beta/version.txt` содержат `3.0.0`.
+- `tools/build_local.py`:
+  - версия ядра закреплена за платой: esp32 2.0.17, esp8266 3.1.2, C3/XIAO 3.3.13; без нужной версии сборка отказывает;
+  - `all --publish` с пропущенной платой завершается с ошибкой;
+  - arduino-cli ищется в PATH, затем в `esp-build\bin`, затем в Program Files; передаётся `--config-file`;
+  - merge-bin своя для каждого чипа: esp32 по 0x1000, C3/C6 по 0x0;
+  - chip_id проверяется до подписи; флаг `--sign` подписывает без публикации;
+  - перед сборкой удаляются старые выходные файлы; локальный `secrets.h` возвращается байт в байт в `finally`.
+- `tools/ota_keys.py`: `esp32cx/.../ota_pubkey.h` добавлен в HEADERS; новая подкоманда `verify <dir...>`.
+- Gate:
+  - py_compile — exit 0; `yaml.safe_load` обоих workflow — exit 0 (PyYAML из чужого venv через PYTHONPATH).
+  - `build_local.py --board esp32c3 --sign` — exit 0, 1 424 560 Б; `--board esp32c6xiao --sign` — exit 0, 1 402 288 Б; openssl «Verified OK»; `ota_keys.py verify` — OK для обеих.
+  - Подпись от другой платы даёт INVALID; `--board esp32` отказывает, потому что нет ядра 2.0.17.
+- Ключ подписи: существующий `%USERPROFILE%\.korotych-ota\ota_signing_private.pem`. Его публичная часть совпадает с `ota_pubkey.h`. Новый ключ не создавался.
+- Защита от прошивки чужой платой:
+  - Пара C3↔C6 отсекается проверкой IDF «mismatch chip ID» в `esp_ota_set_boot_partition` (по строке в `libbootloader_support.a`).
+  - **C6 DevKit (`esp32c6/`) и XIAO (`esp32c6xiao/`)**: chip_id у обеих 13, подпись к плате не привязана, их разделяет только путь OTA. Если файл ошибочно положить не в ту папку, плата примет чужой скетч, и вернуть её можно только по USB.
+  - Предложение (отдельная задача): проверять в скетче `board` из `version.txt` или манифеста до `Update.begin`.
+- Для I5: CI публикует `merged`, дополненный до 4 МБ (затирает NVS/WiFiManager и LittleFS при прошивке кабелем, около 4 МБ на каждый publish в git), а `build_local` — без дополнения. Выбрать один вариант.
+- Review (reviewer, opus):
+  - Раунд 1: Major — ядро не было закреплено за платой; Minor ×5.
+  - Раунд 2: Major 0; Minor `secrets.h` исправлен. Отложены: дополнение `merged` (I5) и пара C6↔XIAO.
+- NOT VERIFIED: запуск workflow в Actions (секрет есть только на main); OTA на железе; отказ чужого образа на устройстве.
 
 ### [ ] I4 — Rust-прошивальщик (opus)
 Scope Lock: `tools/esp32_flasher_rs/src/{cli,config,flasher,gui,i18n,github}.rs`, `tools/esp32_flasher_rs/tests/core.rs`, `tools/esp32_flasher_rs/README.md`.
@@ -203,6 +232,6 @@ Budget: S
   - сохранение новых полей сервером (до I7).
 
 ## Handoff
-- Current State: I0 и I1 `[x]`. I2 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
-- Modified Files: `esp32cx/light_sensor_esp32cx_pzem/light_sensor_esp32cx_pzem.ino`, `PLAN.md`.
-- Exact Next Step: I3 — workflow `build-esp32cx.yml` и `build_local.py`. Взять FQBN `min_spiffs` из I0, у XIAO с override `build.partitions`/`upload.maximum_size`. Исправить проблемы `build_local.py` из I0 Evidence: путь к arduino-cli, `--config-file`, `boot_app0`, `--chip` и смещение загрузчика 0x0. В CI поставить библиотеки `PZEM004Tv30@1.2.1`, ArduinoJson 7.3.0, WiFiManager 2.0.17.
+- Current State: I0–I2 `[x]`. I3 выполнена, стоит `[~]` и ждёт «ок» пользователя. Ветка `feature/c3-xiao-pzem`.
+- Modified Files: `.github/workflows/{build-esp32cx.yml,promote-firmware.yml}`, `tools/{build_local.py,ota_keys.py}`, `esp32c3/beta/version.txt`, `esp32c6xiao/beta/version.txt`, `PLAN.md`.
+- Exact Next Step: I4 — Rust-прошивальщик. Цели `esp32c3` и `esp32c6xiao`; chip_id: C3 = 5, C6 = 13. Плату выбирает пользователь, при несовпадении с реальным чипом запись не начинается. Учесть, что у XIAO и C6 DevKit одинаковый chip_id 13.

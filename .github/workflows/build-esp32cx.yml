@@ -1,0 +1,181 @@
+name: Build ESP32-C3 / XIAO ESP32-C6 PZEM Firmware
+
+on:
+  push:
+    branches: [ main, "feature/**", "fix/**", "feat/**" ]
+    paths:
+      - "esp32cx/light_sensor_esp32cx_pzem/**"
+      - ".github/workflows/build-esp32cx.yml"
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "esp32cx/light_sensor_esp32cx_pzem/**"
+      - ".github/workflows/build-esp32cx.yml"
+  workflow_dispatch:
+
+env:
+  SKETCH_DIR: esp32cx/light_sensor_esp32cx_pzem
+  SKETCH_NAME: light_sensor_esp32cx_pzem
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: esp32c3
+            fqbn: "esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
+            build_props: ""
+            chip_id: 5
+          - board: esp32c6xiao
+            fqbn: "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc"
+            build_props: "--build-property build.partitions=min_spiffs --build-property upload.maximum_size=1966080"
+            chip_id: 13
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Prepare secrets.h for CI build
+        run: cp "$SKETCH_DIR/secrets.h.example" "$SKETCH_DIR/secrets.h"
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+
+      - name: Configure ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config set network.connection_timeout 600s
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.13
+          arduino-cli lib install "ArduinoJson@7.3.0"
+          arduino-cli lib install "WiFiManager@2.0.17"
+          arduino-cli lib install "PZEM004Tv30@1.2.1"
+
+      - name: Compile sketch (${{ matrix.board }}, 4MB, min_spiffs with two OTA slots)
+        run: |
+          arduino-cli compile \
+            --fqbn "${{ matrix.fqbn }}" \
+            ${{ matrix.build_props }} \
+            --output-dir "build/${{ matrix.board }}" \
+            "$SKETCH_DIR"
+
+      - name: Check chip id, OTA slot size and merged image layout
+        env:
+          OUT_DIR: build/${{ matrix.board }}
+          CHIP_ID: ${{ matrix.chip_id }}
+        run: |
+          python3 - <<'PY'
+          import os, struct, sys
+          out = os.environ["OUT_DIR"]
+          name = os.environ["SKETCH_NAME"]
+          want_chip = int(os.environ["CHIP_ID"])
+          app = open(f"{out}/{name}.ino.bin", "rb").read()
+          parts = open(f"{out}/{name}.ino.partitions.bin", "rb").read()
+          boot = open(f"{out}/{name}.ino.bootloader.bin", "rb").read()
+          merged = open(f"{out}/{name}.ino.merged.bin", "rb").read()
+          def chip(img, what):
+              if img[0] != 0xE9:
+                  sys.exit(f"ERROR: {what} has no ESP image magic")
+              cid = struct.unpack_from("<H", img, 12)[0]
+              if cid != want_chip:
+                  sys.exit(f"ERROR: {what} chip_id {cid} != expected {want_chip}")
+          chip(app, "app image")
+          chip(merged, "merged image at 0x0 (bootloader)")
+          if merged[:len(boot)] != boot:
+              sys.exit("ERROR: bootloader is not at 0x0 in the merged image")
+          if merged[0x8000:0x8000 + len(parts)] != parts:
+              sys.exit("ERROR: partition table is not at 0x8000 in the merged image")
+          if merged[0x10000:0x10000 + len(app)] != app:
+              sys.exit("ERROR: app image is not at 0x10000 in the merged image")
+          slots = []
+          for off in range(0, len(parts), 32):
+              e = parts[off:off + 32]
+              if e[:2] != b"\xaa\x50":
+                  continue
+              ptype, subtype, start, size = struct.unpack_from("<BBII", e, 2)
+              if ptype == 0 and 0x10 <= subtype <= 0x1F:
+                  slots.append((start, size))
+          if len(slots) < 2 or any(size != 1966080 for _, size in slots):
+              sys.exit(f"ERROR: expected two OTA slots of 1966080 bytes (min_spiffs), got {slots}")
+          if len(app) > 1966080:
+              sys.exit(f"ERROR: app image {len(app)} bytes does not fit the OTA slot")
+          print(f"OK chip_id={want_chip} app={len(app)} bytes ota_slots={[hex(s) for s, _ in slots]}")
+          PY
+
+      - name: Upload compiled firmware artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.board }}-firmware-bin
+          if-no-files-found: error
+          path: |
+            build/${{ matrix.board }}/${{ env.SKETCH_NAME }}.ino.bin
+            build/${{ matrix.board }}/${{ env.SKETCH_NAME }}.ino.merged.bin
+
+  publish:
+    needs: build
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+    environment: ota-signing
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Download ESP32-C3 firmware
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: esp32c3-firmware-bin
+          path: build/esp32c3
+
+      - name: Download XIAO ESP32-C6 firmware
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: esp32c6xiao-firmware-bin
+          path: build/esp32c6xiao
+
+      - name: Publish beta Pull-OTA firmware binaries and version.txt to main
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          FW_VER=$(grep -oP 'FW_VERSION\s*=\s*"\K[^"]+' "$SKETCH_DIR/$SKETCH_NAME.ino")
+          if [ -z "$FW_VER" ]; then
+            echo "ERROR: Could not extract FW_VERSION from .ino"
+            exit 1
+          fi
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            echo "ERROR: secret OTA_SIGNING_KEY is not set; refusing to publish an unsigned OTA image"
+            exit 1
+          fi
+          OTA_KEY_FILE="$RUNNER_TEMP/ota_signing.pem"
+          trap 'rm -f "$OTA_KEY_FILE"' EXIT
+          (umask 077; printf '%s\n' "$OTA_SIGNING_KEY" > "$OTA_KEY_FILE")
+          chmod 600 "$OTA_KEY_FILE"
+          FILES=""
+          for BOARD in esp32c3 esp32c6xiao; do
+            DST="$BOARD/beta"
+            mkdir -p "$DST"
+            cp "build/$BOARD/$SKETCH_NAME.ino.bin" "$DST/firmware.bin"
+            { printf '%s\n' "$FW_VER"; cat "$DST/firmware.bin"; } | openssl dgst -sha256 -sign "$OTA_KEY_FILE" -out "$DST/firmware.bin.sig"
+            { printf '%s\n' "$FW_VER"; cat "$DST/firmware.bin"; } | openssl dgst -sha256 -verify ota_public.pem -signature "$DST/firmware.bin.sig"
+            cp "build/$BOARD/$SKETCH_NAME.ino.merged.bin" "$DST/firmware.merged.bin"
+            printf '%s\n' "$FW_VER" > "$DST/version.txt"
+            FILES="$FILES $DST/firmware.bin $DST/firmware.bin.sig $DST/firmware.merged.bin $DST/version.txt"
+          done
+          rm -f "$OTA_KEY_FILE"
+          if git diff --quiet -- $FILES && [ -z "$(git ls-files --others --exclude-standard -- $FILES)" ]; then
+            echo "OTA files already up to date (v${FW_VER}), skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- $FILES
+          git commit -m "chore(ota): auto-publish beta esp32c3 and esp32c6xiao v${FW_VER} firmware binaries [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
