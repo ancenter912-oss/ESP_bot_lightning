@@ -1,0 +1,217 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" role="img" aria-label="Схема подключения: ESP32-C3 Super Mini, PZEM-004T v3, модуль оптопары 220 В" data-board="esp32c3">
+<style>
+.bg{fill:#ffffff}
+text{font-family:"Segoe UI",-apple-system,Roboto,sans-serif;font-size:15px;fill:#1a2233}
+.t{font-size:20px;font-weight:700}
+.b{font-weight:700}
+.s{font-size:12.5px;fill:#5b667a}
+.dz{fill:#c62828;font-weight:700}
+.hvzone{fill:#c62828;fill-opacity:0.06}
+.sep{stroke:#c62828;stroke-width:2;stroke-dasharray:8 6;fill:none}
+.box{fill:#f7f8fa;stroke:#1a2233;stroke-width:1.5}
+.inbox{fill:#ffffff;stroke:#5b667a;stroke-width:1.2}
+.opt{fill:#f7f8fa;stroke:#5b667a;stroke-width:1.5;stroke-dasharray:6 5}
+.res{fill:#ffffff;stroke:#1a2233;stroke-width:1.5}
+.w{fill:none;stroke-width:3.5;stroke-linecap:round;stroke-linejoin:round}
+.dash{stroke-dasharray:8 6}
+.gs{fill:none;stroke:#37474f;stroke-width:2.5;stroke-linecap:round}
+.ln{fill:none;stroke:#1a2233;stroke-width:2;stroke-linecap:round}
+.term{fill:#1a2233}
+.ring{fill:none;stroke:#757575;stroke-width:7}
+.hvL{stroke:#8d4b1f}.hvN{stroke:#1e63c6}
+.c3v3{stroke:#d32f2f}.c5v{stroke:#8e24aa}.cgnd{stroke:#37474f}.copto{stroke:#2e7d32}.crx{stroke:#ef6c00}.ctx{stroke:#00838f}.cbtn{stroke:#b58900}.cct{stroke:#757575}
+.f3v3{fill:#d32f2f}.f5v{fill:#8e24aa}.fgnd{fill:#37474f}.fopto{fill:#2e7d32}.frx{fill:#ef6c00}.ftx{fill:#00838f}.fbtn{fill:#b58900}.fhvL{fill:#8d4b1f}.fhvN{fill:#1e63c6}
+@media (prefers-color-scheme: dark){
+.bg{fill:#0f141c}
+text{fill:#e6ebf3}
+.s{fill:#9aa6b8}
+.dz{fill:#ff6b6b}
+.hvzone{fill:#ff6b6b;fill-opacity:0.08}
+.sep{stroke:#ff6b6b}
+.box{fill:#171e29;stroke:#e6ebf3}
+.inbox{fill:#0f141c;stroke:#9aa6b8}
+.opt{fill:#171e29;stroke:#9aa6b8}
+.res{fill:#0f141c;stroke:#e6ebf3}
+.gs{stroke:#b0bec5}
+.ln{stroke:#e6ebf3}
+.term{fill:#e6ebf3}
+.ring{stroke:#9e9e9e}
+.hvL{stroke:#d08a55}.hvN{stroke:#6ea8ff}
+.c3v3{stroke:#ff6b6b}.c5v{stroke:#d58cf0}.cgnd{stroke:#b0bec5}.copto{stroke:#6ddc74}.crx{stroke:#ffab45}.ctx{stroke:#4dd0e1}.cbtn{stroke:#ffd54f}.cct{stroke:#9e9e9e}
+.f3v3{fill:#ff6b6b}.f5v{fill:#d58cf0}.fgnd{fill:#b0bec5}.fopto{fill:#6ddc74}.frx{fill:#ffab45}.ftx{fill:#4dd0e1}.fbtn{fill:#ffd54f}.fhvL{fill:#d08a55}.fhvN{fill:#6ea8ff}
+}
+</style>
+<rect class="bg" x="0" y="0" width="1200" height="820"/>
+<text class="t" x="20" y="34">ESP32-C3 Super Mini · PZEM-004T v3 · модуль оптопары 220 В</text>
+<text class="s" x="20" y="56">Прошивка 3.0.x, пины из board_pins.h. Провода соединяются только в точках; дуга — пересечение без контакта.</text>
+
+<rect class="hvzone" x="0" y="70" width="300" height="745"/>
+<line class="sep" x1="300" y1="70" x2="300" y2="812"/>
+<text class="dz" x="20" y="92">СТОРОНА 220 В — ОПАСНО</text>
+<text class="b" x="320" y="92">НИЗКОВОЛЬТНАЯ СТОРОНА 3,3–5 В</text>
+
+<rect class="box" x="20" y="240" width="80" height="120" rx="8"/>
+<text class="b" x="55" y="296" text-anchor="middle">Сеть</text>
+<text x="55" y="316" text-anchor="middle">220 В</text>
+<text class="s" x="94" y="266" text-anchor="end">L</text>
+<text class="s" x="94" y="342" text-anchor="end">N</text>
+
+<path class="w hvL" d="M100 262 H118"/>
+<rect class="res" x="118" y="254" width="34" height="16" rx="3"/>
+<text class="s" x="154" y="247" text-anchor="end">FU 0,5 А</text>
+<path class="w hvL" d="M152 262 H160"/>
+<path class="w hvL" d="M230 170 H160 V430 H230"/>
+<circle class="fhvL" cx="160" cy="262" r="5.5"/>
+<path class="w hvN" d="M100 338 H152 A8 8 0 0 1 168 338 H200"/>
+<path class="w hvN" d="M230 215 H200 V390 H230"/>
+<circle class="fhvN" cx="200" cy="338" r="5.5"/>
+
+<path class="w hvN" d="M35 360 V680"/>
+<path class="w hvL" d="M85 360 V680"/>
+<text class="s" x="42" y="420">N</text>
+<text class="s" x="92" y="420">L</text>
+<circle class="ring" cx="85" cy="600" r="20"/>
+<path class="w cct" d="M104 594 H180 V480 H230" data-signal="CT+"/>
+<path class="w cct" d="M104 606 H200 V520 H230" data-signal="CT-"/>
+<text class="s" x="112" y="632">клипса CT на проводе L дома</text>
+<text class="s" x="112" y="648">стрелка CT — к нагрузке</text>
+<rect class="box" x="20" y="680" width="150" height="70" rx="8"/>
+<text class="b" x="95" y="708" text-anchor="middle">Нагрузка дома</text>
+<text class="s" x="95" y="728" text-anchor="middle">щиток, розетки</text>
+
+<rect class="box" x="230" y="100" width="190" height="150" rx="8"/>
+<text class="b" x="325" y="124" text-anchor="middle">Модуль оптопары</text>
+<text class="s" x="325" y="142" text-anchor="middle">PC817 / LTV-814, вход 220 В</text>
+<text x="240" y="175">L</text>
+<text x="240" y="220">N</text>
+<text x="410" y="175" text-anchor="end">VCC</text>
+<text x="410" y="205" text-anchor="end">OUT</text>
+<text x="410" y="235" text-anchor="end">GND</text>
+<circle class="term" cx="230" cy="170" r="3.5"/>
+<circle class="term" cx="230" cy="215" r="3.5"/>
+<circle class="term" cx="420" cy="170" r="3.5" data-pt="opto:VCC"/>
+<circle class="term" cx="420" cy="200" r="3.5" data-pt="opto:OUT"/>
+<circle class="term" cx="420" cy="230" r="3.5" data-pt="opto:GND"/>
+
+<rect class="box" x="230" y="270" width="190" height="290" rx="8"/>
+<text class="b" x="325" y="292" text-anchor="middle">PZEM-004T v3</text>
+<text class="s" x="320" y="309" text-anchor="middle">V · A · W · kWh · Hz · pf</text>
+<text x="240" y="395">N</text>
+<text x="240" y="435">L</text>
+<text x="240" y="485">CT+</text>
+<text x="240" y="525">CT−</text>
+<text x="410" y="335" text-anchor="end">GND</text>
+<text x="410" y="365" text-anchor="end">5V</text>
+<text x="410" y="405" text-anchor="end">RX</text>
+<text x="410" y="455" text-anchor="end">TX</text>
+<text class="s" x="325" y="550" text-anchor="middle">5V — только оптопары TTL</text>
+<circle class="term" cx="230" cy="390" r="3.5"/>
+<circle class="term" cx="230" cy="430" r="3.5"/>
+<circle class="term" cx="230" cy="480" r="3.5"/>
+<circle class="term" cx="230" cy="520" r="3.5"/>
+<circle class="term" cx="420" cy="330" r="3.5" data-pt="pzem:GND"/>
+<circle class="term" cx="420" cy="360" r="3.5" data-pt="pzem:5V"/>
+<circle class="term" cx="420" cy="400" r="3.5" data-pt="pzem:RX"/>
+<circle class="term" cx="420" cy="450" r="3.5" data-pt="pzem:TX"/>
+
+<path class="w c3v3" d="M420 170 H660" data-signal="3V3" data-from="opto:VCC" data-to="pad:3V3"/>
+<path class="w copto" d="M420 200 H660" data-signal="PIN_OPTO" data-from="opto:OUT" data-to="pad:PIN_OPTO"/>
+<path class="w cgnd" d="M420 230 H560 V330 H420" data-signal="GND" data-from="opto:GND" data-to="pzem:GND"/>
+<path class="w cgnd" d="M560 260 H660" data-signal="GND" data-from="gnd-bus" data-to="pad:GND"/>
+<circle class="fgnd" cx="560" cy="260" r="5.5"/>
+<path class="w c5v" d="M420 360 H660" data-signal="5V" data-from="pzem:5V" data-to="pad:5V"/>
+<path class="w ctx" d="M660 400 H420" data-signal="PIN_PZEM_TX" data-from="pad:PIN_PZEM_TX" data-to="pzem:RX"/>
+<path class="w crx" d="M420 450 H440" data-signal="PZEM_TX_5V" data-from="pzem:TX" data-to="R1"/>
+<rect class="res" x="440" y="442" width="60" height="16" rx="2"/>
+<text x="470" y="434" text-anchor="middle">R1 1 кОм</text>
+<path class="w crx" d="M500 450 H530"/>
+<path class="w crx" d="M530 450 H660" data-signal="PIN_PZEM_RX" data-from="divider" data-to="pad:PIN_PZEM_RX"/>
+<circle class="frx" cx="530" cy="450" r="5.5"/>
+<path class="w crx" d="M530 450 V470"/>
+<rect class="res" x="522" y="470" width="16" height="40" rx="2"/>
+<path class="w cgnd" d="M530 510 V524"/>
+<path class="gs" d="M516 524 H544 M521 530 H539 M526 536 H534"/>
+<text x="546" y="494">R2 2 кОм</text>
+<text class="s" x="546" y="510">сверить на стенде</text>
+<text class="s" x="440" y="476" text-anchor="middle">5 В</text>
+<text class="s" x="600" y="444" text-anchor="middle">≈3,3 В</text>
+
+<path class="w cbtn dash" d="M660 590 H640" data-signal="PIN_RESET_CFG" data-from="pad:PIN_RESET_CFG" data-to="button"/>
+<circle class="fbtn" cx="640" cy="590" r="4"/>
+<circle class="fbtn" cx="600" cy="590" r="4"/>
+<path class="ln" d="M596 577 H644 M620 577 V567"/>
+<path class="w cgnd dash" d="M600 590 H580 V606"/>
+<path class="gs" d="M566 606 H594 M571 612 H589 M576 618 H584"/>
+<text class="s" x="610" y="640" text-anchor="middle">кнопка SETUP</text>
+<text class="s" x="610" y="656" text-anchor="middle">по желанию</text>
+
+<rect class="box" x="660" y="110" width="200" height="570" rx="12"/>
+<text class="b" x="760" y="136" text-anchor="middle">ESP32-C3</text>
+<text x="760" y="154" text-anchor="middle">Super Mini</text>
+<circle class="f3v3" cx="660" cy="170" r="6.5" data-pin="3V3"/>
+<text class="b" x="674" y="175" data-pin="3V3">3V3</text>
+<text class="s" x="850" y="175" text-anchor="end">на плате: 3.3</text>
+<circle class="fopto" cx="660" cy="200" r="6.5" data-pin="PIN_OPTO" data-gpio="10"/>
+<text class="b" x="674" y="205" data-pin="PIN_OPTO" data-gpio="10">GPIO10</text>
+<text class="s" x="850" y="205" text-anchor="end">на плате: 10</text>
+<circle class="fgnd" cx="660" cy="260" r="6.5" data-pin="GND"/>
+<text class="b" x="674" y="265" data-pin="GND">GND</text>
+<text class="s" x="850" y="265" text-anchor="end">на плате: G</text>
+<circle class="f5v" cx="660" cy="360" r="6.5" data-pin="5V"/>
+<text class="b" x="674" y="365" data-pin="5V">5V</text>
+<text class="s" x="850" y="365" text-anchor="end">выход 5 В от USB</text>
+<circle class="ftx" cx="660" cy="400" r="6.5" data-pin="PIN_PZEM_TX" data-gpio="21"/>
+<text class="b" x="674" y="405" data-pin="PIN_PZEM_TX" data-gpio="21">GPIO21 · TX</text>
+<text class="s" x="850" y="405" text-anchor="end">на плате: 21/TX</text>
+<circle class="frx" cx="660" cy="450" r="6.5" data-pin="PIN_PZEM_RX" data-gpio="20"/>
+<text class="b" x="674" y="455" data-pin="PIN_PZEM_RX" data-gpio="20">GPIO20 · RX</text>
+<text class="s" x="850" y="455" text-anchor="end">на плате: 20/RX</text>
+<circle class="fbtn" cx="660" cy="590" r="6.5" data-pin="PIN_RESET_CFG" data-gpio="7"/>
+<text class="b" x="674" y="595" data-pin="PIN_RESET_CFG" data-gpio="7">GPIO7</text>
+<text class="s" x="850" y="595" text-anchor="end">на плате: 7</text>
+<rect class="inbox" x="676" y="488" width="176" height="40" rx="6"/>
+<text class="s" x="770" y="504" text-anchor="middle" data-onboard="PIN_LED" data-gpio="8">LED на плате · GPIO8</text>
+<text class="s" x="770" y="520" text-anchor="middle">горит = свет есть</text>
+<rect class="inbox" x="676" y="536" width="176" height="40" rx="6"/>
+<text class="s" x="770" y="552" text-anchor="middle" data-onboard="PIN_BOOT_BTN" data-gpio="9">кнопка BOOT · GPIO9</text>
+<text class="s" x="770" y="568" text-anchor="middle">5 с настройка · 15 с сброс</text>
+<text class="s" x="760" y="650" text-anchor="middle">GPIO2, 8, 9 не подключать</text>
+<rect class="box" x="735" y="680" width="50" height="14" rx="3"/>
+<text class="s" x="792" y="692">USB-C</text>
+
+<text class="s" x="400" y="717" text-anchor="middle">вилка в розетку</text>
+<rect class="box" x="320" y="725" width="160" height="60" rx="8"/>
+<text class="b" x="400" y="750" text-anchor="middle">USB-зарядка</text>
+<text class="s" x="400" y="770" text-anchor="middle">5 В, от 1 А</text>
+<path class="w c5v" d="M480 755 H530"/>
+<rect class="opt" x="530" y="725" width="180" height="60" rx="8"/>
+<text class="b" x="620" y="750" text-anchor="middle">мини-UPS 5 В</text>
+<text class="s" x="620" y="770" text-anchor="middle">или павербанк, по желанию</text>
+<path class="w c5v" d="M710 755 H760 V694"/>
+<text class="s" x="320" y="806">Без UPS зарядка идёт в USB-C напрямую. Пад 5V как вход питания вместе с USB не использовать.</text>
+
+<text class="b" x="1040" y="130" text-anchor="middle">Пады на плате</text>
+<text class="s" x="1040" y="148" text-anchor="middle">ищите по надписи, не по месту</text>
+<circle class="f3v3" cx="912" cy="182" r="7"/>
+<text class="b" x="928" y="187">3.3</text><text x="990" y="187">VCC оптопары</text>
+<circle class="fopto" cx="912" cy="216" r="7"/>
+<text class="b" x="928" y="221">10</text><text x="990" y="221">OUT оптопары</text>
+<circle class="fgnd" cx="912" cy="250" r="7"/>
+<text class="b" x="928" y="255">G</text><text x="990" y="255">общий GND</text>
+<circle class="f5v" cx="912" cy="284" r="7"/>
+<text class="b" x="928" y="289">5V</text><text x="990" y="289">5V PZEM</text>
+<circle class="ftx" cx="912" cy="318" r="7"/>
+<text class="b" x="928" y="323">21/TX</text><text x="990" y="323">RX PZEM</text>
+<circle class="frx" cx="912" cy="352" r="7"/>
+<text class="b" x="928" y="357">20/RX</text><text x="990" y="357">делитель ← TX PZEM</text>
+<circle class="fbtn" cx="912" cy="386" r="7"/>
+<text class="b" x="928" y="391">7</text><text x="990" y="391">кнопка SETUP</text>
+<text class="b" x="905" y="440">Не трогать</text>
+<text class="s" x="905" y="462">2, 8, 9 — strapping (8 = LED, 9 = BOOT)</text>
+<text class="s" x="905" y="480">12–17 — флеш, 18/19 — USB</text>
+<text class="b" x="905" y="526">Проверить на стенде</text>
+<text class="s" x="905" y="548">порядок падов на гребёнке</text>
+<text class="s" x="905" y="566">5V с USB: мультиметр ≈ 4,7–5,1 В</text>
+<text class="s" x="905" y="584">R1/R2: на пине 20 не выше 3,3 В</text>
+<text class="s" x="905" y="602">полярность LED</text>
+</svg>

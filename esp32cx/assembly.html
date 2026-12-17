@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сборка датчика света: ESP32-C3 Super Mini / XIAO ESP32-C6 + PZEM-004T v3</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --card: #ffffff; --text: #1a2233; --muted: #5b667a; --line: #d9dee7;
+    --accent: #0b6bcb; --danger: #c62828; --danger-bg: #fdecec; --warn-bg: #fff6e0; --warn: #8a6100; --code: #eef1f6;
+    --w-3v3: #d32f2f; --w-5v: #8e24aa; --w-gnd: #37474f; --w-opto: #2e7d32; --w-rx: #ef6c00; --w-tx: #00838f; --w-btn: #b58900;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f141c; --card: #171e29; --text: #e6ebf3; --muted: #9aa6b8; --line: #2a3444;
+      --accent: #6cb6ff; --danger: #ff6b6b; --danger-bg: #3a1c1f; --warn-bg: #33290f; --warn: #ffd54f; --code: #222b39;
+      --w-3v3: #ff6b6b; --w-5v: #d58cf0; --w-gnd: #b0bec5; --w-opto: #6ddc74; --w-rx: #ffab45; --w-tx: #4dd0e1; --w-btn: #ffd54f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 21px; margin: 36px 0 12px; }
+  h3 { font-size: 17px; margin: 18px 0 8px; }
+  a { color: var(--accent); }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+  .danger { background: var(--danger-bg); border-color: var(--danger); }
+  .danger b { color: var(--danger); }
+  .warn { background: var(--warn-bg); border-color: var(--warn); }
+  .scroll { overflow-x: auto; }
+  .scheme img { display: block; width: 100%; min-width: 1000px; height: auto; border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  code, pre { background: var(--code); border-radius: 6px; font-family: Consolas, monospace; }
+  code { padding: 1px 5px; }
+  pre { padding: 12px; overflow-x: auto; }
+  li { margin: 6px 0; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+  .nv { color: var(--warn); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Датчик света с PZEM-004T v3 на ESP32-C3 Super Mini или XIAO ESP32-C6</h1>
+  <p class="sub">Прошивка 3.0.x, одна для двух плат · модуль оптопары 220 В решает «свет есть / нет» · PZEM-004T v3 с клипсой CT измеряет напряжение, ток, мощность, энергию, частоту и коэффициент мощности</p>
+
+  <div class="card danger">
+    <b>Опасно: 220 В.</b> Всё слева от красной пунктирной линии на схеме находится под сетевым напряжением и может убить.
+    Паяйте и подключайте только при снятом напряжении (автомат выключен, вилка вынута). Берите готовые модули с гальванической развязкой:
+    голую микросхему PC817 в сеть не включайте. Сетевые провода идут через предохранитель, готовое устройство закрывается в изолирующий корпус.
+    Клипса CT надевается на провод L дома только при выключенном вводном автомате. Если нет опыта работы с сетью, сетевую часть делает электрик.
+  </div>
+
+  <h2>1. Схемы</h2>
+  <h3>ESP32-C3 Super Mini</h3>
+  <div class="card scroll scheme">
+    <a href="wiring_c3_supermini.svg"><img src="wiring_c3_supermini.svg" alt="Схема подключения ESP32-C3 Super Mini, PZEM-004T v3 и модуля оптопары"></a>
+  </div>
+  <h3>Seeed XIAO ESP32-C6</h3>
+  <div class="card scroll scheme">
+    <a href="wiring_xiao_c6.svg"><img src="wiring_xiao_c6.svg" alt="Схема подключения XIAO ESP32-C6, PZEM-004T v3 и модуля оптопары"></a>
+  </div>
+  <p class="sub">Нажмите на схему, чтобы открыть её отдельно в полном размере. Провода соединяются только в точках; дуга — пересечение без контакта.</p>
+
+  <h2>2. Что купить</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>Деталь</th><th>Кол-во</th><th>Примечание</th></tr>
+      <tr><td>Tenstar ROBOT ESP32-C3 Super Mini <b>или</b> Seeed XIAO ESP32-C6</td><td>1</td><td>USB-C на плате, драйвер не нужен (встроенный USB)</td></tr>
+      <tr><td>PZEM-004T v3.0, вариант 100 А с разъёмной клипсой CT</td><td>1</td><td>TTL-выход с 4 пинами: <code>5V</code>, <code>RX</code>, <code>TX</code>, <code>GND</code></td></tr>
+      <tr><td>Модуль оптопары на 220 В (PC817 / LTV-814)</td><td>1</td><td>клеммы L/N и выход <code>VCC</code>, <code>OUT</code>, <code>GND</code>; выход должен работать от 3,3 В</td></tr>
+      <tr><td>Резисторы 1 кОм и 2 кОм (0,25 Вт, 1%)</td><td>по 1</td><td>делитель: 5 В от PZEM TX → 3,3 В на вход платы</td></tr>
+      <tr><td>Тактовая кнопка</td><td>1</td><td>по желанию: настройка и сброс; без неё работает кнопка BOOT на плате</td></tr>
+      <tr><td>USB-зарядка 5 В от 1 А и кабель USB-C</td><td>1</td><td>основное питание платы</td></tr>
+      <tr><td>Мини-UPS 5 В или павербанк с проходной зарядкой</td><td>1</td><td>по желанию, см. раздел 10</td></tr>
+      <tr><td>Предохранитель 0,5 А с держателем, клеммы WAGO, изолирующий корпус</td><td></td><td>для сетевой стороны</td></tr>
+      <tr><td>Провода, термоусадка, мультиметр</td><td></td><td></td></tr>
+    </table>
+  </div>
+
+  <h2>3. Соединения</h2>
+  <div class="card scroll">
+    <table>
+      <tr><th>Провод</th><th>Откуда</th><th>C3 Super Mini</th><th>XIAO ESP32-C6</th></tr>
+      <tr><td><span class="dot" style="background:var(--w-3v3)"></span>красный</td><td>Оптопара <code>VCC</code></td>
+        <td data-board="esp32c3" data-pin="3V3"><code>3V3</code> (надпись <code>3.3</code>)</td>
+        <td data-board="esp32c6xiao" data-pin="3V3"><code>3V3</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-opto)"></span>зелёный</td><td>Оптопара <code>OUT</code></td>
+        <td data-board="esp32c3" data-pin="PIN_OPTO" data-gpio="10"><code>GPIO10</code></td>
+        <td data-board="esp32c6xiao" data-pin="PIN_OPTO" data-gpio="23"><code>D5</code> = <code>GPIO23</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-gnd)"></span>чёрный</td><td>Оптопара <code>GND</code> и PZEM <code>GND</code></td>
+        <td data-board="esp32c3" data-pin="GND"><code>GND</code> (надпись <code>G</code>)</td>
+        <td data-board="esp32c6xiao" data-pin="GND"><code>GND</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-5v)"></span>фиолетовый</td><td>PZEM <code>5V</code></td>
+        <td data-board="esp32c3" data-pin="5V"><code>5V</code></td>
+        <td data-board="esp32c6xiao" data-pin="5V"><code>5V</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-tx)"></span>бирюзовый</td><td>PZEM <code>RX</code> ← TX платы, напрямую</td>
+        <td data-board="esp32c3" data-pin="PIN_PZEM_TX" data-gpio="21"><code>GPIO21</code> (TX)</td>
+        <td data-board="esp32c6xiao" data-pin="PIN_PZEM_TX" data-gpio="16"><code>D6</code> = <code>GPIO16</code> (TX)</td></tr>
+      <tr><td><span class="dot" style="background:var(--w-rx)"></span>оранжевый</td><td>PZEM <code>TX</code> → R1 1 кОм → RX платы</td>
+        <td data-board="esp32c3" data-pin="PIN_PZEM_RX" data-gpio="20"><code>GPIO20</code> (RX)</td>
+        <td data-board="esp32c6xiao" data-pin="PIN_PZEM_RX" data-gpio="17"><code>D7</code> = <code>GPIO17</code> (RX)</td></tr>
+      <tr><td><span class="dot" style="background:var(--w-gnd)"></span>R2 2 кОм</td><td>RX платы (после R1)</td><td colspan="2">на <code>GND</code></td></tr>
+      <tr><td><span class="dot" style="background:var(--w-btn)"></span>жёлтый</td><td>Кнопка SETUP, второй вывод на <code>GND</code></td>
+        <td data-board="esp32c3" data-pin="PIN_RESET_CFG" data-gpio="7"><code>GPIO7</code></td>
+        <td data-board="esp32c6xiao" data-pin="PIN_RESET_CFG" data-gpio="22"><code>D4</code> = <code>GPIO22</code></td></tr>
+    </table>
+    <p>Сетевая сторона: L через предохранитель и N идут на клеммы L/N оптопары и PZEM параллельно. Клипса CT надевается на провод L, который идёт к нагрузке дома.</p>
+    <p>На C3 не подключайте ничего к <code>GPIO2</code>, <code>GPIO8</code> (LED) и <code>GPIO9</code> (BOOT): это strapping-пины, от них зависит загрузка. У XIAO таких пинов на гребёнке нет.</p>
+  </div>
+
+  <h2>4. Порядок пайки</h2>
+  <div class="card">
+    <ol>
+      <li>Прошейте голую плату (раздел 6), пока к ней ничего не припаяно. Так проще найти ошибку, если плата не отвечает.</li>
+      <li>Пады на C3 ищите по надписям на плате, а не по положению на картинке: расположение гребёнки у разных партий Super Mini не сверено. У XIAO порядок показан на схеме справа (вид со стороны деталей, USB вверх), но надписи тоже сверьте.</li>
+      <li>Сначала <code>GND</code>: один провод от платы к общей точке, от неё к <code>GND</code> оптопары и <code>GND</code> PZEM.</li>
+      <li>Питание: <code>3V3</code> платы → <code>VCC</code> оптопары. <b>Не 5V:</b> выход оптопары идёт прямо на вход платы, а вход выдерживает только 3,3 В. <code>5V</code> платы → <code>5V</code> PZEM.</li>
+      <li>Делитель: R1 1 кОм последовательно в провод от <code>TX</code> PZEM к RX платы, R2 2 кОм от RX платы на <code>GND</code>. Удобно спаять оба резистора на кусочке макетки или прямо на проводах под термоусадку, ближе к плате.</li>
+      <li>TX платы → <code>RX</code> PZEM напрямую, без резисторов.</li>
+      <li><code>OUT</code> оптопары → вход оптопары платы (C3 <code>GPIO10</code>, XIAO <code>D5</code>).</li>
+      <li>По желанию: кнопка SETUP между C3 <code>GPIO7</code> / XIAO <code>D4</code> и <code>GND</code>.</li>
+      <li>Сделайте проверку мультиметром (раздел 5), и только потом подключайте сетевую сторону.</li>
+    </ol>
+  </div>
+
+  <h2>5. Проверка мультиметром без сети</h2>
+  <div class="card">
+    <p>Сетевые провода не подключены. Сначала плата без USB, потом с USB от компьютера.</p>
+    <div class="scroll">
+      <table>
+        <tr><th>Что мерить</th><th>Режим</th><th>Должно быть</th></tr>
+        <tr><td><code>GND</code> платы ↔ <code>GND</code> PZEM ↔ <code>GND</code> оптопары</td><td>прозвонка, без USB</td><td>звенит</td></tr>
+        <tr><td><code>3V3</code> ↔ <code>GND</code>, <code>5V</code> ↔ <code>GND</code></td><td>прозвонка, без USB</td><td>не звенит (нет короткого замыкания)</td></tr>
+        <tr><td>R1 и R2 отдельно, до пайки</td><td>сопротивление</td><td>около 1 кОм и 2 кОм</td></tr>
+        <tr><td><code>5V</code> ↔ <code>GND</code></td><td>напряжение, USB подключён</td><td>около 4,7–5,1 В <span class="nv">[не проверено на стенде]</span></td></tr>
+        <tr><td><code>3V3</code> ↔ <code>GND</code></td><td>напряжение, USB подключён</td><td>3,2–3,4 В</td></tr>
+        <tr><td>Вход оптопары (C3 <code>GPIO10</code>, XIAO <code>D5</code>) ↔ <code>GND</code></td><td>напряжение, USB подключён, сети нет</td><td>около 3,3 В (вход подтянут вверх)</td></tr>
+        <tr><td>RX платы (C3 <code>GPIO20</code>, XIAO <code>D7</code>) ↔ <code>GND</code></td><td>напряжение, USB подключён, PZEM подключён</td><td><b>от ~2,5 до 3,6 В</b>, ожидается около 3,3 В. Больше 3,6 В — отключите и проверьте делитель; ниже ~2,5 В (высокоомная подтяжка TX у PZEM) — <code>pzem_ok</code> останется <code>false</code>, увеличьте номиналы в пропорции 1:2 (например, 10 кОм / 20 кОм) <span class="nv">[уровень TX PZEM не измерен]</span></td></tr>
+      </table>
+    </div>
+  </div>
+
+  <h2>6. Прошивка</h2>
+  <div class="card">
+    <ol>
+      <li>Подключите плату кабелем USB-C к компьютеру. Если порт не появился, зажмите <code>BOOT</code>, вставьте кабель и отпустите <code>BOOT</code>.</li>
+      <li>Программа Windows <code>LightBotESP32Flasher.exe</code> (интерфейс на английском и украинском): выберите в списке платы <code>ESP32-C3 Super Mini</code> или <code>XIAO ESP32-C6</code> и нажмите <code>Flash all USB boards</code> (или <code>Flash selected</code> для выбранного порта). Перед стиранием программа проверяет, что выбранная плата совпадает с подключённым чипом и с прошивкой.</li>
+      <li>То же из командной строки:
+        <pre>LightBotESP32Flasher.exe --cli --board esp32c3 --port COM5
+LightBotESP32Flasher.exe --cli --board esp32c6xiao --port COM6</pre></li>
+      <li>Или из браузера: <a href="https://ancenter912-oss.github.io/ESP_bot_lightning/">веб-прошивальщик</a>, вкладка нужной платы. Прошивка из браузера всегда стирает сохранённые Wi-Fi и ключ платы; чтобы их сохранить, используйте программу Windows с галочкой <code>Keep Wi-Fi and Telegram settings (do not erase flash)</code>. <b>Важно:</b> после OTA-обновления на устройстве режим Keep settings записывает только слот <code>app0</code> и оставляет плату на старой прошивке из активного слота — в этом случае нужна чистая прошивка.</li>
+    </ol>
+    <p class="nv">Пока прошивка 3.0.x не опубликована в стабильный канал (папки <code>esp32c3/</code> и <code>esp32c6xiao/</code> на GitHub), программа Windows сообщает об отсутствии прошивки на GitHub (но берёт локальную копию из соседней папки <code>esp32c3/</code> или <code>esp32c6xiao/</code>), а веб-прошивальщик получает ошибку 404 на манифест.</p>
+  </div>
+
+  <h2>7. Настройка Wi-Fi и портала</h2>
+  <div class="card">
+    <ol>
+      <li>После чистой прошивки плата сразу поднимает открытую Wi-Fi сеть <code>Light-Sensor-Setup</code> и ждёт настройки до 10 минут (в это время основной цикл, светодиод и команда <code>STATUS</code> ещё не работают). Подключитесь к сети и заполните форму.</li>
+      <li>После первичной настройки удержание кнопки <code>BOOT</code> или SETUP 5 с (до отпускания) снова открывает портал <code>Light-Sensor-Setup</code>, но уже со случайным паролем платы — пароль выводится в монитор порта (115200 бод) при запуске портала. Удержание 15 с делает полный сброс.</li>
+      <li>На C3 мощность передатчика Wi-Fi в прошивке снижена до 8,5 дБм: у Super Mini на полной мощности бывают обрывы связи <span class="nv">[не проверено на стенде]</span>. Ставьте плату ближе к роутеру.</li>
+      <li>XIAO работает на керамической антенне на плате. Внешняя антенна U.FL включается только в <code>board_pins.h</code> (<code>WIFI_EXTERNAL_ANTENNA</code>).</li>
+    </ol>
+  </div>
+
+  <h2>8. Первая проверка без 220 В</h2>
+  <div class="card">
+    <p>Проводите после настройки Wi-Fi (раздел 7). Если Wi-Fi не настраивать, после включения подождите 10 минут, пока закроется стартовый портал <code>Light-Sensor-Setup</code> — иначе <code>STATUS</code> и светодиод не отвечают.</p>
+    <ol>
+      <li>Плата на USB от компьютера, сетевая сторона не подключена. Откройте монитор порта на 115200 и введите <code>STATUS</code>.</li>
+      <li>Замкните вход оптопары на <code>GND</code> (C3 <code>GPIO10</code>, XIAO <code>D5</code>): через 3 с светодиод на плате загорится, в <code>STATUS</code> строка <code>mains_220v</code> покажет <code>ON</code>.</li>
+      <li>Разомкните: через 10 с светодиод погаснет, <code>mains_220v</code> перейдёт в <code>OFF</code>. Задержка выключения нарочно длиннее, чтобы короткие провалы сети не давали ложное «света нет».</li>
+      <li>Без сети PZEM не отвечает: <code>pzem_ok</code> = <code>false</code>, напряжение 0. Это нормально: измерительная часть PZEM питается от самой сети.</li>
+    </ol>
+    <p class="nv">Полярность светодиода на обеих платах не проверена на железе. Если он горит наоборот, это ошибка настройки <code>LED_ACTIVE_LOW</code> в <code>board_pins.h</code>, а не схемы.</p>
+  </div>
+
+  <h2>9. Подключение к сети</h2>
+  <div class="card">
+    <ol>
+      <li>Отключите USB и выключите вводной автомат.</li>
+      <li>L через предохранитель и N подключите к клеммам L/N модуля оптопары и PZEM, параллельно.</li>
+      <li>Наденьте клипсу CT на провод L, идущий к нагрузке дома. Через клипсу проходит только один провод (L), иначе ток будет 0.</li>
+      <li>Закройте корпус, включите автомат, затем USB-питание платы.</li>
+      <li>В <code>STATUS</code>: <code>pzem_ok</code> = <code>true</code>, строка <code>pzem_last</code> показывает вольты, амперы, ватты, кВт·ч, герцы и коэффициент мощности. Напряжение сверьте с мультиметром.</li>
+    </ol>
+  </div>
+
+  <h2>10. Питание и мини-UPS</h2>
+  <div class="card warn">
+    <p><b>Без UPS плата теряет питание вместе со светом.</b> Она не успевает отправить «света нет»: сервер узнаёт об отключении только по тишине, когда перестают приходить сообщения от платы. Это медленнее, чем сообщение от платы с UPS.</p>
+    <p>С мини-UPS или павербанком с проходной зарядкой плата остаётся на связи: через 10 с без 50 Гц на оптопаре она сама отправляет «света нет», PZEM при этом молчит и показывает 0 В.</p>
+    <ul>
+      <li>UPS включается между USB-зарядкой и кабелем USB-C платы. На схеме он показан пунктиром.</li>
+      <li>Не подавайте питание на пад <code>5V</code> одновременно с USB. У C3 пад <code>5V</code> — вход «не одновременно с USB», у XIAO — вход только через диод.</li>
+      <li>XIAO не питайте от аккумулятора на падах BAT: тогда на пине <code>5V</code> нет напряжения и PZEM не работает.</li>
+      <li>Роутер тоже должен быть на UPS, иначе плате не через что отправить сообщение.</li>
+    </ul>
+  </div>
+
+  <h2>11. Обновление по воздуху (OTA)</h2>
+  <div class="card">
+    <p>Первый раз плату прошивают кабелем, дальше она обновляется сама: проверка через минуту после включения и затем каждые 6 часов. Принимается только прошивка, подписанная ключом проекта и собранная для этой же платы. Если новая версия за 15 минут не связалась с сервером обновлений, плата возвращается на прежнюю.</p>
+    <ol>
+      <li>Поменяйте код в <code>esp32cx/light_sensor_esp32cx_pzem/</code>, увеличьте <code>FW_VERSION</code> и отправьте в <code>main</code>.</li>
+      <li>GitHub Actions «Build ESP32-C3 / XIAO ESP32-C6 PZEM Firmware» собирает обе платы, подписывает и кладёт файлы в <code>esp32c3/beta/</code> и <code>esp32c6xiao/beta/</code>.</li>
+      <li>Проверьте на одной плате в бета-канале: флаг <code>--channel beta</code> в прошивальщике переключает канал OTA на плате командой <code>CHANNEL beta</code> (сам прошивальщик всегда берёт образ из стабильного канала или из локальной папки, поэтому до первого promote тестовую плату прошивают из локальной сборки <code>build/&lt;board&gt;/</code>, после чего она сама подтягивает обновления из <code>&lt;board&gt;/beta/</code>).</li>
+      <li>Запустите «Promote beta firmware to stable» отдельно для платы <code>esp32c3</code> и для <code>esp32c6xiao</code>.</li>
+    </ol>
+  </div>
+
+  <h2>12. Что ещё не проверено</h2>
+  <div class="card">
+    <ul>
+      <li>Прошивка на C3 Super Mini и живое OTA на обеих платах.</li>
+      <li>Выход 5 В на паде <code>5V</code> у C3 Super Mini при питании от USB.</li>
+      <li>Уровень TX у PZEM и номиналы делителя 1 кОм / 2 кОм.</li>
+      <li>Показания PZEM в сравнении с мультиметром.</li>
+      <li>Расположение падов на гребёнке C3 Super Mini и полярность светодиодов.</li>
+      <li>Сервер «Коротыч» пока сохраняет только напряжение: ток, мощность, энергия, частота и коэффициент мощности приходят, но не сохраняются до доработки сервера.</li>
+    </ul>
+  </div>
+</main>
+</body>
+</html>
