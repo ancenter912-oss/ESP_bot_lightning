@@ -34,12 +34,11 @@
 // ============================================================================
 static const char* FW_VERSION = "3.0.0";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
-static const char* SENSOR_SOURCE = "ESP32-Opto";
+static const char* SENSOR_SOURCE = "ESP32-PZEM";
 
 // ============================================================================
 // Polarity (pins per board in board_pins.h)
 // ============================================================================
-static const uint8_t OPTO_ACTIVE_LEVEL = LOW;
 static const uint8_t RESET_ACTIVE_LEVEL = LOW;
 
 static const char* TIME_ZONE = "EET-2EEST,M3.5.0/3,M10.5.0/4";
@@ -60,11 +59,12 @@ static const uint32_t TELEMETRY_UNCLAIMED_RETRY_MS = 60000;
 static const uint32_t TELEMETRY_DENIED_RETRY_MS = 600000UL;
 static const float TELEMETRY_MAX_VOLTS = 400.0f;            // server TelemetrySample.v limit
 
-// PZEM-004T v3 (library PZEM004Tv30 1.2.1). A failed read blocks loop() for the library READ_TIMEOUT
-// (100 ms, fixed in the library .cpp), so a silent meter is polled less often.
+// PZEM-004T v3 (library PZEM004Tv30 1.2.1). Mains presence and voltage/current telemetry both come
+// from PZEM: when 220 V is lost, the meter loses supply and stops answering (100 ms library READ_TIMEOUT).
 static const uint32_t PZEM_POLL_MS = 1000;                 // read interval while the meter answers
-static const uint32_t PZEM_SILENT_POLL_MS = 5000;          // read interval while it is silent (mains off)
-static const uint8_t PZEM_SILENT_FAILS = 3;                // failed reads in a row -> pzem_ok=false, volts=0
+static const uint32_t PZEM_SILENT_POLL_MS = 2000;          // read interval while silent (mains off -> fast recovery)
+static const uint8_t PZEM_SILENT_FAILS = 3;                // failed reads in a row -> pzem_ok=false, confirms silence
+static const float PZEM_MAINS_ON_VOLTS = 80.0f;            // minimum PZEM voltage treated as mains ON
 static const float PZEM_MAX_AMPS = 100.0f;                 // 100 A version range
 static const float PZEM_MAX_WATTS = 23000.0f;              // 230 V x 100 A
 static const float PZEM_MAX_KWH = 999999.0f;               // below 1e7 so JSON never uses exponent form
@@ -75,10 +75,8 @@ static_assert(PZEM_POLL_MS > 250, "PZEM library serves a 200 ms cached frame; fa
 // ============================================================================
 // Timing, Watchdog & Diagnostics Constants
 // ============================================================================
-static const uint32_t SAMPLE_WINDOW_MS = 60;               // 3 periods of 50 Hz
-static const uint16_t OPTO_MIN_ACTIVE_SAMPLES = 3;         // noise rejection threshold
 static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec confirmation for 220V_ON
-static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz before 220V_OFF (filters short opto dropouts)
+static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of PZEM silence / low V before 220V_OFF
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
@@ -349,12 +347,17 @@ uint32_t g_pzemReadSeq = 0;    // increments on every valid reply
 uint32_t g_pzemOkCount = 0;
 uint32_t g_pzemFailCount = 0;
 uint8_t g_pzemFailStreak = 0;  // failed reads since the last valid reply
+bool g_pzemLastReadOk = false; // result of the latest pollPzem() call
 bool g_pzemLoggedOk = false;
 
-// The mains is the PZEM's own supply: no reply usually means no mains. Light state stays opto-only.
+// The mains is the PZEM's own supply: silence or voltage below PZEM_MAINS_ON_VOLTS means mains OFF.
 // Counted in failed reads, not elapsed time, so a long blocking TLS call in loop() is not taken for silence.
 bool pzemOk() {
   return g_pzemLastOkMs != 0 && g_pzemFailStreak < PZEM_SILENT_FAILS;
+}
+
+bool pzemMainsRaw() {
+  return g_pzemLastReadOk && g_pzemLast.v >= PZEM_MAINS_ON_VOLTS;
 }
 
 // Mains voltage from the meter; 0 = no reading (meter silent or not attached).
@@ -1053,67 +1056,6 @@ void flushWifiEvents() {
     WiFi.setSleep(false);
     diagLog("WIFI", "GotIP=%s", WiFi.localIP().toString().c_str());
   }
-}
-
-// ============================================================================
-// 50 Hz Mains Sampling (60 ms window = 3 full AC cycles)
-// A dedicated FreeRTOS task samples the optocoupler every 1 ms and publishes the
-// verdict of each finished window; loop() just reads the latest verdict and never
-// blocks (previously every loop() pass spent 60 ms inside delay(1) polling).
-// ============================================================================
-static const uint8_t OPTO_NO_RESULT = 0xFF;
-static volatile uint8_t g_optoWindowResult = OPTO_NO_RESULT;  // 0 = no mains, 1 = mains present
-static TaskHandle_t g_optoTask = nullptr;
-
-static void optoSamplerTask(void*) {
-  TickType_t lastWake = xTaskGetTickCount();
-  uint32_t windowStartMs = millis();
-  uint32_t activeHits = 0;
-  for (;;) {
-    if (digitalRead(PIN_OPTO) == OPTO_ACTIVE_LEVEL) {
-      activeHits++;
-    }
-    vTaskDelayUntil(&lastWake, 1);  // 1 tick = 1 ms on Arduino-ESP32 (CONFIG_FREERTOS_HZ=1000)
-    if ((uint32_t)(millis() - windowStartMs) >= SAMPLE_WINDOW_MS) {
-      g_optoWindowResult = (activeHits >= OPTO_MIN_ACTIVE_SAMPLES) ? 1 : 0;
-      activeHits = 0;
-      windowStartMs = millis();
-    }
-  }
-}
-
-void startOptoSampler() {
-  if (g_optoTask != nullptr) return;
-  // Priority above loopTask (1) so sampling stays on schedule while loop() does TLS/HTTP work.
-  if (xTaskCreate(optoSamplerTask, "opto", 4096, nullptr, 2, &g_optoTask) != pdPASS) {
-    g_optoTask = nullptr;
-    diagLog("MAINS", "Opto sampler task failed to start; using blocking fallback");
-  }
-}
-
-// Blocking single-window measurement; only used if the sampler task could not be created.
-static bool sampleMains50HzBlocking() {
-  uint32_t startMs = millis();
-  uint32_t activeHits = 0;
-  while ((uint32_t)(millis() - startMs) < SAMPLE_WINDOW_MS) {
-    if (digitalRead(PIN_OPTO) == OPTO_ACTIVE_LEVEL) {
-      activeHits++;
-    }
-    delay(1);
-    yield();
-  }
-  return activeHits >= OPTO_MIN_ACTIVE_SAMPLES;
-}
-
-// Non-blocking: latest finished 60 ms window. Before the first window completes (~60 ms after
-// start) waits for it, so the initial boot reading is always valid.
-bool sampleMains50Hz() {
-  if (g_optoTask == nullptr) return sampleMains50HzBlocking();
-  uint32_t waitStartMs = millis();
-  while (g_optoWindowResult == OPTO_NO_RESULT && (uint32_t)(millis() - waitStartMs) < 500) {
-    delay(5);
-  }
-  return g_optoWindowResult == 1;
 }
 
 // ============================================================================
@@ -2025,11 +1967,11 @@ float pzemField(float x, float scale, float maxValue) {
   return constrain(roundf(x * scale) / scale, 0.0f, maxValue);
 }
 
-void pollPzem() {
+void pollPzem(bool force = false) {
   if (g_pzem == nullptr) return;
   uint32_t now = millis();
   uint32_t wait = pzemOk() ? PZEM_POLL_MS : PZEM_SILENT_POLL_MS;
-  if (g_pzemLastPollMs != 0 && (uint32_t)(now - g_pzemLastPollMs) < wait) return;
+  if (!force && g_pzemLastPollMs != 0 && (uint32_t)(now - g_pzemLastPollMs) < wait) return;
   g_pzemLastPollMs = now ? now : 1;
 
   // voltage() runs the Modbus read; the other getters return the same frame from the library cache.
@@ -2063,9 +2005,11 @@ void pollPzem() {
     g_pzemReadSeq++;
     g_pzemOkCount++;
     g_pzemFailStreak = 0;
+    g_pzemLastReadOk = true;
   } else {
     g_pzemFailCount++;
     if (g_pzemFailStreak < 255) g_pzemFailStreak++;
+    g_pzemLastReadOk = false;
   }
 
   bool okNow = pzemOk();
@@ -2921,8 +2865,6 @@ void setup() {
   Serial.println();
   Serial.printf("\n=== Light Sensor ESP32 v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
 
-  pinMode(PIN_OPTO, INPUT_PULLUP);
-  startOptoSampler();
   if (PIN_RESET_CFG != PIN_NONE) pinMode(PIN_RESET_CFG, INPUT_PULLUP);
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
@@ -2985,13 +2927,17 @@ void setup() {
   runConfigPortal(forcePortalOnBoot, defaultPortalTimeoutSec());
   configTzTime(TIME_ZONE, NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
 
-  // Initial mains measurement
-  g_mainsState = sampleMains50Hz();
+  // Initial mains measurement from PZEM (one retry after 250 ms clears any boot-time UART noise)
+  pollPzem(true);
+  if (!g_pzemLastReadOk) {
+    delay(250);
+    pollPzem(true);
+  }
+  g_mainsState = pzemMainsRaw();
   g_candidateState = g_mainsState;
   g_candidateSinceMs = millis();
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
   setLed(g_mainsState);
-  pollPzem();
 
   diagLog("MAINS", "Initial=%s volts=%.0f", g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
@@ -3018,8 +2964,11 @@ void loop() {
   handleSetupWindowRequest();
   checkSystemHealth();
 
-  // 1. Sample 50 Hz mains and debounce for DEBOUNCE_MS (3 sec)
-  bool rawMains = sampleMains50Hz();
+  // 1. Poll PZEM-004T v3 and debounce mains state (3 sec ON / 10 sec OFF)
+  pollPzem();
+  bool rawMains = pzemMainsRaw();
+  bool offConfirmedByReads = (g_pzemFailStreak >= PZEM_SILENT_FAILS) ||
+                             (g_pzemLastReadOk && g_pzemLast.v < PZEM_MAINS_ON_VOLTS);
   uint32_t now = millis();
 
   if (rawMains != g_candidateState) {
@@ -3029,14 +2978,15 @@ void loop() {
       if (lostMs >= GLITCH_LOG_MIN_MS) {
         g_mainsGlitchCount++;
         g_lastGlitchMs = lostMs;
-        diagLog("MAINS", "Glitch: no 50Hz for %lu ms (ignored, n=%lu)",
+        diagLog("MAINS", "Glitch: no PZEM mains for %lu ms (ignored, n=%lu)",
                 static_cast<unsigned long>(lostMs), static_cast<unsigned long>(g_mainsGlitchCount));
       }
     }
     g_candidateState = rawMains;
     g_candidateSinceMs = now;
   } else if (g_candidateState != g_mainsState &&
-             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : OFF_DEBOUNCE_MS)) {
+             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : OFF_DEBOUNCE_MS) &&
+             (g_candidateState || offConfirmedByReads)) {
     if (g_candidateState && g_mainsOffSinceMs != 0) {
       diagLog("MAINS", "OFF lasted %lu s", static_cast<unsigned long>((uint32_t)(now - g_mainsOffSinceMs) / 1000UL));
     }
@@ -3076,7 +3026,6 @@ void loop() {
   }
 
   maybeUploadLogs();
-  pollPzem();
   sampleTelemetry();
   maybeSendTelemetry();
   checkVoltageAlarm();

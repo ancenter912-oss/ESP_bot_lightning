@@ -8,6 +8,7 @@
 - Нужны схемы распиновки и пайки, а также прошивальщик: Rust `.exe` и веб-версия.
 
 ## Решения (утверждены пользователем 2026-12-17)
+- **Пересмотр 2026-12-17 (только PZEM + питание TTL от 3V3):** оптопара полностью убрана из `esp32cx` (`PIN_OPTO` удалён). Наличие света и телеметрия определяются только по PZEM-004T v3 (`pzem_ok` + `V >= 80 В` 3 с подряд на включение; молчание ≥ 3 чтений или `V < 80 В` 10 с подряд на выключение; `PZEM_SILENT_POLL_MS = 2000`, `SENSOR_SOURCE = "ESP32-PZEM"`). Пин `5V` у PZEM запитывается напрямую от `3V3` платы — делитель `R1/R2` убран (у PZEM внутренний pull-up 1 кОм на TX и светодиод через `R8 = 1 кОм` на RX), линии TX/RX идут напрямую на 3,3 В; при молчании конкретного экземпляра на 3,3 В — мод `R8` (1 кОм параллельно поверх `R8` или замена на 470–510 Ом). Старые прошивки (`esp32/`, `esp8266/`, `esp32c6/`) не трогаем.
 - Датчик напряжения: PZEM-004T v3 вместо ZMPT101B. Скетч на ZMPT101B (`esp32c6/light_sensor_esp32c6_opto/`) не трогаем.
 - Телеметрия: всё, что отдаёт PZEM: напряжение, ток, мощность, энергия, частота, коэффициент мощности.
 - Основа: новая ветка `feature/c3-xiao-pzem` от `feature/esp32c6-sensor` (`75bcde0`), в неё сразу вливается свежий `main`. Один скетч `esp32cx/light_sensor_esp32cx_pzem/`, распиновка в `board_pins.h`.
@@ -286,6 +287,6 @@ Evidence (2026-12-17):
   - сохранение новых полей сервером (отдельная сессия в `korotych-power-bot`).
 
 ## Handoff
-- Current State: I0–I7 `[x]`. Ветка `feature/c3-xiao-pzem` готова к проверке и слиянию в `main`. XIAO ESP32-C6 на `COM5` прошита `v3.0.0` (`fw=3.0.0 id=esp_fffe41`).
-- Modified Files: все итерации I0–I7 закоммичены в `feature/c3-xiao-pzem`; неотслеживаемые `tomzn_tob9_vap/` и `ota_public — копия.pem` не затронуты.
-- Exact Next Step: (1) при готовности слить ветку `feature/c3-xiao-pzem` в `main` (`//` или PR), запустить Actions сборку + promote в `esp32c3/` и `esp32c6xiao/`; (2) отдельная сессия в `../korotych-power-bot` по `esp32cx/SERVER_CONTRACT.md`; (3) стендовые проверки оптопары, PZEM и C3 Super Mini.
+- Current State: I0–I7 `[x]`. Ветка `feature/c3-xiao-pzem` переведена на «только PZEM + 3V3 без делителя» (оптопара и `R1/R2` убраны из кода, схем SVG, `assembly.html`, `docs/index.html`, `SERVER_CONTRACT.md`). Обе платы пересобраны и подписаны (`esp32c3` 1 424 117 Б / 72%, `esp32c6xiao` 1 401 913 Б / 71%, `ota_keys.py verify` OK). Перепрошивка XIAO новым PZEM-only образом ожидает подключения платы по USB (`COM5` сейчас отключён).
+- Modified Files: `esp32cx/light_sensor_esp32cx_pzem/{light_sensor_esp32cx_pzem.ino,board_pins.h}`, `esp32cx/{wiring_c3_supermini.svg,wiring_xiao_c6.svg,assembly.html,SERVER_CONTRACT.md}`, `docs/index.html`, `PLAN.md`.
+- Exact Next Step: (1) при готовности слить ветку `feature/c3-xiao-pzem` в `main` (`//` или PR), запустить Actions сборку + promote в `esp32c3/` и `esp32c6xiao/`; (2) отдельная сессия в `../korotych-power-bot` по `esp32cx/SERVER_CONTRACT.md`; (3) стендовая проверка PZEM-004T v3 от 3,3 В (при необходимости мод `R8`), полярности LED и C3 Super Mini.
