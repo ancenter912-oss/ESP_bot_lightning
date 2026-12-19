@@ -1,6 +1,6 @@
 {
   "name": "Light Sensor ESP8266",
-  "version": "1.0.32",
+  "version": "1.0.41",
   "new_install_prompt_erase": true,
   "builds": [
     {
