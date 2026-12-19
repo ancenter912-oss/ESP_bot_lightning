@@ -20,10 +20,11 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.40";
+static const char* FW_VERSION = "1.0.41";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
+static const char* SENSOR_SOURCE_BARE = "ESP8266-Bare";  // no optocoupler: alive and online means mains is on
 
 // ============================================================================
 // Hardware Pins & Polarity (LoLin NodeMCU v3 / Wemos D1 Mini compatible)
@@ -73,6 +74,9 @@ static const uint32_t OTA_LARGE_RX_MIN_BLOCK = 17408;      // 16384 + 325 BearSS
 static const uint32_t OTA_LARGE_RX_MIN_HEAP = 26624;       // RX block + TX + SSL context + 4 KB Update sector buffer
 static const uint32_t OTA_RTC_SLOT = 64;                   // RTC user memory word; the first 32 belong to the bootloader
 static const uint32_t OTA_RTC_MAGIC = 0x4F544131;          // "restarted to download an update"
+static const uint32_t OTA_RTC_MAGIC_STABLE = 0x4F544153;   // same, for a manual update from the stable channel
+static const uint32_t OTA_RTC_MAGIC_BETA = 0x4F544142;     // same, for a manual update from the beta channel
+static const uint32_t MANUAL_OTA_COOLDOWN_MS = 60000UL;    // 1 min between manual update requests
 static const uint32_t VILLAGE_STALE_RESTART_MS = 600000UL; // 10 min without village OK while WiFi up
 static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without WiFi -> restart
 
@@ -127,6 +131,7 @@ struct UserConfig {
   char portal_password[64] = "";  // per-board, generated on first use; the owner may replace it
   char household_code[16] = "";   // cabinet code typed in the setup portal; sent until the server answers
   bool beta = false;              // beta OTA channel
+  bool bare = false;              // bare board without optocoupler: it reports power on while it runs
   bool provisioned = false;       // true once the board is paired: the start password stops working
   bool provisioned_known = false; // false on a config written by an older firmware
 };
@@ -183,6 +188,13 @@ uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
 bool g_otaFreshBoot = false;         // this boot was requested by the updater to get an unfragmented heap
 uint32_t g_lastForcedOtaAttemptMs = 0;
+static const int8_t OTA_CHANNEL_CONFIGURED = -1;
+static const int8_t OTA_CHANNEL_STABLE = 0;
+static const int8_t OTA_CHANNEL_BETA = 1;
+static const int8_t OTA_CHANNEL_NONE = -2;
+int8_t g_manualOtaChannel = OTA_CHANNEL_NONE;  // set by the serial UPDATE command or POST /update
+uint32_t g_lastManualOtaMs = 0;
+uint32_t g_otaRestartMagic = OTA_RTC_MAGIC;
 
 bool g_resetHolding = false;
 uint32_t g_resetHoldStartMs = 0;
@@ -563,6 +575,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            "sensor_label: %s\n"
            "uptime_sec: %lu\n"
            "mains_220v: %s\n"
+           "mode: %s, ota_channel: %s\n"
            "wifi_status: %d (ip=%s, rssi=%d dBm, disc=%lu, last_disc_reason=%u)\n"
            "heap_now: %u B (min_seen=%u B)\n"
            "max_block_now: %u B (min_seen=%u B)\n"
@@ -571,13 +584,15 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            "reset_info: %s\n"
            "village: ok=%lu fail=%lu last_http=%d ssl_err='%s'\n"
            "telegram: configured=%s ok=%lu fail=%lu last_http=%d ssl_err='%s'\n"
-           "endpoints: /status | /diag (download full log) | /clear\n",
+           "endpoints: /status | /diag (download full log) | /clear | /update\n",
            FW_VERSION,
            BOARD_NAME,
            g_sensorId,
            activeSensorLabel(),
            static_cast<unsigned long>(millis() / 1000UL),
            g_mainsState ? "ON" : "OFF",
+           g_cfg.bare ? "bare (no optocoupler)" : "opto",
+           g_cfg.beta ? "beta" : "stable",
            static_cast<int>(WiFi.status()),
            WiFi.localIP().toString().c_str(),
            (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0,
@@ -779,6 +794,63 @@ void handleHttpClaim() {
   }
 }
 
+// Manual update: the owner asks for the newest signed build of a channel, beta included, without switching to it.
+bool requestManualOta(int8_t channel) {
+  uint32_t now = millis();
+  if (g_lastManualOtaMs != 0 && (uint32_t)(now - g_lastManualOtaMs) < MANUAL_OTA_COOLDOWN_MS) return false;
+  g_lastManualOtaMs = now;
+  g_manualOtaChannel = channel;
+  diagLog("OTA", "Manual update requested (channel=%s)",
+          channel == OTA_CHANNEL_BETA ? "beta" : (channel == OTA_CHANNEL_STABLE ? "stable" : "configured"));
+  return true;
+}
+
+bool authenticateOwner() {
+  if (!hasValidPortalPassword()) {
+    g_diagServer.send(403, "text/plain; charset=utf-8", "Задайте пароль настройки платы в портале.\n");
+    return false;
+  }
+  if (!g_diagServer.authenticate("board", portalPassword())) {
+    g_diagServer.requestAuthentication(BASIC_AUTH, "board");
+    return false;
+  }
+  return true;
+}
+
+void handleHttpUpdatePage() {
+  if (!authenticateOwner()) return;
+  char page[1024];
+  snprintf(page, sizeof(page),
+           "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+           "<title>Обновление</title></head><body style='font-family:sans-serif'>"
+           "<p>Датчик %s, прошивка v%s, канал %s.</p>"
+           "<p>Плата скачает самую свежую подписанную версию выбранного канала, если она новее текущей, "
+           "и перезагрузится. Канал обновлений не меняется.</p>"
+           "<form method='post' action='/update?channel=stable'><button>Обновить со стабильного канала</button></form><br>"
+           "<form method='post' action='/update?channel=beta'><button>Обновить с тестового канала</button></form>"
+           "</body></html>",
+           g_sensorId, FW_VERSION, g_cfg.beta ? "тестовый" : "стабильный");
+  g_diagServer.sendHeader("Cache-Control", "no-store");
+  g_diagServer.send(200, "text/html; charset=utf-8", page);
+}
+
+void handleHttpUpdateStart() {
+  if (!authenticateOwner()) return;
+  const String ch = g_diagServer.arg("channel");
+  int8_t channel = ch == "beta" ? OTA_CHANNEL_BETA : (ch == "stable" ? OTA_CHANNEL_STABLE : OTA_CHANNEL_NONE);
+  if (channel == OTA_CHANNEL_NONE) {
+    g_diagServer.send(400, "text/plain; charset=utf-8", "Укажите channel=stable или channel=beta.\n");
+    return;
+  }
+  if (!requestManualOta(channel)) {
+    g_diagServer.send(429, "text/plain; charset=utf-8", "Обновление уже запрошено, повторите через минуту.\n");
+    return;
+  }
+  g_diagServer.send(202, "text/plain; charset=utf-8",
+                    "Проверка обновления запущена. Если версия новее, плата обновится и перезагрузится за 1-3 минуты; "
+                    "итог виден в /status и в журнале /diag.\n");
+}
+
 void startDiagServer() {
   if (g_diagServerRunning) return;
   g_diagServer.on("/", HTTP_GET, handleHttpStatus);
@@ -786,6 +858,8 @@ void startDiagServer() {
   g_diagServer.on("/diag", HTTP_GET, handleHttpDiagDownload);
   g_diagServer.on("/clear", HTTP_POST, handleHttpClearLogs);
   g_diagServer.on("/claim", HTTP_GET, handleHttpClaim);
+  g_diagServer.on("/update", HTTP_GET, handleHttpUpdatePage);
+  g_diagServer.on("/update", HTTP_POST, handleHttpUpdateStart);
   g_diagServer.collectHeaders("Authorization");
   g_diagServer.begin();
   g_diagServerRunning = true;
@@ -855,6 +929,13 @@ void flushWifiEvents() {
 // ============================================================================
 // 50 Hz Mains Sampling (60 ms window = 3 full AC cycles)
 // ============================================================================
+// A bare board has no optocoupler: it runs only while its socket has power, so it always reports power on.
+bool readMains() {
+  if (!g_cfg.bare) return sampleMains50Hz();
+  delay(SAMPLE_WINDOW_MS);
+  return true;
+}
+
 bool sampleMains50Hz() {
   uint32_t startMs = millis();
   uint32_t activeHits = 0;
@@ -921,6 +1002,7 @@ bool loadConfig() {
   strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
   strlcpy(g_cfg.household_code, doc["household_code"] | "", sizeof(g_cfg.household_code));
   g_cfg.beta = doc["beta"] | false;
+  g_cfg.bare = doc["bare"] | false;
   g_cfg.provisioned_known = !doc["provisioned"].isNull();
   g_cfg.provisioned = doc["provisioned"] | false;
 
@@ -945,6 +1027,7 @@ bool saveConfig() {
   doc["portal_password"] = g_cfg.portal_password;
   doc["household_code"] = g_cfg.household_code;
   doc["beta"] = g_cfg.beta;
+  doc["bare"] = g_cfg.bare;
   doc["provisioned"] = g_cfg.provisioned;
 
   static const char* CONFIG_TMP_PATH = "/config.tmp";
@@ -1035,7 +1118,32 @@ void handleProvisionCommand(const char* cmd) {
     applyEndpoints();
     bool ok = saveConfig();
     Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
+  } else if (strcasecmp(cmd, "MODE bare") == 0 || strcasecmp(cmd, "MODE opto") == 0) {
+    bool ok = setBareMode(strcasecmp(cmd, "MODE bare") == 0);
+    Serial.printf("[CFG] %s MODE %s\n", ok ? "OK" : "ERR", g_cfg.bare ? "bare" : "opto");
+  } else if (strcasecmp(cmd, "UPDATE") == 0 || strcasecmp(cmd, "UPDATE beta") == 0 ||
+             strcasecmp(cmd, "UPDATE stable") == 0) {
+    int8_t channel = strcasecmp(cmd, "UPDATE beta") == 0     ? OTA_CHANNEL_BETA
+                     : strcasecmp(cmd, "UPDATE stable") == 0 ? OTA_CHANNEL_STABLE
+                                                             : OTA_CHANNEL_CONFIGURED;
+    bool ok = requestManualOta(channel);
+    Serial.printf("[OTA] %s %s\n", ok ? "OK" : "BUSY", cmd);
   }
+}
+
+bool setBareMode(bool bare) {
+  if (g_cfg.bare == bare) return true;
+  g_cfg.bare = bare;
+  diagLog("CFG", "Mode -> %s", bare ? "bare (no optocoupler)" : "opto");
+  if (bare && !g_mainsState) {
+    g_mainsState = true;
+    g_mainsOffSinceMs = 0;
+    setLed(true);
+    g_villagePendingSend = true;
+  }
+  g_candidateState = g_mainsState;
+  g_candidateSinceMs = millis();
+  return saveConfig();
 }
 
 void factoryReset() {
@@ -1370,6 +1478,16 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       15,
       "autocapitalize='characters' autocomplete='off'");
   wm.addParameter(&pHouseCode);
+  char bareAttrs[40];
+  strlcpy(bareAttrs, g_cfg.bare ? "type='checkbox' checked" : "type='checkbox'", sizeof(bareAttrs));
+  WiFiManagerParameter pBare(
+      "bare",
+      "Голая плата без оптопары (молчит = света нет)",
+      "1",
+      1,
+      bareAttrs,
+      WFM_LABEL_AFTER);
+  wm.addParameter(&pBare);
 
   blinkLed(3, 120, 120);
 
@@ -1400,6 +1518,9 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
     bool pwOk = setPortalPasswordFromForm(pBoardPw.getValue());
     setHouseCodeFromForm(pHouseCode.getValue());
+    setBareMode(strcmp(pBare.getValue(), "1") == 0);
+    strlcpy(bareAttrs, g_cfg.bare ? "type='checkbox' checked" : "type='checkbox'", sizeof(bareAttrs));
+    pBare.setValue("1", 1);
     saveConfig();
     if (labelOk && pwOk) break;
     connected = false;
@@ -1502,7 +1623,7 @@ bool sendToVillageBot(bool online) {
   doc["online"] = online;
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
-  doc["source"] = SENSOR_SOURCE;
+  doc["source"] = g_cfg.bare ? SENSOR_SOURCE_BARE : SENSOR_SOURCE;
   doc["fw_version"] = FW_VERSION;
   doc["glitch_count"] = g_mainsGlitchCount;
   doc["last_glitch_ms"] = g_lastGlitchMs;
@@ -1951,6 +2072,23 @@ bool fetchOtaSignature(uint8_t* sig) {
   return ok;
 }
 
+// One check against another channel; the saved channel stays. A low-heap restart carries the channel in RTC memory.
+void checkAndApplyOtaFrom(int8_t channel) {
+  if (channel == OTA_CHANNEL_CONFIGURED) {
+    checkAndApplyOta();
+    return;
+  }
+  const bool savedBeta = g_cfg.beta;
+  g_cfg.beta = channel == OTA_CHANNEL_BETA;
+  applyEndpoints();
+  g_otaRestartMagic = g_cfg.beta ? OTA_RTC_MAGIC_BETA : OTA_RTC_MAGIC_STABLE;
+  diagLog("OTA", "Manual check from %s channel", g_cfg.beta ? "beta" : "stable");
+  checkAndApplyOta();
+  g_otaRestartMagic = OTA_RTC_MAGIC;
+  g_cfg.beta = savedBeta;
+  applyEndpoints();
+}
+
 void checkAndApplyOta() {
   if (WiFi.status() != WL_CONNECTED) {
     diagLog("OTA", "Skip: WiFi down");
@@ -2058,7 +2196,7 @@ void checkAndApplyOta() {
   // GitHub ignores the small-buffer negotiation, so prefer a restart with a clean heap over a download that will break.
   if (rxBuf == OTA_RX_BUF_SMALL && (!g_otaFreshBoot || millis() >= OTA_INTERVAL_MS)) {
     diagLog("OTA", "Low heap (b=%u h=%u) -> restart to download on a fresh boot", otaMaxBlock, otaFreeHeap);
-    uint32_t magic = OTA_RTC_MAGIC;
+    uint32_t magic = g_otaRestartMagic;
     ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &magic, sizeof(magic));
     Serial.flush();
     delay(200);
@@ -2329,7 +2467,10 @@ void setup() {
   uint32_t resetCode = ESP.getResetInfoPtr()->reason;
   uint32_t otaMark = 0;
   ESP.rtcUserMemoryRead(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
-  g_otaFreshBoot = otaMark == OTA_RTC_MAGIC;
+  int8_t freshChannel = otaMark == OTA_RTC_MAGIC_BETA     ? OTA_CHANNEL_BETA
+                        : otaMark == OTA_RTC_MAGIC_STABLE ? OTA_CHANNEL_STABLE
+                                                          : OTA_CHANNEL_CONFIGURED;
+  g_otaFreshBoot = otaMark == OTA_RTC_MAGIC || freshChannel != OTA_CHANNEL_CONFIGURED;
   if (g_otaFreshBoot) {
     otaMark = 0;
     ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
@@ -2337,11 +2478,11 @@ void setup() {
   if (g_otaFreshBoot || resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST ||
       resetCode == REASON_EXCEPTION_RST) {
     diagLog("OTA", "Early update check");
-    checkAndApplyOta();
+    checkAndApplyOtaFrom(freshChannel);
   }
 
   // Initial mains measurement
-  g_mainsState = sampleMains50Hz();
+  g_mainsState = readMains();
   g_candidateState = g_mainsState;
   g_candidateSinceMs = millis();
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
@@ -2373,7 +2514,7 @@ void loop() {
   checkSystemHealth();
 
   // 1. Sample 50 Hz mains and debounce for DEBOUNCE_MS (3 sec)
-  bool rawMains = sampleMains50Hz();
+  bool rawMains = readMains();
   uint32_t now = millis();
 
   if (rawMains != g_candidateState) {
@@ -2433,7 +2574,14 @@ void loop() {
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
-  if (g_otaForceRequested) {
+  if (g_manualOtaChannel != OTA_CHANNEL_NONE) {
+    int8_t channel = g_manualOtaChannel;
+    g_manualOtaChannel = OTA_CHANNEL_NONE;
+    g_otaForceRequested = false;
+    g_otaInitialDone = true;
+    g_lastOtaCheckMs = now;
+    checkAndApplyOtaFrom(channel);
+  } else if (g_otaForceRequested) {
     g_otaForceRequested = false;
     if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
       g_otaInitialDone = true;

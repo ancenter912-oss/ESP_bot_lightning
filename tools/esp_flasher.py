@@ -124,6 +124,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "server_caption": "Bot address (empty = shared bot)",
         "village_caption": "Village (board label, optional)",
         "beta": "Test board: receive updates from the beta channel",
+        "latest": "Flash the newest build, even a test (beta) one",
+        "bare": "ESP8266 bare board without optocoupler (silent = no power)",
+        "beta_newer": "Test build v{beta} is newer than stable v{stable}: flashing the test build",
         "parallel_prefix": "Flash up to",
         "parallel_suffix": "boards at once",
         "flash_all": "Flash all USB boards",
@@ -231,6 +234,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "server_caption": "Адреса бота (порожньо = спільний бот)",
         "village_caption": "Селище (мітка плати, за бажанням)",
         "beta": "Тестова плата: отримувати оновлення з каналу beta",
+        "latest": "Прошити найсвіжішу збірку, навіть тестову (beta)",
+        "bare": "Гола плата ESP8266 без оптопари (мовчить = світла немає)",
+        "beta_newer": "Тестова збірка v{beta} новіша за стабільну v{stable}: прошиваю тестову",
         "parallel_prefix": "Одночасно прошивати до",
         "parallel_suffix": "плат",
         "flash_all": "Прошити всі USB-плати",
@@ -610,6 +616,7 @@ def fetch_latest_firmware(
     keep_config: bool = False,
     local_fallback_dir: Optional[Path] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    latest: bool = False,
 ) -> tuple[Path, str, str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     bin_name = firmware_bin_name(board, keep_config)
@@ -622,6 +629,8 @@ def fetch_latest_firmware(
             _emit(log_cb, tr("check_version", board=board.upper()))
             raw_base = resolve_raw_base(board)
             ver = fetch_remote_version(board, timeout=10.0, base=raw_base)
+            if latest:
+                raw_base, ver = _pick_newest_channel(board, raw_base, ver, log_cb)
             remote_ver = ver
             _emit(log_cb, tr("downloading", name=bin_name, ver=ver))
             data = _download_bytes(f"{raw_base}/{bin_name}", timeout=60.0)
@@ -671,10 +680,27 @@ def fetch_latest_firmware(
     raise RuntimeError(tr("no_firmware", path=f"{BOARD_PROFILES[board]['local_dir']}/{bin_name}"))
 
 
+def _pick_newest_channel(
+    board: str, raw_base: str, stable_ver: str, log_cb: Optional[Callable[[str], None]] = None
+) -> tuple[str, str]:
+    """The beta build when it is newer than the stable one; both are signed with the same key."""
+    beta_base = f"{raw_base}/beta"
+    try:
+        beta_ver = fetch_remote_version(board, timeout=10.0, base=beta_base)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return raw_base, stable_ver
+    beta_t, stable_t = _version_tuple(beta_ver), _version_tuple(stable_ver)
+    if beta_t is not None and (stable_t is None or beta_t > stable_t):
+        _emit(log_cb, tr("beta_newer", beta=beta_ver, stable=stable_ver))
+        return beta_base, beta_ver
+    return raw_base, stable_ver
+
+
 def fetch_firmware_set(
     dest_dir: Path,
     keep_config: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
+    latest: bool = False,
 ) -> tuple[dict[str, str], str, str]:
     bins: dict[str, str] = {}
     versions: list[str] = []
@@ -682,7 +708,9 @@ def fetch_firmware_set(
     errors: list[str] = []
     for board in BOARD_PROFILES:
         try:
-            path, ver, src = fetch_latest_firmware(dest_dir / board, board=board, keep_config=keep_config, log_cb=log_cb)
+            path, ver, src = fetch_latest_firmware(
+                dest_dir / board, board=board, keep_config=keep_config, log_cb=log_cb, latest=latest
+            )
         except SecurityStopError:
             raise
         except Exception as exc:
@@ -703,10 +731,11 @@ def prepare_firmware(
     board: str,
     keep_config: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
+    latest: bool = False,
 ) -> tuple[Path | dict[str, str], str, str]:
     if board == AUTO_BOARD:
-        return fetch_firmware_set(dest_dir, keep_config=keep_config, log_cb=log_cb)
-    return fetch_latest_firmware(dest_dir, board=board, keep_config=keep_config, log_cb=log_cb)
+        return fetch_firmware_set(dest_dir, keep_config=keep_config, log_cb=log_cb, latest=latest)
+    return fetch_latest_firmware(dest_dir, board=board, keep_config=keep_config, log_cb=log_cb, latest=latest)
 
 
 class _LineCaptureStream(io.TextIOBase):
@@ -897,7 +926,7 @@ def verify_boot_status(
     }
 
 
-def build_setup_commands(server: str = "", village: str = "", channel: str = "") -> list[str]:
+def build_setup_commands(server: str = "", village: str = "", channel: str = "", bare: bool = False) -> list[str]:
     commands: list[str] = []
     server = (server or "").strip().rstrip("/")
     village = (village or "").strip()
@@ -911,7 +940,14 @@ def build_setup_commands(server: str = "", village: str = "", channel: str = "")
         commands.append(f"VILLAGE {village}")
     if channel:
         commands.append(f"CHANNEL {channel}")
+    if bare:
+        commands.append("MODE bare")
     return commands
+
+
+def board_setup_commands(setup: tuple, board: str) -> list[str]:
+    """MODE is an ESP8266 command: other boards would never confirm it."""
+    return [c for c in setup if board == "esp8266" or not c.startswith("MODE ")]
 
 
 def provision_board(
@@ -968,8 +1004,9 @@ def _flash_job_worker(
             flash_firmware(port, Path(path), board=board, keep_config=keep_config, baud=baud, log_cb=log, check_board=False)
         else:
             flash_firmware(port, Path(bin_path), board=board, keep_config=keep_config, baud=baud, log_cb=log)
-        if setup:
-            provision_board(port, list(setup), log_cb=log)
+        commands = board_setup_commands(setup, board)
+        if commands:
+            provision_board(port, commands, log_cb=log)
         status = verify_boot_status(port, log_cb=log)
         events.put(("done", port, True, "", status))
     except Exception as exc:
@@ -1085,6 +1122,8 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
             self.server_var = tk.StringVar(value="")
             self.village_var = tk.StringVar(value="")
             self.beta_var = tk.BooleanVar(value=False)
+            self.latest_var = tk.BooleanVar(value=False)
+            self.bare_var = tk.BooleanVar(value=False)
             self.max_parallel_var = tk.IntVar(value=max(1, int(max_parallel)))
             self.banner_var = tk.StringVar(value=self._idle_banner_text())
 
@@ -1190,6 +1229,8 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 text=tr("beta"),
                 variable=self.beta_var,
             ).pack(anchor="w", padx=10, pady=(2, 2))
+            ttk.Checkbutton(opts, text=tr("latest"), variable=self.latest_var).pack(anchor="w", padx=10, pady=(2, 2))
+            ttk.Checkbutton(opts, text=tr("bare"), variable=self.bare_var).pack(anchor="w", padx=10, pady=(2, 2))
             par_row = ttk.Frame(opts)
             par_row.pack(anchor="w", padx=10, pady=(2, 8))
             ttk.Label(par_row, text=tr("parallel_prefix")).pack(side="left")
@@ -1404,9 +1445,11 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                     self._set_banner(tr("no_free_ports", board=board_short(board)), "err")
                 return
             keep_config = self.keep_config_var.get()
+            latest = self.latest_var.get() or self.bare_var.get()
             try:
                 setup = tuple(build_setup_commands(
-                    self.server_var.get(), self.village_var.get(), "beta" if self.beta_var.get() else ""
+                    self.server_var.get(), self.village_var.get(), "beta" if self.beta_var.get() else "",
+                    self.bare_var.get(),
                 ))
             except ValueError as exc:
                 self._set_banner(str(exc), "err")
@@ -1446,7 +1489,7 @@ def _build_gui_class(initial_board: str = DEFAULT_BOARD, max_parallel: int = DEF
                 try:
                     with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
                         firmware, ver, src = prepare_firmware(
-                            Path(tmp), board, keep_config=keep_config, log_cb=log
+                            Path(tmp), board, keep_config=keep_config, log_cb=log, latest=latest
                         )
                         results = flash_many(
                             ports,
@@ -1542,6 +1585,7 @@ def run_cli_flash(
     flash_all: bool = False,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
     setup: tuple = (),
+    latest: bool = False,
 ) -> int:
     print(tr("cli_platform", name=board_name(board)))
     ports = [p for p in (ports or []) if p]
@@ -1569,7 +1613,7 @@ def run_cli_flash(
 
     try:
         with tempfile.TemporaryDirectory(prefix="light_sensor_esp_") as tmp:
-            firmware, ver, src = prepare_firmware(Path(tmp), board, keep_config=keep_config)
+            firmware, ver, src = prepare_firmware(Path(tmp), board, keep_config=keep_config, latest=latest)
             results = flash_many(
                 ports,
                 firmware,
@@ -1932,7 +1976,7 @@ def run_self_test() -> int:
     assert ev[2] is False and "ESP32-S3" in ev[3] and calls == [], ev
     set_lang("en")
 
-    def half_offline_fetch(dest_dir, board=DEFAULT_BOARD, keep_config=False, local_fallback_dir=None, log_cb=None):
+    def half_offline_fetch(dest_dir, board=DEFAULT_BOARD, keep_config=False, local_fallback_dir=None, log_cb=None, latest=False):
         if board == "esp8266":
             raise RuntimeError("offline")
         return Path(__file__), "2.0.9", "GitHub"
@@ -1953,6 +1997,14 @@ def run_self_test() -> int:
     assert any("Hash of data verified." in line for line in captured)
 
     assert build_setup_commands() == []
+    assert build_setup_commands(bare=True) == ["MODE bare"]
+    assert board_setup_commands(("CHANNEL beta", "MODE bare"), "esp32") == ["CHANNEL beta"]
+    assert board_setup_commands(("CHANNEL beta", "MODE bare"), "esp8266") == ["CHANNEL beta", "MODE bare"]
+    with mock.patch.object(sys.modules[__name__], "fetch_remote_version", return_value="1.0.41"):
+        assert _pick_newest_channel("esp8266", "https://x/esp8266", "1.0.32") == ("https://x/esp8266/beta", "1.0.41")
+        assert _pick_newest_channel("esp8266", "https://x/esp8266", "1.0.41") == ("https://x/esp8266", "1.0.41")
+    with mock.patch.object(sys.modules[__name__], "fetch_remote_version", side_effect=OSError("offline")):
+        assert _pick_newest_channel("esp8266", "https://x/esp8266", "1.0.32") == ("https://x/esp8266", "1.0.32")
     assert build_setup_commands("https://bot.example.com/", "Село", "beta") == [
         "SERVER https://bot.example.com", "VILLAGE Село", "CHANNEL beta"
     ]
@@ -2018,6 +2070,8 @@ def main() -> int:
     parser.add_argument("--server", default="", help="Bot address stored on the board, e.g. https://svitlo.lightbot.dev")
     parser.add_argument("--village", default="", help="Village label stored on the board")
     parser.add_argument("--channel", choices=["beta", "stable"], default="", help="OTA update channel of the board")
+    parser.add_argument("--latest", action="store_true", help="Flash the newest signed build, beta included")
+    parser.add_argument("--bare", action="store_true", help="ESP8266 bare board without optocoupler (implies --latest)")
     parser.add_argument(
         "--lang", choices=list(LANGS), default="",
         help="Interface language: en or uk (default: last choice, otherwise the system language)",
@@ -2038,11 +2092,14 @@ def main() -> int:
         return run_self_test()
     if args.cli:
         try:
-            setup = tuple(build_setup_commands(args.server, args.village, args.channel))
+            setup = tuple(build_setup_commands(args.server, args.village, args.channel, args.bare))
         except ValueError as exc:
             print(f"[ERROR] {exc}")
             return 1
-        return run_cli_flash(args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel, setup)
+        return run_cli_flash(
+            args.port, args.keep_config, args.baud, args.board, args.all, args.max_parallel, setup,
+            latest=args.latest or args.bare,
+        )
 
     app_cls = _build_gui_class(args.board, args.max_parallel, args.baud)
     app = app_cls()
