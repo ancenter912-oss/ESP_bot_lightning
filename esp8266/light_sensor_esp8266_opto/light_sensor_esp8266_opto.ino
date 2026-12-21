@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.43";
+static const char* FW_VERSION = "1.0.44";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -61,8 +61,10 @@ static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 10000;                // 10 sec village heartbeat (3x margin under the bot's 30s stale limit)
 static const uint32_t LINK_HEARTBEAT_MS = 2500;
 static const uint32_t LINK_LOG_UPLOAD_WINDOW_MS = 1000;
-static const uint32_t LINK_MIN_FREE_HEAP_BYTES = 16000;
+static const uint32_t LINK_MIN_FREE_HEAP_BYTES = 8000;  // an open link holds ~14.5 KB: about 11.5 KB stays free
 static const uint32_t LINK_FAIL_LOG_EVERY = 60;
+static const uint32_t LINK_LED_STALE_MS = 3 * LINK_HEARTBEAT_MS;  // bare mode: LED steady while the last OK is this fresh
+static const uint32_t LINK_LED_BLINK_MS = 500;
 static const uint32_t AUTH_BACKOFF_MS = 90000;             // 90 sec between pairing requests and after 401/403/429
 static const uint32_t PAIRING_POLL_MS = 15000;              // 15 sec between pairing requests while waiting for admin approval
 static const uint32_t RETRY_SEND_MS = 5000;                // 5 sec retry on network error
@@ -347,8 +349,13 @@ BearSSL::X509List* g_tlsTrust = nullptr;
 BearSSL::WiFiClientSecure g_linkClient;
 BearSSL::X509List* g_linkTrust = nullptr;
 HTTPClient g_linkHttp;
+BearSSL::Session g_linkSession;  // lets a reconnect resume the TLS session and skip the RSA chain check
 bool g_linkOpen = false;
 uint32_t g_linkFailStreak = 0;
+uint32_t g_linkOpenCount = 0;
+uint32_t g_linkOpenFailCount = 0;
+uint32_t g_linkLastHandshakeMs = 0;
+uint32_t g_linkMaxHandshakeMs = 0;
 
 void closeLinkChannel() {
   if (!g_linkOpen && !g_linkTrust) return;
@@ -478,6 +485,7 @@ bool openLinkChannel() {
   releaseTlsClient();
   g_linkClient = BearSSL::WiFiClientSecure();
   g_linkClient.setBufferSizes(1024, 512);
+  g_linkClient.setSession(&g_linkSession);
   if (!waitForClock()) return false;
   g_linkTrust = new BearSSL::X509List(RENDER_ROOTS_PEM);
   if (!g_linkTrust || g_linkTrust->getCount() == 0) {
@@ -689,11 +697,19 @@ void streamFileToSerial(const char* path) {
   f.close();
 }
 
+void printLinkStatsToSerial() {
+  if (!g_cfg.bare) return;
+  Serial.printf("link: opens=%lu fails=%lu first_post_ms last=%lu max=%lu\n",
+                static_cast<unsigned long>(g_linkOpenCount), static_cast<unsigned long>(g_linkOpenFailCount),
+                static_cast<unsigned long>(g_linkLastHandshakeMs), static_cast<unsigned long>(g_linkMaxHandshakeMs));
+}
+
 void dumpDiagnosticsToSerial() {
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
   Serial.println(F("----- BEGIN ESP8266 DIAG DUMP -----"));
   Serial.print(summary);
+  printLinkStatsToSerial();
   Serial.println(F("--- PERSISTED LOGS ---"));
   streamFileToSerial(DIAG_PREV_PATH);
   streamFileToSerial(DIAG_LOG_PATH);
@@ -783,6 +799,7 @@ uint32_t g_claimFetchedMs = 0;
 // Returns the HTTP code, or a negative value when the request could not be made.
 int fetchClaimCode() {
   if (WiFi.status() != WL_CONNECTED || activeVillageToken()[0] == '\0' || g_cfg.sensor_secret[0] == '\0') return -1;
+  closeLinkChannel();
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return -2;
 
   if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
@@ -948,6 +965,7 @@ void handleSerialCommands() {
           char summary[768];
           formatStatusSummary(summary, sizeof(summary));
           Serial.print(summary);
+          printLinkStatsToSerial();
         } else if (strcasecmp(cmdBuf, "CLEAR") == 0) {
           if (g_fsMounted) {
             LittleFS.remove(DIAG_PREV_PATH);
@@ -1192,7 +1210,10 @@ void handleProvisionCommand(const char* cmd) {
 bool setBareMode(bool bare) {
   if (g_cfg.bare == bare) return true;
   g_cfg.bare = bare;
-  if (!bare) closeLinkChannel();
+  if (!bare) {
+    closeLinkChannel();
+    setLed(g_mainsState);
+  }
   diagLog("CFG", "Mode -> %s", bare ? "bare (no optocoupler)" : "opto");
   if (bare && !g_mainsState) {
     g_mainsState = true;
@@ -1660,6 +1681,25 @@ bool villageFailToFlash(bool link) {
   return g_linkFailStreak == 1 || g_linkFailStreak % LINK_FAIL_LOG_EVERY == 0;
 }
 
+// Bare mode: the LED shows the link to the server, steady while reports get through, blinking otherwise.
+void updateLinkLed() {
+  if (!g_cfg.bare || g_resetHolding) return;
+  static uint32_t lastToggleMs = 0;
+  static bool blinkOn = false;
+  uint32_t now = millis();
+  bool up = isVillageConfigured() && !g_needRepair && !g_villageLastFailed && g_villageOkCount > 0 &&
+            (uint32_t)(now - g_lastVillageSuccessMs) < LINK_LED_STALE_MS;
+  if (up) {
+    setLed(true);
+    return;
+  }
+  if ((uint32_t)(now - lastToggleMs) >= LINK_LED_BLINK_MS) {
+    lastToggleMs = now;
+    blinkOn = !blinkOn;
+    setLed(blinkOn);
+  }
+}
+
 uint32_t villageHeartbeatMs() {
   return g_cfg.bare ? LINK_HEARTBEAT_MS : HEARTBEAT_MS;
 }
@@ -1739,7 +1779,22 @@ bool sendToVillageBot(bool online) {
     http.addHeader("X-Meter-Token", activeVillageToken());
     if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
 
+    const uint32_t postStartMs = millis();
     code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+    if (link && !reused) {
+      const uint32_t tookMs = millis() - postStartMs;
+      if (code > 0) {
+        g_linkOpenCount++;
+        g_linkLastHandshakeMs = tookMs;
+        if (tookMs > g_linkMaxHandshakeMs) g_linkMaxHandshakeMs = tookMs;
+      } else {
+        g_linkOpenFailCount++;
+      }
+      updateHeapStats();
+      serialLog("VLG", "Link open: %lu ms code=%d (opens=%lu fails=%lu) heap=%u block=%u", static_cast<unsigned long>(tookMs),
+                code, static_cast<unsigned long>(g_linkOpenCount), static_cast<unsigned long>(g_linkOpenFailCount),
+                ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
+    }
     if (code <= 0) {
       captureTlsErrorFrom(client, g_lastVillageSslErr, sizeof(g_lastVillageSslErr));
     } else {
@@ -1758,7 +1813,10 @@ bool sendToVillageBot(bool online) {
   if (!link) {
     releaseTlsClient();
   } else if (!ok || ESP.getFreeHeap() < LINK_MIN_FREE_HEAP_BYTES) {
+    serialLog("VLG", "Link close: ok=%d heap=%u block=%u", ok ? 1 : 0, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
     closeLinkChannel();
+  } else if (!g_linkClient.connected()) {
+    serialLog("VLG", "Link closed by peer: heap=%u", ESP.getFreeHeap());
   }
   if (ok && sendPwAck) g_portalPwAck = false;
   if (ok) {
@@ -1950,6 +2008,7 @@ void maybeUploadLogs() {
 
 bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
+  closeLinkChannel();
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
   if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
@@ -2467,7 +2526,14 @@ void checkSystemHealth() {
   updateHeapStats();
   uint32_t freeHeap = ESP.getFreeHeap();
 
-  if (freeHeap < MIN_FREE_HEAP_BYTES) {
+  // The open link keeps its TLS session in memory: judge it by its own floor, the board without it by the usual one.
+  if (g_linkOpen && freeHeap < LINK_MIN_FREE_HEAP_BYTES) {
+    serialLog("VLG", "Link close: heap=%u", freeHeap);
+    closeLinkChannel();
+    freeHeap = ESP.getFreeHeap();
+  }
+
+  if (!g_linkOpen && freeHeap < MIN_FREE_HEAP_BYTES) {
     diagLog("WDT", "Low heap (%u < %u) -> restart", freeHeap, MIN_FREE_HEAP_BYTES);
     Serial.flush();
     delay(200);
@@ -2613,6 +2679,7 @@ void setup() {
 
   // Initial notifications
   g_lastVillageSuccessMs = millis();
+  if (g_cfg.bare) setLed(false);
   g_villageLastFailed = !sendToVillageBot(g_mainsState);
   g_villagePendingSend = false;
   g_lastVillageAttemptMs = millis();
@@ -2675,6 +2742,7 @@ void loop() {
       interval = OFF_BURST_INTERVAL_MS;
     }
     if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+      if (g_cfg.bare && g_villageLastFailed) setLed(false);  // a send can block for seconds: never show a stale "link up"
       bool ok = sendToVillageBot(g_mainsState);
       g_villageLastFailed = !ok;
       g_villagePendingSend = false;
@@ -2691,6 +2759,7 @@ void loop() {
     }
   }
 
+  updateLinkLed();
   maybeUploadLogs();
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
@@ -2720,5 +2789,6 @@ void loop() {
     checkAndApplyOta();
   }
 
+  updateLinkLed();
   yield();
 }
