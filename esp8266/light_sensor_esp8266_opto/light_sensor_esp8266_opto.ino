@@ -20,7 +20,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.41";
+static const char* FW_VERSION = "1.0.42";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -83,6 +83,9 @@ static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without Wi
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
 static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
+static const uint32_t OTA_FAIL_RTC_SLOT = 67;
+static const uint32_t OTA_FAIL_MAGIC = 0x4F544146;
+static const uint32_t OTA_FAIL_BACKOFF_STREAK = 2;
 
 static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP before a certificate check
 static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
@@ -188,6 +191,7 @@ uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
 bool g_otaFreshBoot = false;         // this boot was requested by the updater to get an unfragmented heap
 uint32_t g_lastForcedOtaAttemptMs = 0;
+bool g_otaRequestLogged = false;
 static const int8_t OTA_CHANNEL_CONFIGURED = -1;
 static const int8_t OTA_CHANNEL_STABLE = 0;
 static const int8_t OTA_CHANNEL_BETA = 1;
@@ -1339,6 +1343,21 @@ void setOfflineRestartCount(uint32_t n) {
   ESP.rtcUserMemoryWrite(OFFLINE_RTC_SLOT, words, sizeof(words));
 }
 
+uint32_t otaFailStreak() {
+  uint32_t words[2] = {0, 0};
+  ESP.rtcUserMemoryRead(OTA_FAIL_RTC_SLOT, words, sizeof(words));
+  return words[0] == OTA_FAIL_MAGIC ? words[1] : 0;
+}
+
+void setOtaFailStreak(uint32_t n) {
+  uint32_t words[2] = {OTA_FAIL_MAGIC, n};
+  ESP.rtcUserMemoryWrite(OTA_FAIL_RTC_SLOT, words, sizeof(words));
+}
+
+bool otaBackedOff() {
+  return otaFailStreak() >= OTA_FAIL_BACKOFF_STREAK;
+}
+
 bool consumeOfflineFallback() {
   if (offlineRestartCount() < SETUP_FALLBACK_OFFLINE_RESTARTS) return false;
   setOfflineRestartCount(0);
@@ -1690,7 +1709,11 @@ bool sendToVillageBot(bool online) {
         if (respDoc["setup_window"] | false) g_setupWindowRequested = true;
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
-          diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
+          if (!g_otaRequestLogged) {
+            g_otaRequestLogged = true;
+            diagLog("OTA", "Server requested OTA (remote=%s force=%d backoff=%d)", otaVer, otaForce ? 1 : 0,
+                    otaBackedOff() ? 1 : 0);
+          }
         }
       }
     }
@@ -2160,6 +2183,7 @@ void checkAndApplyOta() {
   }
 
   if (!isNewerVersion(remoteVer, FW_VERSION)) {
+    setOtaFailStreak(0);
     diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
     startDiagServer();
     return;
@@ -2312,6 +2336,7 @@ void checkAndApplyOta() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (otaOk) {
+    setOtaFailStreak(0);
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
     Serial.flush();
     delay(500);
@@ -2323,7 +2348,9 @@ void checkAndApplyOta() {
     static char escapedErr[128];
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
-    diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
+    uint32_t streak = otaFailStreak() + 1;
+    setOtaFailStreak(streak);
+    diagLog("OTA", "Update failed (%d): %s streak=%u", errCode, escapedErr, streak);
     setLed(g_mainsState);
 
     if (isTelegramConfigured()) {
@@ -2475,8 +2502,8 @@ void setup() {
     otaMark = 0;
     ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
   }
-  if (g_otaFreshBoot || resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST ||
-      resetCode == REASON_EXCEPTION_RST) {
+  bool crashed = resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST || resetCode == REASON_EXCEPTION_RST;
+  if (g_otaFreshBoot || (crashed && !otaBackedOff())) {
     diagLog("OTA", "Early update check");
     checkAndApplyOtaFrom(freshChannel);
   }
@@ -2581,7 +2608,7 @@ void loop() {
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
     checkAndApplyOtaFrom(channel);
-  } else if (g_otaForceRequested) {
+  } else if (g_otaForceRequested && !otaBackedOff()) {
     g_otaForceRequested = false;
     if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
       g_otaInitialDone = true;
@@ -2590,9 +2617,10 @@ void loop() {
       checkAndApplyOta();
     }
   } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
+    g_otaForceRequested = false;
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
-    checkAndApplyOta();
+    if (!otaBackedOff()) checkAndApplyOta();
   } else if (g_otaInitialDone && (uint32_t)(now - g_lastOtaCheckMs) >= OTA_INTERVAL_MS) {
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
