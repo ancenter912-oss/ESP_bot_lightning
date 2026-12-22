@@ -17,10 +17,14 @@
 #endif
 #include "ota_pubkey.h"
 
+#if F_CPU != 160000000L
+#error "Build with xtal=160: at 80 MHz the TLS certificate check can outlast the software watchdog"
+#endif
+
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.41";
+static const char* FW_VERSION = "1.0.46";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -59,6 +63,13 @@ static const uint32_t SERIAL_PROVISION_MS = 3000;          // window for the fla
 
 static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 10000;                // 10 sec village heartbeat (3x margin under the bot's 30s stale limit)
+static const uint32_t LINK_HEARTBEAT_MS = 2500;
+static const uint32_t LINK_LOG_UPLOAD_WINDOW_MS = 1000;
+static const uint32_t LINK_OTA_WINDOW_MS = 300;
+static const uint32_t LINK_MIN_FREE_HEAP_BYTES = 8000;  // an open link holds ~14.5 KB: about 11.5 KB stays free
+static const uint32_t LINK_FAIL_LOG_EVERY = 60;
+static const uint32_t LINK_LED_STALE_MS = 3 * LINK_HEARTBEAT_MS;  // bare mode: LED steady while the last OK is this fresh
+static const uint32_t LINK_LED_BLINK_MS = 500;
 static const uint32_t AUTH_BACKOFF_MS = 90000;             // 90 sec between pairing requests and after 401/403/429
 static const uint32_t PAIRING_POLL_MS = 15000;              // 15 sec between pairing requests while waiting for admin approval
 static const uint32_t RETRY_SEND_MS = 5000;                // 5 sec retry on network error
@@ -83,6 +94,9 @@ static const uint32_t WIFI_DISCONNECT_RESTART_MS = 300000UL; // 5 min without Wi
 static const uint32_t OTA_INITIAL_DELAY_MS = 60000;        // 60 sec after boot
 static const uint32_t OTA_INTERVAL_MS = 21600000UL;        // 6 hours
 static const uint32_t OTA_FORCE_COOLDOWN_MS = 300000UL;    // 5 min cooldown for server-triggered OTA
+static const uint32_t OTA_FAIL_RTC_SLOT = 67;
+static const uint32_t OTA_FAIL_MAGIC = 0x4F544146;
+static const uint32_t OTA_FAIL_BACKOFF_STREAK = 2;
 
 static const uint32_t TLS_TIME_WAIT_MS = 8000;             // wait for NTP before a certificate check
 static const time_t TLS_MIN_VALID_EPOCH = 1750000000;      // anything earlier means the clock is not set
@@ -188,6 +202,7 @@ uint32_t g_logUploadWaitMs = LOG_UPLOAD_BACKLOG_MS;
 bool g_otaForceRequested = false;
 bool g_otaFreshBoot = false;         // this boot was requested by the updater to get an unfragmented heap
 uint32_t g_lastForcedOtaAttemptMs = 0;
+bool g_otaRequestLogged = false;
 static const int8_t OTA_CHANNEL_CONFIGURED = -1;
 static const int8_t OTA_CHANNEL_STABLE = 0;
 static const int8_t OTA_CHANNEL_BETA = 1;
@@ -336,7 +351,38 @@ void diagLog(const char* tag, const char* fmt, ...) {
 // Parsed roots live only for one connection, so they do not shrink the block available to the OTA download.
 BearSSL::X509List* g_tlsTrust = nullptr;
 
+BearSSL::WiFiClientSecure g_linkClient;
+BearSSL::X509List* g_linkTrust = nullptr;
+HTTPClient g_linkHttp;
+BearSSL::Session g_linkSession;  // lets a reconnect resume the TLS session and skip the RSA chain check
+bool g_linkOpen = false;
+uint32_t g_linkFailStreak = 0;
+uint32_t g_linkOpenCount = 0;
+uint32_t g_linkOpenFailCount = 0;
+uint32_t g_linkLastHandshakeMs = 0;
+uint32_t g_linkMaxHandshakeMs = 0;
+
+void closeLinkChannel() {
+  if (!g_linkOpen && !g_linkTrust) return;
+  g_linkOpen = false;
+  g_linkClient.stop();
+  g_linkHttp.end();
+  delete g_linkTrust;
+  g_linkTrust = nullptr;
+  yield();
+}
+
+void serialLog(const char* tag, const char* fmt, ...) {
+  char msg[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
+  Serial.printf("[%lu][%s] %s\n", static_cast<unsigned long>(millis() / 1000UL), tag, msg);
+}
+
 void resetTlsClient(uint16_t rxBuf, uint16_t txBuf) {
+  closeLinkChannel();
   g_tlsClient.stop();
   delete g_tlsTrust;
   g_tlsTrust = nullptr;
@@ -427,16 +473,41 @@ void prepareOtaTlsClient(uint16_t rxBuf, uint16_t txBuf) {
   g_tlsClient.setInsecure();
 }
 
-void captureTlsError(char* dst, size_t dstSize) {
+void captureTlsErrorFrom(BearSSL::WiFiClientSecure& client, char* dst, size_t dstSize) {
   if (!dst || dstSize == 0) return;
   dst[0] = '\0';
-  int sslCode = g_tlsClient.getLastSSLError(dst, dstSize);
+  int sslCode = client.getLastSSLError(dst, dstSize);
   if (sslCode == 0) {
     dst[0] = '\0';
   }
 }
 
+void captureTlsError(char* dst, size_t dstSize) {
+  captureTlsErrorFrom(g_tlsClient, dst, dstSize);
+}
+
+bool openLinkChannel() {
+  releaseTlsClient();
+  g_linkClient = BearSSL::WiFiClientSecure();
+  g_linkClient.setBufferSizes(1024, 512);
+  g_linkClient.setSession(&g_linkSession);
+  if (!waitForClock()) return false;
+  g_linkTrust = new BearSSL::X509List(RENDER_ROOTS_PEM);
+  if (!g_linkTrust || g_linkTrust->getCount() == 0) {
+    closeLinkChannel();
+    return false;
+  }
+  g_linkClient.setCiphers(TLS_CIPHERS, sizeof(TLS_CIPHERS) / sizeof(TLS_CIPHERS[0]));
+  g_linkClient.setTrustAnchors(g_linkTrust);
+  g_linkClient.setX509Time(time(nullptr));
+  g_linkHttp.setReuse(true);
+  g_linkHttp.setTimeout(HTTP_TIMEOUT_MS);
+  g_linkOpen = true;
+  return true;
+}
+
 void releaseTlsClient() {
+  closeLinkChannel();
   g_tlsClient.stop();
   delete g_tlsTrust;
   g_tlsTrust = nullptr;
@@ -631,11 +702,19 @@ void streamFileToSerial(const char* path) {
   f.close();
 }
 
+void printLinkStatsToSerial() {
+  if (!g_cfg.bare) return;
+  Serial.printf("link: opens=%lu fails=%lu first_post_ms last=%lu max=%lu\n",
+                static_cast<unsigned long>(g_linkOpenCount), static_cast<unsigned long>(g_linkOpenFailCount),
+                static_cast<unsigned long>(g_linkLastHandshakeMs), static_cast<unsigned long>(g_linkMaxHandshakeMs));
+}
+
 void dumpDiagnosticsToSerial() {
   char summary[768];
   formatStatusSummary(summary, sizeof(summary));
   Serial.println(F("----- BEGIN ESP8266 DIAG DUMP -----"));
   Serial.print(summary);
+  printLinkStatsToSerial();
   Serial.println(F("--- PERSISTED LOGS ---"));
   streamFileToSerial(DIAG_PREV_PATH);
   streamFileToSerial(DIAG_LOG_PATH);
@@ -725,6 +804,7 @@ uint32_t g_claimFetchedMs = 0;
 // Returns the HTTP code, or a negative value when the request could not be made.
 int fetchClaimCode() {
   if (WiFi.status() != WL_CONNECTED || activeVillageToken()[0] == '\0' || g_cfg.sensor_secret[0] == '\0') return -1;
+  closeLinkChannel();
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return -2;
 
   if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
@@ -890,6 +970,7 @@ void handleSerialCommands() {
           char summary[768];
           formatStatusSummary(summary, sizeof(summary));
           Serial.print(summary);
+          printLinkStatsToSerial();
         } else if (strcasecmp(cmdBuf, "CLEAR") == 0) {
           if (g_fsMounted) {
             LittleFS.remove(DIAG_PREV_PATH);
@@ -1134,6 +1215,10 @@ void handleProvisionCommand(const char* cmd) {
 bool setBareMode(bool bare) {
   if (g_cfg.bare == bare) return true;
   g_cfg.bare = bare;
+  if (!bare) {
+    closeLinkChannel();
+    setLed(g_mainsState);
+  }
   diagLog("CFG", "Mode -> %s", bare ? "bare (no optocoupler)" : "opto");
   if (bare && !g_mainsState) {
     g_mainsState = true;
@@ -1337,6 +1422,21 @@ uint32_t offlineRestartCount() {
 void setOfflineRestartCount(uint32_t n) {
   uint32_t words[2] = {OFFLINE_RESTART_MAGIC, n};
   ESP.rtcUserMemoryWrite(OFFLINE_RTC_SLOT, words, sizeof(words));
+}
+
+uint32_t otaFailStreak() {
+  uint32_t words[2] = {0, 0};
+  ESP.rtcUserMemoryRead(OTA_FAIL_RTC_SLOT, words, sizeof(words));
+  return words[0] == OTA_FAIL_MAGIC ? words[1] : 0;
+}
+
+void setOtaFailStreak(uint32_t n) {
+  uint32_t words[2] = {OTA_FAIL_MAGIC, n};
+  ESP.rtcUserMemoryWrite(OTA_FAIL_RTC_SLOT, words, sizeof(words));
+}
+
+bool otaBackedOff() {
+  return otaFailStreak() >= OTA_FAIL_BACKOFF_STREAK;
 }
 
 bool consumeOfflineFallback() {
@@ -1580,44 +1680,59 @@ void ensureSensorSecret() {
   diagLog("PAIR", "Generated personal sensor key");
 }
 
+bool villageFailToFlash(bool link) {
+  if (!link) return true;
+  g_linkFailStreak++;
+  return g_linkFailStreak == 1 || g_linkFailStreak % LINK_FAIL_LOG_EVERY == 0;
+}
+
+// Bare mode: the LED shows the link to the server, steady while reports get through, blinking otherwise.
+void updateLinkLed() {
+  if (!g_cfg.bare || g_resetHolding) return;
+  static uint32_t lastToggleMs = 0;
+  static bool blinkOn = false;
+  uint32_t now = millis();
+  bool up = isVillageConfigured() && !g_needRepair && !g_villageLastFailed && g_villageOkCount > 0 &&
+            (uint32_t)(now - g_lastVillageSuccessMs) < LINK_LED_STALE_MS;
+  if (up) {
+    setLed(true);
+    return;
+  }
+  if ((uint32_t)(now - lastToggleMs) >= LINK_LED_BLINK_MS) {
+    lastToggleMs = now;
+    blinkOn = !blinkOn;
+    setLed(blinkOn);
+  }
+}
+
+uint32_t villageHeartbeatMs() {
+  return g_cfg.bare ? LINK_HEARTBEAT_MS : HEARTBEAT_MS;
+}
+
+uint32_t villageRetryMs() {
+  const bool firstServerError = g_cfg.bare && g_linkFailStreak == 1 && g_lastVillageHttpCode >= 500;
+  return firstServerError ? 0 : RETRY_SEND_MS;
+}
+
+bool otaMayInterruptLink() {
+  if (!g_cfg.bare || !isVillageConfigured() || g_needRepair || g_villageLastFailed) return true;
+  return (uint32_t)(millis() - g_lastVillageAttemptMs) < LINK_OTA_WINDOW_MS;
+}
+
 bool sendToVillageBot(bool online) {
   if (!isVillageConfigured()) {
     g_lastVillageSuccessMs = millis();
     return true;
   }
+  const bool link = g_cfg.bare;
   if (WiFi.status() != WL_CONNECTED) {
+    if (link) closeLinkChannel();
     g_villageFailCount++;
     g_lastVillageHttpCode = -100;
     strlcpy(g_lastVillageSslErr, "wifi_disconnected", sizeof(g_lastVillageSslErr));
-    diagLog("VLG", "Skip send: WiFi down");
+    (villageFailToFlash(link) ? diagLog : serialLog)("VLG", "Skip send: WiFi down");
     return false;
   }
-
-  if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
-    g_villageFailCount++;
-    g_lastVillageHttpCode = -102;
-    strlcpy(g_lastVillageSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastVillageSslErr));
-    releaseTlsClient();
-    diagLog("VLG", "FAIL ssl='%s'", g_lastVillageSslErr);
-    return false;
-  }
-
-  HTTPClient http;
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setReuse(false);
-
-  if (!http.begin(g_tlsClient, g_villageUrl)) {
-    g_villageFailCount++;
-    g_lastVillageHttpCode = -101;
-    strlcpy(g_lastVillageSslErr, "http_begin_failed", sizeof(g_lastVillageSslErr));
-    releaseTlsClient();
-    diagLog("VLG", "http.begin failed");
-    return false;
-  }
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Meter-Token", activeVillageToken());
-  if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
 
   JsonDocument doc;
   doc["online"] = online;
@@ -1638,8 +1753,7 @@ bool sendToVillageBot(bool online) {
   static char payload[512];
   size_t len = serializeJson(doc, payload, sizeof(payload));
   if (len == 0 || len >= sizeof(payload) - 1) {
-    http.end();
-    releaseTlsClient();
+    if (link) closeLinkChannel();
     g_villageFailCount++;
     g_lastVillageHttpCode = -102;
     strlcpy(g_lastVillageSslErr, "payload_overflow", sizeof(g_lastVillageSslErr));
@@ -1647,27 +1761,92 @@ bool sendToVillageBot(bool online) {
     return false;
   }
 
-  int code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+  HTTPClient oneShot;
+  HTTPClient& http = link ? g_linkHttp : oneShot;
+  BearSSL::WiFiClientSecure& client = link ? g_linkClient : g_tlsClient;
+  int code = 0;
   String respBody;
-  if (code <= 0) {
-    captureTlsError(g_lastVillageSslErr, sizeof(g_lastVillageSslErr));
-  } else {
-    g_lastVillageSslErr[0] = '\0';
-    if (code >= 200 && code < 300) {
-      respBody = http.getString();
+  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+    const bool reused = link && g_linkOpen && g_linkClient.connected();
+    if (reused) {
+      g_linkClient.setX509Time(time(nullptr));
+    } else if (!(link ? openLinkChannel() : prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512))) {
+      g_villageFailCount++;
+      g_lastVillageHttpCode = -102;
+      strlcpy(g_lastVillageSslErr, "tls_setup_failed_no_ntp_time", sizeof(g_lastVillageSslErr));
+      releaseTlsClient();
+      (villageFailToFlash(link) ? diagLog : serialLog)("VLG", "FAIL ssl='%s'", g_lastVillageSslErr);
+      return false;
     }
+    if (!link) {
+      http.setTimeout(HTTP_TIMEOUT_MS);
+      http.setReuse(false);
+    }
+    if (!http.begin(client, g_villageUrl)) {
+      g_villageFailCount++;
+      g_lastVillageHttpCode = -101;
+      strlcpy(g_lastVillageSslErr, "http_begin_failed", sizeof(g_lastVillageSslErr));
+      releaseTlsClient();
+      (villageFailToFlash(link) ? diagLog : serialLog)("VLG", "http.begin failed");
+      return false;
+    }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Meter-Token", activeVillageToken());
+    if (g_cfg.sensor_secret[0] != '\0') http.addHeader("X-Sensor-Token", g_cfg.sensor_secret);
+
+    const uint32_t postStartMs = millis();
+    code = http.POST(reinterpret_cast<uint8_t*>(payload), len);
+    if (link && !reused) {
+      const uint32_t tookMs = millis() - postStartMs;
+      if (code > 0) {
+        g_linkOpenCount++;
+        g_linkLastHandshakeMs = tookMs;
+        if (tookMs > g_linkMaxHandshakeMs) g_linkMaxHandshakeMs = tookMs;
+      } else {
+        g_linkOpenFailCount++;
+      }
+      updateHeapStats();
+      serialLog("VLG", "Link open: %lu ms code=%d (opens=%lu fails=%lu) heap=%u block=%u", static_cast<unsigned long>(tookMs),
+                code, static_cast<unsigned long>(g_linkOpenCount), static_cast<unsigned long>(g_linkOpenFailCount),
+                ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
+    }
+    if (code <= 0) {
+      captureTlsErrorFrom(client, g_lastVillageSslErr, sizeof(g_lastVillageSslErr));
+    } else {
+      g_lastVillageSslErr[0] = '\0';
+      if (code >= 200 && code < 300) {
+        respBody = http.getString();
+      }
+    }
+    http.end();
+    if (!reused || code > 0) break;
+    closeLinkChannel();
   }
-  http.end();
-  releaseTlsClient();
 
   g_lastVillageHttpCode = code;
   bool ok = (code >= 200 && code < 300);
+  if (!link) {
+    releaseTlsClient();
+  } else if (!ok || ESP.getFreeHeap() < LINK_MIN_FREE_HEAP_BYTES) {
+    serialLog("VLG", "Link close: ok=%d heap=%u block=%u", ok ? 1 : 0, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
+    closeLinkChannel();
+  } else if (!g_linkClient.connected()) {
+    serialLog("VLG", "Link closed by peer: heap=%u", ESP.getFreeHeap());
+  }
   if (ok && sendPwAck) g_portalPwAck = false;
   if (ok) {
     g_villageOkCount++;
     g_authFailCount = 0;
     g_lastVillageSuccessMs = millis();
-    diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+    if (link) {
+      if (g_linkFailStreak > 0) {
+        diagLog("VLG", "Link back after %lu failed sends", static_cast<unsigned long>(g_linkFailStreak));
+        g_linkFailStreak = 0;
+      }
+      serialLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+    } else {
+      diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
+    }
     markProvisioned();
 
     if (respBody.length() > 0 && respBody.length() < 1024) {
@@ -1690,7 +1869,11 @@ bool sendToVillageBot(bool online) {
         if (respDoc["setup_window"] | false) g_setupWindowRequested = true;
         if ((otaVer[0] != '\0' && isNewerVersion(otaVer, FW_VERSION)) || otaForce) {
           g_otaForceRequested = true;
-          diagLog("OTA", "Server requested OTA (remote=%s force=%d)", otaVer, otaForce ? 1 : 0);
+          if (!g_otaRequestLogged) {
+            g_otaRequestLogged = true;
+            diagLog("OTA", "Server requested OTA (remote=%s force=%d backoff=%d)", otaVer, otaForce ? 1 : 0,
+                    otaBackedOff() ? 1 : 0);
+          }
         }
       }
     }
@@ -1705,7 +1888,7 @@ bool sendToVillageBot(bool online) {
     } else {
       g_authFailCount = 0;
     }
-    diagLog("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
+    (villageFailToFlash(link) ? diagLog : serialLog)("VLG", "FAIL on=%d -> %d ssl='%s' (fail=%lu)",
             online ? 1 : 0, code, g_lastVillageSslErr, static_cast<unsigned long>(g_villageFailCount));
   }
   return ok;
@@ -1801,8 +1984,15 @@ void maybeUploadLogs() {
   if (!g_mainsState && g_mainsOffSinceMs != 0 &&
       (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) return;
   // Never let an upload push back the next heartbeat.
-  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS) return;
-  if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
+  uint32_t sinceHeartbeat = (uint32_t)(now - g_lastVillageAttemptMs);
+  if (g_cfg.bare ? sinceHeartbeat >= LINK_LOG_UPLOAD_WINDOW_MS
+                 : sinceHeartbeat >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (g_linkOpen) {
+    g_lastLogUploadMs = now;
+    closeLinkChannel();
+  }
+  if (ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
 
   g_lastLogUploadMs = now;
   g_logChunk = static_cast<char*>(malloc(LOG_UPLOAD_CHUNK_BYTES + 1));
@@ -1833,6 +2023,7 @@ void maybeUploadLogs() {
 
 bool requestVillagePairing() {
   if (WiFi.status() != WL_CONNECTED) return false;
+  closeLinkChannel();
   if (ESP.getFreeHeap() < MIN_FREE_HEAP_BYTES) return false;
 
   if (!prepareTlsClient(RENDER_ROOTS_PEM, 1024, 512)) {
@@ -2160,6 +2351,7 @@ void checkAndApplyOta() {
   }
 
   if (!isNewerVersion(remoteVer, FW_VERSION)) {
+    setOtaFailStreak(0);
     diagLog("OTA", "Up to date (local=v%s, remote=v%s)", FW_VERSION, remoteVer);
     startDiagServer();
     return;
@@ -2312,6 +2504,7 @@ void checkAndApplyOta() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
   if (otaOk) {
+    setOtaFailStreak(0);
     diagLog("OTA", "Update v%s OK -> rebooting", remoteVer);
     Serial.flush();
     delay(500);
@@ -2323,7 +2516,9 @@ void checkAndApplyOta() {
     static char escapedErr[128];
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
-    diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
+    uint32_t streak = otaFailStreak() + 1;
+    setOtaFailStreak(streak);
+    diagLog("OTA", "Update failed (%d): %s streak=%u", errCode, escapedErr, streak);
     setLed(g_mainsState);
 
     if (isTelegramConfigured()) {
@@ -2346,7 +2541,14 @@ void checkSystemHealth() {
   updateHeapStats();
   uint32_t freeHeap = ESP.getFreeHeap();
 
-  if (freeHeap < MIN_FREE_HEAP_BYTES) {
+  // The open link keeps its TLS session in memory: judge it by its own floor, the board without it by the usual one.
+  if (g_linkOpen && freeHeap < LINK_MIN_FREE_HEAP_BYTES) {
+    serialLog("VLG", "Link close: heap=%u", freeHeap);
+    closeLinkChannel();
+    freeHeap = ESP.getFreeHeap();
+  }
+
+  if (!g_linkOpen && freeHeap < MIN_FREE_HEAP_BYTES) {
     diagLog("WDT", "Low heap (%u < %u) -> restart", freeHeap, MIN_FREE_HEAP_BYTES);
     Serial.flush();
     delay(200);
@@ -2475,8 +2677,8 @@ void setup() {
     otaMark = 0;
     ESP.rtcUserMemoryWrite(OTA_RTC_SLOT, &otaMark, sizeof(otaMark));
   }
-  if (g_otaFreshBoot || resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST ||
-      resetCode == REASON_EXCEPTION_RST) {
+  bool crashed = resetCode == REASON_WDT_RST || resetCode == REASON_SOFT_WDT_RST || resetCode == REASON_EXCEPTION_RST;
+  if (g_otaFreshBoot || (crashed && !otaBackedOff())) {
     diagLog("OTA", "Early update check");
     checkAndApplyOtaFrom(freshChannel);
   }
@@ -2492,6 +2694,7 @@ void setup() {
 
   // Initial notifications
   g_lastVillageSuccessMs = millis();
+  if (g_cfg.bare) setLed(false);
   g_villageLastFailed = !sendToVillageBot(g_mainsState);
   g_villagePendingSend = false;
   g_lastVillageAttemptMs = millis();
@@ -2548,12 +2751,13 @@ void loop() {
   if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
-    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? RETRY_SEND_MS : HEARTBEAT_MS);
+    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? villageRetryMs() : villageHeartbeatMs());
     if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
     }
     if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+      if (g_cfg.bare && g_villageLastFailed) setLed(false);  // a send can block for seconds: never show a stale "link up"
       bool ok = sendToVillageBot(g_mainsState);
       g_villageLastFailed = !ok;
       g_villagePendingSend = false;
@@ -2570,10 +2774,15 @@ void loop() {
     }
   }
 
+  updateLinkLed();
   maybeUploadLogs();
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
+  if (!otaMayInterruptLink()) {
+    yield();
+    return;
+  }
   if (g_manualOtaChannel != OTA_CHANNEL_NONE) {
     int8_t channel = g_manualOtaChannel;
     g_manualOtaChannel = OTA_CHANNEL_NONE;
@@ -2581,7 +2790,7 @@ void loop() {
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
     checkAndApplyOtaFrom(channel);
-  } else if (g_otaForceRequested) {
+  } else if (g_otaForceRequested && !otaBackedOff()) {
     g_otaForceRequested = false;
     if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
       g_otaInitialDone = true;
@@ -2590,13 +2799,15 @@ void loop() {
       checkAndApplyOta();
     }
   } else if (!g_otaInitialDone && (uint32_t)(now - g_bootMs) >= OTA_INITIAL_DELAY_MS) {
+    g_otaForceRequested = false;
     g_otaInitialDone = true;
     g_lastOtaCheckMs = now;
-    checkAndApplyOta();
+    if (!otaBackedOff()) checkAndApplyOta();
   } else if (g_otaInitialDone && (uint32_t)(now - g_lastOtaCheckMs) >= OTA_INTERVAL_MS) {
     g_lastOtaCheckMs = now;
     checkAndApplyOta();
   }
 
+  updateLinkLed();
   yield();
 }

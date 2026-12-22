@@ -35,7 +35,7 @@ class Board(NamedTuple):
 
 BOARDS = {
     "esp32": Board("esp32/light_sensor_esp32_opto", "esp32:esp32:esp32:PartitionScheme=default", (), "esp32", "esp32:esp32", "2.0.17"),
-    "esp8266": Board("esp8266/light_sensor_esp8266_opto", "esp8266:esp8266:nodemcuv2:eesz=4M1M", (), None, "esp8266:esp8266", "3.1.2"),
+    "esp8266": Board("esp8266/light_sensor_esp8266_opto", "esp8266:esp8266:nodemcuv2:xtal=160,eesz=4M1M", (), None, "esp8266:esp8266", "3.1.2"),
     "esp32c3": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs", (), "esp32c3", "esp32:esp32", "3.3.13", True, True),
     "esp32c6xiao": Board("esp32cx/light_sensor_esp32cx_pzem", "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc", XIAO_MIN_SPIFFS, "esp32c6", "esp32:esp32", "3.3.13", True, True),
 }
