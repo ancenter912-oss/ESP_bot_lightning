@@ -17,6 +17,10 @@
 #endif
 #include "ota_pubkey.h"
 
+#if F_CPU != 160000000L
+#error "Build with xtal=160: at 80 MHz the TLS certificate check can outlast the software watchdog"
+#endif
+
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
