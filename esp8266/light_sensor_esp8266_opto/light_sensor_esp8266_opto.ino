@@ -24,7 +24,7 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.45";
+static const char* FW_VERSION = "1.0.46";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
@@ -65,6 +65,7 @@ static const uint8_t AUTH_FAIL_REPAIR_COUNT = 5;
 static const uint32_t HEARTBEAT_MS = 10000;                // 10 sec village heartbeat (3x margin under the bot's 30s stale limit)
 static const uint32_t LINK_HEARTBEAT_MS = 2500;
 static const uint32_t LINK_LOG_UPLOAD_WINDOW_MS = 1000;
+static const uint32_t LINK_OTA_WINDOW_MS = 300;
 static const uint32_t LINK_MIN_FREE_HEAP_BYTES = 8000;  // an open link holds ~14.5 KB: about 11.5 KB stays free
 static const uint32_t LINK_FAIL_LOG_EVERY = 60;
 static const uint32_t LINK_LED_STALE_MS = 3 * LINK_HEARTBEAT_MS;  // bare mode: LED steady while the last OK is this fresh
@@ -1708,6 +1709,16 @@ uint32_t villageHeartbeatMs() {
   return g_cfg.bare ? LINK_HEARTBEAT_MS : HEARTBEAT_MS;
 }
 
+uint32_t villageRetryMs() {
+  const bool firstServerError = g_cfg.bare && g_linkFailStreak == 1 && g_lastVillageHttpCode >= 500;
+  return firstServerError ? 0 : RETRY_SEND_MS;
+}
+
+bool otaMayInterruptLink() {
+  if (!g_cfg.bare || !isVillageConfigured() || g_needRepair || g_villageLastFailed) return true;
+  return (uint32_t)(millis() - g_lastVillageAttemptMs) < LINK_OTA_WINDOW_MS;
+}
+
 bool sendToVillageBot(bool online) {
   if (!isVillageConfigured()) {
     g_lastVillageSuccessMs = millis();
@@ -2740,7 +2751,7 @@ void loop() {
   if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
-    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? RETRY_SEND_MS : villageHeartbeatMs());
+    uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? villageRetryMs() : villageHeartbeatMs());
     if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
@@ -2768,6 +2779,10 @@ void loop() {
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
+  if (!otaMayInterruptLink()) {
+    yield();
+    return;
+  }
   if (g_manualOtaChannel != OTA_CHANNEL_NONE) {
     int8_t channel = g_manualOtaChannel;
     g_manualOtaChannel = OTA_CHANNEL_NONE;
