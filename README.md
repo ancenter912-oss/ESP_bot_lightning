@@ -241,7 +241,7 @@ A shorted `D4` at boot also opens the portal. Do not hold `BOOT` while applying 
 
 ## Network and security
 
-- **Heartbeat:** ESP32 reports every 90 s, ESP8266 every 10 s (keeps it inside the bot's 30 s staleness limit). On a network error ESP32 retries after 15 s, ESP8266 after 5 s; pairing requests and `401/403/429` responses back off for 90 s.
+- **Heartbeat:** ESP32 reports every 90 s, ESP8266 every 10 s (keeps it inside the bot's 30 s staleness limit). An ESP8266 in bare mode (no optocoupler) reports every 2.5 s over one kept-open TLS connection, which closes before any other TLS work; its routine reports do not go to `/diag.log`. On a network error ESP32 retries after 15 s, ESP8266 after 5 s; pairing requests and `401/403/429` responses back off for 90 s.
 - **TLS:** requests to Render (bot) and Telegram verify pinned root certificates (`tls_roots.h`). ESP8266 takes time from NTP, falling back to the HTTP `Date` header when NTP is blocked. OTA downloads from GitHub are not pinned; they are protected by the image signature instead.
 - **Signed OTA:** each `firmware.bin` has a `firmware.bin.sig`; the board checks it with `ota_pubkey.h` before applying an update. CI refuses to publish without the `OTA_SIGNING_KEY` secret.
 - **OTA threat model:** GitHub is reached without certificate pinning (`setInsecure()`), so authenticity rests only on the RSA-2048 signature over `<version>\n<firmware>`. The signature is verified over the whole image before it is activated (ESP32 before `Update.end(true)`, ESP8266 the same; a bad image is discarded). The version is part of the signed message and must be newer than the running `FW_VERSION`, so replaying an older signed image is refused. What is not covered: a man-in-the-middle can still block updates, and there is a single public key without revocation, so a leaked signing key cannot be withdrawn from boards already in the field.
@@ -296,7 +296,8 @@ The tester runs 7 steps: connectivity and memory, HTTP, 220 V appearing and disa
 | :--- | :--- |
 | Optocoupler output | `D5` (`GPIO14`), active `LOW` |
 | Wi-Fi portal | `D6` (`GPIO12`) or `FLASH`: release after 5 s; after 15 s — factory reset |
-| LED | `D4` (`GPIO2`), active `LOW` |
+| LED | `D4` (`GPIO2`), active `LOW`; in bare mode steady while reports reach the server, blinking (0.5 s) when they do not |
+| Supercapacitor mode (`MODE cap` or the portal checkbox) | `D5` reads the charger's 5 V through a 10 kΩ / 15 kΩ divider, `HIGH` = power is there. After 0.4 s without it the board sends "power lost" every 2 s until the charge runs out. It reports nothing until it has seen 5 V once since boot |
 | No-solder test (NodeMCU v3) | `D5` ↔ `G` — 8th and 7th from the top on the right row; do not touch `3V` |
 
 - Flashing: `tools\flash_esp.bat --cli --board esp8266 --port COM4` or the web flasher (ESP8266 tab). File `esp8266/firmware.bin` → `0x0`.

@@ -11,6 +11,7 @@
 #include <WiFiManager.h>
 #include <PZEM004Tv30.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
 #include <esp_ota_ops.h>
 #include <Preferences.h>
 #include <mbedtls/md.h>
@@ -32,9 +33,10 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "3.0.0";
+static const char* FW_VERSION = "3.1.0";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP32-PZEM";
+static const char* SENSOR_SOURCE_CAP = "ESP32-Cap";  // no PZEM, supercapacitor backup: reports the loss of its 5 V supply
 
 // ============================================================================
 // Polarity (pins per board in board_pins.h)
@@ -77,6 +79,16 @@ static_assert(PZEM_POLL_MS > 250, "PZEM library serves a 200 ms cached frame; fa
 // ============================================================================
 static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec confirmation for 220V_ON
 static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of PZEM silence / low V before 220V_OFF
+static const uint32_t CAP_OFF_DEBOUNCE_MS = 400;           // supercapacitor mode: the charge lasts seconds, so report at once
+static const uint32_t CAP_HEARTBEAT_MS = 15000;            // half of the server's 30 sec stale limit
+static const uint32_t CAP_OFF_INTERVAL_MS = 2000;          // repeat "power lost" while on the charge left
+static const uint32_t CAP_OFF_RETRY_MS = 500;
+static const uint32_t CAP_OFF_HTTP_TIMEOUT_MS = 3000;
+static const uint32_t CAP_TLS_TIMEOUT_SEC = 20;
+static const uint32_t CAP_OFF_TLS_TIMEOUT_SEC = 5;
+static const uint32_t CAP_BACKUP_MS = 30000;               // keep trying this long, then sleep until 5 V is back
+static const uint8_t CAP_OFF_ENOUGH = 3;                   // delivered reports after which the rest of the charge is saved
+static const uint32_t CAP_SENSE_HOLD_MS = 60;              // one HIGH this recent means 5 V is there
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
@@ -238,6 +250,7 @@ struct UserConfig {
   char portal_password[64] = "";  // per-board, generated on first use; the bot may replace it
   char household_code[16] = "";   // cabinet code typed in the setup portal; sent until the server answers
   bool beta = false;              // beta OTA channel
+  bool cap = false;               // no PZEM: a board on a supercapacitor that watches its own 5 V supply
   uint16_t tg_live_sec = DEFAULT_TG_LIVE_SEC;
   int32_t tg_live_msg_id = 0;
   uint16_t volts_low = DEFAULT_VOLTS_LOW;
@@ -274,6 +287,9 @@ bool g_diagServerRunning = false;
 bool g_mainsState = false;
 bool g_candidateState = false;
 uint32_t g_candidateSinceMs = 0;
+bool g_capPowerSeen = false;         // supercapacitor mode: 5 V was seen since boot, so the reading can be trusted
+uint32_t g_capHighMs = 0;            // millis() of the latest HIGH on the sense pin
+uint8_t g_capOffDelivered = 0;       // "power lost" reports the server accepted in this outage
 uint32_t g_mainsOffSinceMs = 0;      // millis() when 220V_OFF was confirmed (0 = mains ON)
 uint32_t g_mainsGlitchCount = 0;     // dropouts that recovered before OFF_DEBOUNCE_MS
 uint32_t g_lastGlitchMs = 0;         // duration of the latest such dropout
@@ -283,6 +299,11 @@ bool g_villageLastFailed = false;
 uint32_t g_lastVillageAttemptMs = 0;
 uint32_t g_lastVillageSuccessMs = 0;
 uint32_t g_wifiDisconnectedSinceMs = 0;
+
+// LED patterns of the supercapacitor mode; the timer draws them, LED_STEADY leaves the pin alone
+enum : uint8_t { LED_STEADY, LED_NO_WIFI, LED_NO_SERVER };
+volatile uint8_t g_ledPattern = LED_STEADY;
+esp_timer_handle_t g_ledTimer = nullptr;
 
 uint32_t g_bootMs = 0;
 bool g_otaInitialDone = false;
@@ -366,6 +387,32 @@ float mainsVolts() {
   return pzemOk() ? g_pzemLast.v : 0.0f;
 }
 
+bool readCapSupply() {
+  uint32_t now = millis();
+  if (digitalRead(PIN_SUPPLY_SENSE) == HIGH) {
+    g_capPowerSeen = true;
+    g_capHighMs = now;
+    return true;
+  }
+  return g_capPowerSeen && (uint32_t)(now - g_capHighMs) < CAP_SENSE_HOLD_MS;
+}
+
+// Running on the charge left: every second counts, only "power lost" may be sent.
+bool onBackupCharge() {
+  return g_cfg.cap && g_capPowerSeen && (!g_mainsState || !g_candidateState);
+}
+
+// A supercapacitor board that has not seen 5 V since boot is either not wired or powered over USB:
+// it stays silent rather than report a state it does not know.
+bool mainsKnown() {
+  return !g_cfg.cap || g_capPowerSeen;
+}
+
+uint32_t villageHeartbeatMs() {
+  if (onBackupCharge()) return CAP_OFF_INTERVAL_MS;
+  return g_cfg.cap ? CAP_HEARTBEAT_MS : HEARTBEAT_MS;
+}
+
 struct TelemetrySample {
   uint32_t t;
   float v;
@@ -387,8 +434,52 @@ int g_telemetryHttpCode = 0;
 // ============================================================================
 // Helpers & Persistent Diagnostic Logger (LittleFS rotating /diag.log)
 // ============================================================================
-void setLed(bool on) {
+void writeLed(bool on) {
   digitalWrite(PIN_LED, (on != LED_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+void setLed(bool on) {
+  g_ledPattern = LED_STEADY;
+  writeLed(on);
+}
+
+// Runs from a timer, so the pattern keeps its rhythm while a send blocks loop().
+void onLedTimer(void*) {
+  static uint8_t lastPattern = LED_STEADY;
+  static uint8_t tick = 0;
+  const uint8_t pattern = g_ledPattern;
+  if (pattern != lastPattern) {
+    lastPattern = pattern;
+    tick = 0;
+  }
+  if (pattern == LED_STEADY) return;
+  if (pattern == LED_NO_WIFI) {
+    writeLed(tick < 10);
+  } else {
+    writeLed(tick == 0 || tick == 3);
+  }
+  tick = (tick + 1) % 20;  // both patterns repeat every 2 s
+}
+
+void startLedTimer() {
+  esp_timer_create_args_t args = {};
+  args.callback = onLedTimer;
+  args.name = "led";
+  if (esp_timer_create(&args, &g_ledTimer) == ESP_OK) esp_timer_start_periodic(g_ledTimer, 100000ULL);
+}
+
+// PZEM mode: on = mains present. Supercapacitor mode: on = the server takes the reports,
+// slow blinking = no Wi-Fi, double flashes = Wi-Fi without the server, off = no 5 V.
+void showStatusLed() {
+  if (!g_cfg.cap || !g_mainsState || onBackupCharge()) {
+    setLed(g_mainsState && !onBackupCharge());
+  } else if (WiFi.status() != WL_CONNECTED) {
+    g_ledPattern = LED_NO_WIFI;
+  } else if (!isVillageConfigured() || g_needRepair || g_villageOkCount == 0 || g_villageLastFailed) {
+    g_ledPattern = LED_NO_SERVER;
+  } else {
+    setLed(true);
+  }
 }
 
 void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
@@ -399,7 +490,7 @@ void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
     delay(offMs);
     yield();
   }
-  setLed(g_mainsState);
+  showStatusLed();
 }
 
 bool isResetCfgPressed() {
@@ -754,6 +845,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            "sensor_label: %s\n"
            "uptime_sec: %lu\n"
            "mains_220v: %s\n"
+           "mode: %s\n"
            "mains_volts: %.0f V\n"
            "pzem_ok: %s (last_reply=%ld s ago, reads ok=%lu fail=%lu)\n"
            "pzem_last: %.1f V | %.3f A | %.1f W | %.3f kWh | %.1f Hz | pf %.2f\n"
@@ -772,7 +864,8 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            g_sensorId,
            activeSensorLabel(),
            static_cast<unsigned long>(millis() / 1000UL),
-           g_mainsState ? "ON" : "OFF",
+           !mainsKnown() ? "UNKNOWN" : g_mainsState ? "ON" : "OFF",
+           g_cfg.cap ? "cap (supercapacitor)" : "pzem",
            mainsVolts(),
            pzemOk() ? "true" : "false",
            pzemAgeSec,
@@ -1123,6 +1216,7 @@ bool loadConfig() {
   strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
   strlcpy(g_cfg.household_code, doc["household_code"] | "", sizeof(g_cfg.household_code));
   g_cfg.beta = doc["beta"] | false;
+  g_cfg.cap = PIN_SUPPLY_SENSE != PIN_NONE && (doc["cap"] | false);
   g_cfg.tg_live_sec = doc["tg_live_sec"] | DEFAULT_TG_LIVE_SEC;
   g_cfg.tg_live_msg_id = doc["tg_live_msg_id"] | 0;
   g_cfg.volts_low = doc["volts_low"] | DEFAULT_VOLTS_LOW;
@@ -1149,6 +1243,7 @@ bool saveConfig() {
   doc["portal_password"] = g_cfg.portal_password;
   doc["household_code"] = g_cfg.household_code;
   doc["beta"] = g_cfg.beta;
+  doc["cap"] = g_cfg.cap;
   doc["tg_live_sec"] = g_cfg.tg_live_sec;
   doc["tg_live_msg_id"] = g_cfg.tg_live_msg_id;
   doc["volts_low"] = g_cfg.volts_low;
@@ -1261,6 +1356,20 @@ bool setTelegramChat(const char* value) {
   return true;
 }
 
+// Returns false when this board has no supply sense pin.
+bool setCapMode(bool cap) {
+  if (cap && PIN_SUPPLY_SENSE == PIN_NONE) return false;
+  if (g_cfg.cap == cap) return true;
+  g_cfg.cap = cap;
+  g_capPowerSeen = false;  // the first sight of 5 V sends the state
+  g_capOffDelivered = 0;
+  g_telemetryCount = 0;
+  g_candidateState = g_mainsState;
+  g_candidateSinceMs = millis();
+  diagLog("CFG", "Mode -> %s", cap ? "cap (supercapacitor)" : "pzem");
+  return true;
+}
+
 void handleProvisionCommand(const char* cmd) {
   if (strncasecmp(cmd, "SERVER ", 7) == 0) {
     bool ok = setServer(cmd + 7);
@@ -1274,6 +1383,9 @@ void handleProvisionCommand(const char* cmd) {
     applyEndpoints();
     bool ok = saveConfig();
     Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
+  } else if (strcasecmp(cmd, "MODE cap") == 0 || strcasecmp(cmd, "MODE pzem") == 0) {
+    bool ok = setCapMode(strcasecmp(cmd, "MODE cap") == 0) && saveConfig();
+    Serial.printf("[CFG] %s MODE %s\n", ok ? "OK" : "ERR", g_cfg.cap ? "cap" : "pzem");
   } else if (strncasecmp(cmd, "TGBOT ", 6) == 0) {
     bool ok = setTelegramToken(cmd + 6) && saveConfig();
     Serial.printf("[CFG] %s TGBOT\n", ok ? "OK" : "ERR");
@@ -1411,7 +1523,7 @@ uint8_t pollResetButton() {
   }
   if (!g_resetHolding) return 0;
   g_resetHolding = false;
-  setLed(g_mainsState);
+  showStatusLed();
   uint32_t held = now - g_resetHoldStartMs;
   if (held >= STUCK_HOLD_MS || held < RESET_HOLD_MS) return 0;
   return held >= FACTORY_HOLD_MS ? 2 : 1;
@@ -1658,6 +1770,11 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       15,
       "autocapitalize='characters' autocomplete='off'");
   wm.addParameter(&pHouseCode);
+  char capAttrs[40];
+  strlcpy(capAttrs, g_cfg.cap ? "type='checkbox' checked" : "type='checkbox'", sizeof(capAttrs));
+  WiFiManagerParameter pCap("cap", "Плата с ионистором (без PZEM, сама сообщает о пропаже 5 В, контакт 3)", "1", 1,
+                            capAttrs, WFM_LABEL_AFTER);
+  if (PIN_SUPPLY_SENSE != PIN_NONE) wm.addParameter(&pCap);
   WiFiManagerParameter pTgSection(
       "<div class='sec-title'>2. Напряжение в Telegram (необязательно)</div>"
       "<div class='hint'>Токен своего бота из @BotFather и ваш chat ID. Перед этим нажмите Start в своём боте. "
@@ -1689,6 +1806,11 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
     bool pwOk = setPortalPasswordFromForm(pBoardPw.getValue());
     setHouseCodeFromForm(pHouseCode.getValue());
+    if (PIN_SUPPLY_SENSE != PIN_NONE) {
+      setCapMode(strcmp(pCap.getValue(), "1") == 0);
+      strlcpy(capAttrs, g_cfg.cap ? "type='checkbox' checked" : "type='checkbox'", sizeof(capAttrs));
+      pCap.setValue("1", 1);
+    }
     if (pTgToken.getValue()[0] != '\0' && !setTelegramToken(pTgToken.getValue())) {
       diagLog("CFG", "Telegram token rejected: wrong format");
     }
@@ -1768,6 +1890,13 @@ bool sendToVillageBot(bool online) {
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.setReuse(false);
+  if (g_cfg.cap) {
+    g_tlsClient.setHandshakeTimeout(online ? CAP_TLS_TIMEOUT_SEC : CAP_OFF_TLS_TIMEOUT_SEC);
+    if (!online) {
+      http.setTimeout(CAP_OFF_HTTP_TIMEOUT_MS);
+      http.setConnectTimeout(CAP_OFF_HTTP_TIMEOUT_MS);
+    }
+  }
 
   if (!http.begin(g_tlsClient, g_villageUrl)) {
     g_villageFailCount++;
@@ -1786,7 +1915,7 @@ bool sendToVillageBot(bool online) {
   doc["online"] = online;
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
-  doc["source"] = SENSOR_SOURCE;
+  doc["source"] = g_cfg.cap ? SENSOR_SOURCE_CAP : SENSOR_SOURCE;
   doc["fw_version"] = FW_VERSION;
   doc["glitch_count"] = g_mainsGlitchCount;
   doc["last_glitch_ms"] = g_lastGlitchMs;
@@ -1794,7 +1923,7 @@ bool sendToVillageBot(bool online) {
   doc["ota_channel"] = g_cfg.beta ? "beta" : "stable";
   doc["uptime_sec"] = static_cast<uint32_t>(esp_timer_get_time() / 1000000ULL);
   doc["reset_reason"] = g_bootResetReason;
-  doc["pzem_ok"] = pzemOk();
+  if (!g_cfg.cap) doc["pzem_ok"] = pzemOk();
   const bool sendPwAck = g_portalPwAck;
   if (sendPwAck) doc["portal_pw_ack"] = true;
   if (g_cfg.household_code[0] != '\0') doc["household_code"] = g_cfg.household_code;
@@ -1824,6 +1953,10 @@ bool sendToVillageBot(bool online) {
     g_lastVillageSuccessMs = millis();
     diagLog("VLG", "POST on=%d -> %d (ok=%lu)", online ? 1 : 0, code, static_cast<unsigned long>(g_villageOkCount));
     markProvisioned();
+    if (g_cfg.cap && !online) {
+      if (g_capOffDelivered < 255) g_capOffDelivered++;
+      WiFi.setSleep(true);  // the news is out: stretch the charge left for the repeats
+    }
 
     if (respBody.length() > 0 && respBody.length() < 1024) {
       JsonDocument respDoc;
@@ -1947,6 +2080,7 @@ bool postLogChunk() {
 }
 
 void maybeUploadLogs() {
+  if (!mainsKnown() || onBackupCharge()) return;
   if (!g_fsMounted || !g_logUploadAllowed || !isVillageConfigured()) return;
   if (g_villageLastFailed || g_villagePendingSend || g_candidateState != g_mainsState) return;
   uint32_t now = millis();
@@ -1954,7 +2088,7 @@ void maybeUploadLogs() {
   if (!g_mainsState && g_mainsOffSinceMs != 0 &&
       (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) return;
   // Never let an upload push back the next heartbeat.
-  if ((uint32_t)(now - g_lastVillageAttemptMs) >= HEARTBEAT_MS - LOG_UPLOAD_TIMEOUT_MS * 2) return;
+  if ((uint32_t)(now - g_lastVillageAttemptMs) >= villageHeartbeatMs() - LOG_UPLOAD_TIMEOUT_MS * 2) return;
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < MIN_OTA_FREE_HEAP_BYTES) return;
 
   g_lastLogUploadMs = now;
@@ -1985,7 +2119,7 @@ float pzemField(float x, float scale, float maxValue) {
 }
 
 void pollPzem(bool force = false) {
-  if (g_pzem == nullptr) return;
+  if (g_pzem == nullptr || g_cfg.cap) return;
   uint32_t now = millis();
   uint32_t wait = pzemOk() ? PZEM_POLL_MS : PZEM_SILENT_POLL_MS;
   if (!force && g_pzemLastPollMs != 0 && (uint32_t)(now - g_pzemLastPollMs) < wait) return;
@@ -2352,6 +2486,8 @@ void formatTelegramLive(char* msg, size_t size) {
   char voltsLine[128];
   if (!g_mainsState) {
     snprintf(voltsLine, sizeof(voltsLine), "🌑 <b>Сети нет</b>");
+  } else if (g_cfg.cap) {
+    snprintf(voltsLine, sizeof(voltsLine), "⚡ <b>Сеть есть</b>");
   } else if (volts <= 0.0f) {
     snprintf(voltsLine, sizeof(voltsLine), "⚡ Сеть есть, вольтметр не даёт сигнала");
   } else {
@@ -2363,6 +2499,7 @@ void formatTelegramLive(char* msg, size_t size) {
 }
 
 void updateTelegramLive() {
+  if (!mainsKnown() || onBackupCharge()) return;
   if (g_cfg.tg_live_sec == 0 || !isTelegramConfigured() || WiFi.status() != WL_CONNECTED) return;
   uint32_t interval = g_tgLiveFailing ? TG_LIVE_RETRY_MS : g_cfg.tg_live_sec * 1000UL;
   bool forced = g_tgLiveForce && !g_tgLiveFailing;
@@ -2786,7 +2923,7 @@ void checkAndApplyOta() {
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
-    setLed(g_mainsState);
+    showStatusLed();
 
     if (isTelegramConfigured()) {
       char msg[320];
@@ -2805,6 +2942,7 @@ void checkAndApplyOta() {
 // Software Watchdog (Heap & Village Delivery Health)
 // ============================================================================
 void checkSystemHealth() {
+  if (onBackupCharge()) return;  // a restart would burn the charge left; it lasts 30 sec at most
   if (g_otaPendingVerify && millis() >= OTA_CONFIRM_DEADLINE_MS) {
     diagLog("OTA", "Image not confirmed in time -> restart to roll back");
     Serial.flush();
@@ -2882,6 +3020,25 @@ void handleSetupWindowRequest() {
   g_villagePendingSend = true;
 }
 
+// Deep sleep keeps the charge for the next outage and ends in a clean boot when 5 V returns.
+// Without it the board would run down into a brown-out restart loop.
+void enterBackupSleep(const char* why) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  diagLog("CAP", "Sleep until 5 V is back: %s", why);
+  stopDiagServer();
+  releaseTlsClient();
+  if (g_ledTimer != nullptr) esp_timer_stop(g_ledTimer);
+  setLed(false);
+  WiFi.mode(WIFI_OFF);
+  Serial.flush();
+  if (digitalRead(PIN_SUPPLY_SENSE) == HIGH) ESP.restart();
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_SUPPLY_SENSE, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  esp_deep_sleep_start();
+#else
+  (void)why;
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -2890,8 +3047,10 @@ void setup() {
 
   if (PIN_RESET_CFG != PIN_NONE) pinMode(PIN_RESET_CFG, INPUT_PULLUP);
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
+  if (PIN_SUPPLY_SENSE != PIN_NONE) pinMode(PIN_SUPPLY_SENSE, INPUT);  // external divider, no pull-up
   pinMode(PIN_LED, OUTPUT);
   setLed(false);
+  startLedTimer();
   // Built here, not as a global: the constructor calls Serial1.begin(9600, SERIAL_8N1, rx, tx).
   g_pzem = new PZEM004Tv30(Serial1, PIN_PZEM_RX, PIN_PZEM_TX);
 #if defined(ARDUINO_XIAO_ESP32C6)
@@ -2915,6 +3074,10 @@ void setup() {
   loadLogCursor();
   diagLog("BOOT", "v%s id=%s reason='%s' info='%s'",
           FW_VERSION, g_sensorId, g_bootResetReason, g_bootResetInfo);
+  if (g_cfg.cap && (resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_DEEPSLEEP) &&
+      digitalRead(PIN_SUPPLY_SENSE) == LOW) {
+    enterBackupSleep("booted without 5 V");
+  }
   detectPendingImage();
   if (g_otaPendingVerify) diagLog("OTA", "New image awaits confirmation");
   diagLog("CFG", "server=%s village='%s' channel=%s", g_cfg.server[0] ? g_cfg.server : DEFAULT_SERVER,
@@ -2956,21 +3119,23 @@ void setup() {
     delay(250);
     pollPzem(true);
   }
-  g_mainsState = pzemMainsRaw();
+  g_mainsState = g_cfg.cap ? readCapSupply() : pzemMainsRaw();
   g_candidateState = g_mainsState;
   g_candidateSinceMs = millis();
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
-  setLed(g_mainsState);
+  showStatusLed();
 
-  diagLog("MAINS", "Initial=%s volts=%.0f", g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
+  diagLog("MAINS", "Initial=%s volts=%.0f", !mainsKnown() ? "UNKNOWN (no 5 V on the sense pin)" : g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
   // Initial notifications
   g_lastVillageSuccessMs = millis();
-  g_villageLastFailed = !sendToVillageBot(g_mainsState);
-  g_villagePendingSend = false;
-  g_lastVillageAttemptMs = millis();
-
-  notifyPersonalBoot(g_mainsState);
+  if (mainsKnown()) {
+    g_villageLastFailed = !sendToVillageBot(g_mainsState);
+    g_villagePendingSend = false;
+    g_lastVillageAttemptMs = millis();
+    // 5 V may have gone during the first send: then the news comes before the greeting.
+    if (!g_cfg.cap || digitalRead(PIN_SUPPLY_SENSE) == HIGH) notifyPersonalBoot(g_mainsState);
+  }
 
   g_bootMs = millis();
   g_otaInitialDone = false;
@@ -2989,12 +3154,25 @@ void loop() {
 
   // 1. Poll PZEM-004T v3 and debounce mains state (3 sec ON / 10 sec OFF)
   pollPzem();
-  bool rawMains = pzemMainsRaw();
-  bool offConfirmedByReads = (g_pzemFailStreak >= PZEM_SILENT_FAILS) ||
+  const bool wasKnown = mainsKnown();
+  bool rawMains = g_cfg.cap ? readCapSupply() : pzemMainsRaw();
+  bool offConfirmedByReads = g_cfg.cap || (g_pzemFailStreak >= PZEM_SILENT_FAILS) ||
                              (g_pzemLastReadOk && g_pzemLast.v < PZEM_MAINS_ON_VOLTS);
   uint32_t now = millis();
 
-  if (rawMains != g_candidateState) {
+  if (!wasKnown && mainsKnown()) {
+    // First sight of 5 V since boot: there is no earlier state to debounce against.
+    g_mainsState = g_candidateState = true;
+    g_mainsOffSinceMs = 0;
+    g_candidateSinceMs = now;
+    g_villagePendingSend = true;
+    showStatusLed();
+    diagLog("MAINS", "5 V seen on the sense pin -> 220V_ON");
+  }
+
+  if (!mainsKnown()) {
+    // Nothing to debounce: the board does not know its supply yet.
+  } else if (rawMains != g_candidateState) {
     // A dropout that never reached OFF_DEBOUNCE_MS: count and log it so periodic glitches can be traced.
     if (rawMains && g_mainsState && !g_candidateState) {
       uint32_t lostMs = (uint32_t)(now - g_candidateSinceMs);
@@ -3008,36 +3186,53 @@ void loop() {
     g_candidateState = rawMains;
     g_candidateSinceMs = now;
   } else if (g_candidateState != g_mainsState &&
-             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : OFF_DEBOUNCE_MS) &&
+             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : g_cfg.cap ? CAP_OFF_DEBOUNCE_MS : OFF_DEBOUNCE_MS) &&
              (g_candidateState || offConfirmedByReads)) {
     if (g_candidateState && g_mainsOffSinceMs != 0) {
       diagLog("MAINS", "OFF lasted %lu s", static_cast<unsigned long>((uint32_t)(now - g_mainsOffSinceMs) / 1000UL));
     }
     g_mainsState = g_candidateState;
     g_mainsOffSinceMs = g_mainsState ? 0 : (now == 0 ? 1 : now);
-    setLed(g_mainsState);
+    showStatusLed();
     diagLog("MAINS", "Change -> %s volts=%.0f", g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
     g_villagePendingSend = true;
-    notifyPersonalStatusChange(g_mainsState);
+    if (g_cfg.cap && g_mainsState) WiFi.setSleep(false);
+    g_capOffDelivered = 0;
+    // On the last charge the bot comes first: a separate Telegram connection could use it all up.
+    if (!onBackupCharge()) notifyPersonalStatusChange(g_mainsState);
+  }
+
+  if (g_cfg.cap && g_capPowerSeen && !g_mainsState && !g_candidateState) {
+    const bool delivered = g_capOffDelivered >= CAP_OFF_ENOUGH;
+    if (delivered || (uint32_t)(millis() - g_mainsOffSinceMs) >= CAP_BACKUP_MS) {
+      enterBackupSleep(delivered ? "outage reported" : "backup time is over");
+    }
   }
 
   // 2. Village bot immediate send / retry (15s, backoff 90s on 401/403/429) / heartbeat (90s)
-  if (isVillageConfigured() && !g_needRepair) {
+  if (isVillageConfigured() && !g_needRepair && !mainsKnown()) {
+    g_lastVillageSuccessMs = millis();
+  } else if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
-    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? RETRY_SEND_MS : HEARTBEAT_MS;
-    if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
+    uint32_t interval = (g_villageLastFailed && !rateOrAuthErr) ? (onBackupCharge() ? CAP_OFF_RETRY_MS : RETRY_SEND_MS) : villageHeartbeatMs();
+    if (!g_cfg.cap && !g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
     }
-    if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+    // 5 V has just gone and is not confirmed lost yet: a routine "power on" now would only delay the last report.
+    const bool confirmingLoss = g_cfg.cap && g_mainsState && !g_candidateState;
+    // Without Wi-Fi an attempt only wears the flash with log lines; auto-reconnect is already at work.
+    const bool waitForWifi = onBackupCharge() && WiFi.status() != WL_CONNECTED;
+    if (!confirmingLoss && !waitForWifi &&
+        (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval)) {
       bool ok = sendToVillageBot(g_mainsState);
       g_villageLastFailed = !ok;
       g_villagePendingSend = false;
       g_lastVillageAttemptMs = millis();
     }
-  } else {
+  } else if (!onBackupCharge()) {
     g_villagePendingSend = false;
     now = millis();
     if ((uint32_t)(now - g_lastVillageAttemptMs) >= PAIRING_POLL_MS) {
@@ -3056,7 +3251,9 @@ void loop() {
 
   // 3. Pull-OTA check (server-forced via /api/meter, or 60s after boot, then every 6 hours)
   now = millis();
-  if (g_otaForceRequested) {
+  if (onBackupCharge()) {
+    // An update must not start on the charge left.
+  } else if (g_otaForceRequested) {
     g_otaForceRequested = false;
     if (g_lastForcedOtaAttemptMs == 0 || (uint32_t)(now - g_lastForcedOtaAttemptMs) >= OTA_FORCE_COOLDOWN_MS) {
       g_otaInitialDone = true;
@@ -3075,6 +3272,7 @@ void loop() {
     checkAndApplyOta();
   }
 
+  if (g_cfg.cap) showStatusLed();
   delay(2);  // loop() no longer paced by blocking sampling; keep it from spinning
   yield();
 }
