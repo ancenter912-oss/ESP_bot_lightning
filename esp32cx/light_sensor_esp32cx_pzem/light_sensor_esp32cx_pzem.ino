@@ -300,6 +300,11 @@ uint32_t g_lastVillageAttemptMs = 0;
 uint32_t g_lastVillageSuccessMs = 0;
 uint32_t g_wifiDisconnectedSinceMs = 0;
 
+// LED patterns of the supercapacitor mode; the timer draws them, LED_STEADY leaves the pin alone
+enum : uint8_t { LED_STEADY, LED_NO_WIFI, LED_NO_SERVER };
+volatile uint8_t g_ledPattern = LED_STEADY;
+esp_timer_handle_t g_ledTimer = nullptr;
+
 uint32_t g_bootMs = 0;
 bool g_otaInitialDone = false;
 uint32_t g_lastOtaCheckMs = 0;
@@ -429,8 +434,52 @@ int g_telemetryHttpCode = 0;
 // ============================================================================
 // Helpers & Persistent Diagnostic Logger (LittleFS rotating /diag.log)
 // ============================================================================
-void setLed(bool on) {
+void writeLed(bool on) {
   digitalWrite(PIN_LED, (on != LED_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+void setLed(bool on) {
+  g_ledPattern = LED_STEADY;
+  writeLed(on);
+}
+
+// Runs from a timer, so the pattern keeps its rhythm while a send blocks loop().
+void onLedTimer(void*) {
+  static uint8_t lastPattern = LED_STEADY;
+  static uint8_t tick = 0;
+  const uint8_t pattern = g_ledPattern;
+  if (pattern != lastPattern) {
+    lastPattern = pattern;
+    tick = 0;
+  }
+  if (pattern == LED_STEADY) return;
+  if (pattern == LED_NO_WIFI) {
+    writeLed(tick < 10);
+  } else {
+    writeLed(tick == 0 || tick == 3);
+  }
+  tick = (tick + 1) % 20;  // both patterns repeat every 2 s
+}
+
+void startLedTimer() {
+  esp_timer_create_args_t args = {};
+  args.callback = onLedTimer;
+  args.name = "led";
+  if (esp_timer_create(&args, &g_ledTimer) == ESP_OK) esp_timer_start_periodic(g_ledTimer, 100000ULL);
+}
+
+// PZEM mode: on = mains present. Supercapacitor mode: on = the server takes the reports,
+// slow blinking = no Wi-Fi, double flashes = Wi-Fi without the server, off = no 5 V.
+void showStatusLed() {
+  if (!g_cfg.cap || !g_mainsState || onBackupCharge()) {
+    setLed(g_mainsState && !onBackupCharge());
+  } else if (WiFi.status() != WL_CONNECTED) {
+    g_ledPattern = LED_NO_WIFI;
+  } else if (!isVillageConfigured() || g_needRepair || g_villageOkCount == 0 || g_villageLastFailed) {
+    g_ledPattern = LED_NO_SERVER;
+  } else {
+    setLed(true);
+  }
 }
 
 void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
@@ -441,7 +490,7 @@ void blinkLed(uint8_t count, uint16_t onMs, uint16_t offMs) {
     delay(offMs);
     yield();
   }
-  setLed(g_mainsState);
+  showStatusLed();
 }
 
 bool isResetCfgPressed() {
@@ -1474,7 +1523,7 @@ uint8_t pollResetButton() {
   }
   if (!g_resetHolding) return 0;
   g_resetHolding = false;
-  setLed(g_mainsState);
+  showStatusLed();
   uint32_t held = now - g_resetHoldStartMs;
   if (held >= STUCK_HOLD_MS || held < RESET_HOLD_MS) return 0;
   return held >= FACTORY_HOLD_MS ? 2 : 1;
@@ -2874,7 +2923,7 @@ void checkAndApplyOta() {
     escapeHtmlToBuf(errMsg, escapedErr, sizeof(escapedErr));
 
     diagLog("OTA", "Update failed (%d): %s", errCode, escapedErr);
-    setLed(g_mainsState);
+    showStatusLed();
 
     if (isTelegramConfigured()) {
       char msg[320];
@@ -2978,6 +3027,7 @@ void enterBackupSleep(const char* why) {
   diagLog("CAP", "Sleep until 5 V is back: %s", why);
   stopDiagServer();
   releaseTlsClient();
+  if (g_ledTimer != nullptr) esp_timer_stop(g_ledTimer);
   setLed(false);
   WiFi.mode(WIFI_OFF);
   Serial.flush();
@@ -3000,6 +3050,7 @@ void setup() {
   if (PIN_SUPPLY_SENSE != PIN_NONE) pinMode(PIN_SUPPLY_SENSE, INPUT);  // external divider, no pull-up
   pinMode(PIN_LED, OUTPUT);
   setLed(false);
+  startLedTimer();
   // Built here, not as a global: the constructor calls Serial1.begin(9600, SERIAL_8N1, rx, tx).
   g_pzem = new PZEM004Tv30(Serial1, PIN_PZEM_RX, PIN_PZEM_TX);
 #if defined(ARDUINO_XIAO_ESP32C6)
@@ -3072,7 +3123,7 @@ void setup() {
   g_candidateState = g_mainsState;
   g_candidateSinceMs = millis();
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
-  setLed(g_mainsState);
+  showStatusLed();
 
   diagLog("MAINS", "Initial=%s volts=%.0f", !mainsKnown() ? "UNKNOWN (no 5 V on the sense pin)" : g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
@@ -3115,7 +3166,7 @@ void loop() {
     g_mainsOffSinceMs = 0;
     g_candidateSinceMs = now;
     g_villagePendingSend = true;
-    setLed(true);
+    showStatusLed();
     diagLog("MAINS", "5 V seen on the sense pin -> 220V_ON");
   }
 
@@ -3142,7 +3193,7 @@ void loop() {
     }
     g_mainsState = g_candidateState;
     g_mainsOffSinceMs = g_mainsState ? 0 : (now == 0 ? 1 : now);
-    setLed(g_mainsState);
+    showStatusLed();
     diagLog("MAINS", "Change -> %s volts=%.0f", g_mainsState ? "220V_ON" : "220V_OFF", mainsVolts());
 
     g_villagePendingSend = true;
@@ -3221,6 +3272,7 @@ void loop() {
     checkAndApplyOta();
   }
 
+  if (g_cfg.cap) showStatusLed();
   delay(2);  // loop() no longer paced by blocking sampling; keep it from spinning
   yield();
 }
