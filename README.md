@@ -297,6 +297,7 @@ The tester runs 7 steps: connectivity and memory, HTTP, 220 V appearing and disa
 | Optocoupler output | `D5` (`GPIO14`), active `LOW` |
 | Wi-Fi portal | `D6` (`GPIO12`) or `FLASH`: release after 5 s; after 15 s — factory reset |
 | LED | `D4` (`GPIO2`), active `LOW`; in bare mode steady while reports reach the server, blinking (0.5 s) when they do not |
+| Supercapacitor mode (`MODE cap` or the portal checkbox) | `D5` reads the charger's 5 V through a 10 kΩ / 15 kΩ divider, `HIGH` = power is there. After 0.4 s without it the board sends "power lost" every 2 s until the charge runs out. It reports nothing until it has seen 5 V once since boot |
 | No-solder test (NodeMCU v3) | `D5` ↔ `G` — 8th and 7th from the top on the right row; do not touch `3V` |
 
 - Flashing: `tools\flash_esp.bat --cli --board esp8266 --port COM4` or the web flasher (ESP8266 tab). File `esp8266/firmware.bin` → `0x0`.

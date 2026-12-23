@@ -24,17 +24,20 @@
 // ============================================================================
 // Firmware & Backend Constants (updated via OTA, hidden from end-user UI)
 // ============================================================================
-static const char* FW_VERSION = "1.0.46";
+static const char* FW_VERSION = "1.0.47";
 static const char* BOARD_NAME = "LoLin NodeMCU v3 (ESP-12E)";
 static const char* DEFAULT_SERVER = "https://svitlo.lightbot.dev";  // replaced per board over serial
 static const char* SENSOR_SOURCE = "ESP8266-Opto";
 static const char* SENSOR_SOURCE_BARE = "ESP8266-Bare";  // no optocoupler: alive and online means mains is on
+static const char* SENSOR_SOURCE_CAP = "ESP8266-Cap";    // supercapacitor backup: reports the loss of its 5 V supply
 
 // ============================================================================
 // Hardware Pins & Polarity (LoLin NodeMCU v3 / Wemos D1 Mini compatible)
 // ============================================================================
 static const uint8_t PIN_OPTO = 14;          // D5 / GPIO14 (INPUT_PULLUP, adjacent to G on NodeMCU v3)
 static const uint8_t OPTO_ACTIVE_LEVEL = LOW;
+
+// Supercapacitor mode reads the charger's 5 V on the same pin through a 10k/15k divider: HIGH = the charger has power.
 
 static const uint8_t PIN_RESET_CFG = 12;     // D6 / GPIO12 (INPUT_PULLUP, 5s hold -> portal)
 static const uint8_t PIN_FLASH_BTN = 0;      // D3 / GPIO0  (built-in FLASH button on NodeMCU v3, 5s hold in loop -> portal)
@@ -50,6 +53,10 @@ static const uint32_t SAMPLE_WINDOW_MS = 60;               // 3 periods of 50 Hz
 static const uint16_t OPTO_MIN_ACTIVE_SAMPLES = 3;         // noise rejection threshold
 static const uint32_t DEBOUNCE_MS = 3000;                  // 3 sec confirmation for 220V_ON
 static const uint32_t OFF_DEBOUNCE_MS = 10000;             // 10 sec of no 50 Hz before 220V_OFF (filters short opto dropouts)
+static const uint32_t CAP_OFF_DEBOUNCE_MS = 400;           // supercapacitor mode: the charge lasts seconds, so report at once
+static const uint32_t CAP_OFF_INTERVAL_MS = 2000;          // repeat "power lost" until the charge runs out
+static const uint32_t CAP_OFF_RETRY_MS = 500;
+static const uint32_t CAP_OFF_HTTP_TIMEOUT_MS = 3000;
 static const uint32_t GLITCH_LOG_MIN_MS = 1000;            // log unconfirmed dropouts at least this long
 static const uint32_t RESET_HOLD_MS = 5000;                // 5 sec hold to open config portal
 static const uint32_t PORTAL_TIMEOUT_SEC = 300;            // 5 min portal timeout
@@ -146,6 +153,7 @@ struct UserConfig {
   char household_code[16] = "";   // cabinet code typed in the setup portal; sent until the server answers
   bool beta = false;              // beta OTA channel
   bool bare = false;              // bare board without optocoupler: it reports power on while it runs
+  bool cap = false;               // bare board on a supercapacitor: it also reports the loss of 5 V (implies bare)
   bool provisioned = false;       // true once the board is paired: the start password stops working
   bool provisioned_known = false; // false on a config written by an older firmware
 };
@@ -178,6 +186,7 @@ WiFiEventHandler g_wifiGotIpHandler;
 // ============================================================================
 bool g_mainsState = false;
 bool g_candidateState = false;
+bool g_capPowerSeen = false;         // supercapacitor mode: 5 V was seen since boot, so the reading can be trusted
 uint32_t g_candidateSinceMs = 0;
 uint32_t g_mainsOffSinceMs = 0;      // millis() when 220V_OFF was confirmed (0 = mains ON)
 uint32_t g_mainsGlitchCount = 0;     // dropouts that recovered before OFF_DEBOUNCE_MS
@@ -237,6 +246,22 @@ volatile bool g_wifiDiscPending = false;
 volatile uint8_t g_lastWifiDiscReason = 0;
 volatile uint32_t g_wifiDiscCount = 0;
 volatile bool g_wifiGotIpPending = false;
+
+const char* modeName() {
+  if (g_cfg.cap) return "cap (supercapacitor)";
+  return g_cfg.bare ? "bare (no optocoupler)" : "opto";
+}
+
+// Supercapacitor mode, running on the charge left: every second counts, only "power lost" may be sent.
+bool onBackupCharge() {
+  return g_cfg.cap && g_capPowerSeen && (!g_mainsState || !g_candidateState);
+}
+
+// A board that has not seen 5 V since boot is either a brown-out restart on the last charge or is not wired:
+// it stays silent rather than report a state it does not know.
+bool mainsKnown() {
+  return !g_cfg.cap || g_capPowerSeen;
+}
 
 // ============================================================================
 // Helpers & Persistent Diagnostic Logger (LittleFS rotating /diag.log)
@@ -662,7 +687,7 @@ void formatStatusSummary(char* buf, size_t bufSize) {
            activeSensorLabel(),
            static_cast<unsigned long>(millis() / 1000UL),
            g_mainsState ? "ON" : "OFF",
-           g_cfg.bare ? "bare (no optocoupler)" : "opto",
+           modeName(),
            g_cfg.beta ? "beta" : "stable",
            static_cast<int>(WiFi.status()),
            WiFi.localIP().toString().c_str(),
@@ -1013,8 +1038,21 @@ void flushWifiEvents() {
 // A bare board has no optocoupler: it runs only while its socket has power, so it always reports power on.
 bool readMains() {
   if (!g_cfg.bare) return sampleMains50Hz();
+  if (g_cfg.cap) return sampleCapSupply();
   delay(SAMPLE_WINDOW_MS);
   return true;
+}
+
+// One HIGH in the window is enough for "power is there": only a steady LOW counts as a lost supply.
+bool sampleCapSupply() {
+  uint32_t startMs = millis();
+  bool powered = false;
+  while ((uint32_t)(millis() - startMs) < SAMPLE_WINDOW_MS) {
+    if (digitalRead(PIN_OPTO) == HIGH) powered = true;
+    delay(1);
+  }
+  if (powered) g_capPowerSeen = true;
+  return powered;
 }
 
 bool sampleMains50Hz() {
@@ -1083,7 +1121,8 @@ bool loadConfig() {
   strlcpy(g_cfg.portal_password, doc["portal_password"] | "", sizeof(g_cfg.portal_password));
   strlcpy(g_cfg.household_code, doc["household_code"] | "", sizeof(g_cfg.household_code));
   g_cfg.beta = doc["beta"] | false;
-  g_cfg.bare = doc["bare"] | false;
+  g_cfg.cap = doc["cap"] | false;
+  g_cfg.bare = g_cfg.cap || (doc["bare"] | false);
   g_cfg.provisioned_known = !doc["provisioned"].isNull();
   g_cfg.provisioned = doc["provisioned"] | false;
 
@@ -1109,6 +1148,7 @@ bool saveConfig() {
   doc["household_code"] = g_cfg.household_code;
   doc["beta"] = g_cfg.beta;
   doc["bare"] = g_cfg.bare;
+  doc["cap"] = g_cfg.cap;
   doc["provisioned"] = g_cfg.provisioned;
 
   static const char* CONFIG_TMP_PATH = "/config.tmp";
@@ -1199,9 +1239,11 @@ void handleProvisionCommand(const char* cmd) {
     applyEndpoints();
     bool ok = saveConfig();
     Serial.printf("[CFG] %s CHANNEL %s\n", ok ? "OK" : "ERR", g_cfg.beta ? "beta" : "stable");
-  } else if (strcasecmp(cmd, "MODE bare") == 0 || strcasecmp(cmd, "MODE opto") == 0) {
-    bool ok = setBareMode(strcasecmp(cmd, "MODE bare") == 0);
-    Serial.printf("[CFG] %s MODE %s\n", ok ? "OK" : "ERR", g_cfg.bare ? "bare" : "opto");
+  } else if (strcasecmp(cmd, "MODE bare") == 0 || strcasecmp(cmd, "MODE opto") == 0 ||
+             strcasecmp(cmd, "MODE cap") == 0) {
+    const bool cap = strcasecmp(cmd, "MODE cap") == 0;
+    bool ok = setBoardMode(cap || strcasecmp(cmd, "MODE bare") == 0, cap);
+    Serial.printf("[CFG] %s MODE %s\n", ok ? "OK" : "ERR", g_cfg.cap ? "cap" : g_cfg.bare ? "bare" : "opto");
   } else if (strcasecmp(cmd, "UPDATE") == 0 || strcasecmp(cmd, "UPDATE beta") == 0 ||
              strcasecmp(cmd, "UPDATE stable") == 0) {
     int8_t channel = strcasecmp(cmd, "UPDATE beta") == 0     ? OTA_CHANNEL_BETA
@@ -1212,14 +1254,22 @@ void handleProvisionCommand(const char* cmd) {
   }
 }
 
-bool setBareMode(bool bare) {
-  if (g_cfg.bare == bare) return true;
+void applySensePinMode() {
+  pinMode(PIN_OPTO, g_cfg.cap ? INPUT : INPUT_PULLUP);  // the pull-up would lift the divider's LOW level
+}
+
+bool setBoardMode(bool bare, bool cap) {
+  bare = bare || cap;
+  if (g_cfg.bare == bare && g_cfg.cap == cap) return true;
   g_cfg.bare = bare;
+  g_cfg.cap = cap;
+  g_capPowerSeen = false;  // the first sight of 5 V sends the state
+  applySensePinMode();
   if (!bare) {
     closeLinkChannel();
     setLed(g_mainsState);
   }
-  diagLog("CFG", "Mode -> %s", bare ? "bare (no optocoupler)" : "opto");
+  diagLog("CFG", "Mode -> %s", modeName());
   if (bare && !g_mainsState) {
     g_mainsState = true;
     g_mainsOffSinceMs = 0;
@@ -1588,6 +1638,16 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
       bareAttrs,
       WFM_LABEL_AFTER);
   wm.addParameter(&pBare);
+  char capAttrs[40];
+  strlcpy(capAttrs, g_cfg.cap ? "type='checkbox' checked" : "type='checkbox'", sizeof(capAttrs));
+  WiFiManagerParameter pCap(
+      "cap",
+      "Плата с ионистором (сама сообщает о пропаже 5 В, контакт D5)",
+      "1",
+      1,
+      capAttrs,
+      WFM_LABEL_AFTER);
+  wm.addParameter(&pCap);
 
   blinkLed(3, 120, 120);
 
@@ -1618,9 +1678,11 @@ void runConfigPortal(bool forcePortal, uint32_t timeoutSec) {
     pLabel.setValue(g_cfg.sensor_label, sizeof(g_cfg.sensor_label) - 1);
     bool pwOk = setPortalPasswordFromForm(pBoardPw.getValue());
     setHouseCodeFromForm(pHouseCode.getValue());
-    setBareMode(strcmp(pBare.getValue(), "1") == 0);
+    setBoardMode(strcmp(pBare.getValue(), "1") == 0, strcmp(pCap.getValue(), "1") == 0);
     strlcpy(bareAttrs, g_cfg.bare ? "type='checkbox' checked" : "type='checkbox'", sizeof(bareAttrs));
     pBare.setValue("1", 1);
+    strlcpy(capAttrs, g_cfg.cap ? "type='checkbox' checked" : "type='checkbox'", sizeof(capAttrs));
+    pCap.setValue("1", 1);
     saveConfig();
     if (labelOk && pwOk) break;
     connected = false;
@@ -1689,6 +1751,10 @@ bool villageFailToFlash(bool link) {
 // Bare mode: the LED shows the link to the server, steady while reports get through, blinking otherwise.
 void updateLinkLed() {
   if (!g_cfg.bare || g_resetHolding) return;
+  if (onBackupCharge()) {
+    setLed(false);
+    return;
+  }
   static uint32_t lastToggleMs = 0;
   static bool blinkOn = false;
   uint32_t now = millis();
@@ -1706,15 +1772,18 @@ void updateLinkLed() {
 }
 
 uint32_t villageHeartbeatMs() {
+  if (onBackupCharge()) return CAP_OFF_INTERVAL_MS;
   return g_cfg.bare ? LINK_HEARTBEAT_MS : HEARTBEAT_MS;
 }
 
 uint32_t villageRetryMs() {
+  if (onBackupCharge()) return CAP_OFF_RETRY_MS;
   const bool firstServerError = g_cfg.bare && g_linkFailStreak == 1 && g_lastVillageHttpCode >= 500;
   return firstServerError ? 0 : RETRY_SEND_MS;
 }
 
 bool otaMayInterruptLink() {
+  if (onBackupCharge()) return false;
   if (!g_cfg.bare || !isVillageConfigured() || g_needRepair || g_villageLastFailed) return true;
   return (uint32_t)(millis() - g_lastVillageAttemptMs) < LINK_OTA_WINDOW_MS;
 }
@@ -1738,7 +1807,7 @@ bool sendToVillageBot(bool online) {
   doc["online"] = online;
   doc["sensor_id"] = g_sensorId;
   doc["sensor_label"] = activeSensorLabel();
-  doc["source"] = g_cfg.bare ? SENSOR_SOURCE_BARE : SENSOR_SOURCE;
+  doc["source"] = g_cfg.cap ? SENSOR_SOURCE_CAP : g_cfg.bare ? SENSOR_SOURCE_BARE : SENSOR_SOURCE;
   doc["fw_version"] = FW_VERSION;
   doc["glitch_count"] = g_mainsGlitchCount;
   doc["last_glitch_ms"] = g_lastGlitchMs;
@@ -1782,6 +1851,7 @@ bool sendToVillageBot(bool online) {
       http.setTimeout(HTTP_TIMEOUT_MS);
       http.setReuse(false);
     }
+    if (g_cfg.cap) http.setTimeout(online ? HTTP_TIMEOUT_MS : CAP_OFF_HTTP_TIMEOUT_MS);
     if (!http.begin(client, g_villageUrl)) {
       g_villageFailCount++;
       g_lastVillageHttpCode = -101;
@@ -2615,7 +2685,6 @@ void setup() {
   Serial.println();
   Serial.printf("\n=== Light Sensor ESP8266 v%s (%s) ===\n", FW_VERSION, BOARD_NAME);
 
-  pinMode(PIN_OPTO, INPUT_PULLUP);
   pinMode(PIN_RESET_CFG, INPUT_PULLUP);
   pinMode(PIN_FLASH_BTN, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
@@ -2628,6 +2697,7 @@ void setup() {
 
   g_bootTag = static_cast<uint16_t>(ESP.random());
   loadConfig();
+  applySensePinMode();
   ensureSensorSecret();
   applyEndpoints();
   loadLogCursor();
@@ -2690,16 +2760,17 @@ void setup() {
   g_mainsOffSinceMs = g_mainsState ? 0 : (g_candidateSinceMs == 0 ? 1 : g_candidateSinceMs);
   setLed(g_mainsState);
 
-  diagLog("MAINS", "Initial=%s", g_mainsState ? "220V_ON" : "220V_OFF");
+  diagLog("MAINS", "Initial=%s", !mainsKnown() ? "UNKNOWN (no 5 V on D5)" : g_mainsState ? "220V_ON" : "220V_OFF");
 
   // Initial notifications
   g_lastVillageSuccessMs = millis();
   if (g_cfg.bare) setLed(false);
-  g_villageLastFailed = !sendToVillageBot(g_mainsState);
-  g_villagePendingSend = false;
-  g_lastVillageAttemptMs = millis();
-
-  notifyPersonalBoot(g_mainsState);
+  if (mainsKnown()) {
+    g_villageLastFailed = !sendToVillageBot(g_mainsState);
+    g_villagePendingSend = false;
+    g_lastVillageAttemptMs = millis();
+    notifyPersonalBoot(g_mainsState);
+  }
 
   g_bootMs = millis();
   g_otaInitialDone = false;
@@ -2717,8 +2788,18 @@ void loop() {
   checkSystemHealth();
 
   // 1. Sample 50 Hz mains and debounce for DEBOUNCE_MS (3 sec)
+  const bool wasKnown = mainsKnown();
   bool rawMains = readMains();
   uint32_t now = millis();
+
+  if (!wasKnown && mainsKnown()) {
+    // First sight of 5 V since boot: there is no earlier state to debounce against.
+    g_mainsState = g_candidateState = true;
+    g_mainsOffSinceMs = 0;
+    g_candidateSinceMs = now;
+    g_villagePendingSend = true;
+    diagLog("MAINS", "5 V seen on D5 -> 220V_ON");
+  }
 
   if (rawMains != g_candidateState) {
     // A dropout that never reached OFF_DEBOUNCE_MS: count and log it so periodic glitches can be traced.
@@ -2734,7 +2815,7 @@ void loop() {
     g_candidateState = rawMains;
     g_candidateSinceMs = now;
   } else if (g_candidateState != g_mainsState &&
-             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : OFF_DEBOUNCE_MS)) {
+             (uint32_t)(now - g_candidateSinceMs) >= (g_candidateState ? DEBOUNCE_MS : g_cfg.cap ? CAP_OFF_DEBOUNCE_MS : OFF_DEBOUNCE_MS)) {
     if (g_candidateState && g_mainsOffSinceMs != 0) {
       diagLog("MAINS", "OFF lasted %lu s", static_cast<unsigned long>((uint32_t)(now - g_mainsOffSinceMs) / 1000UL));
     }
@@ -2744,19 +2825,24 @@ void loop() {
     diagLog("MAINS", "Change -> %s", g_mainsState ? "220V_ON" : "220V_OFF");
 
     g_villagePendingSend = true;
-    notifyPersonalStatusChange(g_mainsState);
+    // On the last charge the bot comes first: a separate Telegram connection could use it all up.
+    if (mainsKnown() && !onBackupCharge()) notifyPersonalStatusChange(g_mainsState);
   }
 
   // 2. Village bot immediate send / retry (5s, backoff 90s on 401/403/429) / heartbeat (10s)
-  if (isVillageConfigured() && !g_needRepair) {
+  if (isVillageConfigured() && !g_needRepair && !mainsKnown()) {
+    g_lastVillageSuccessMs = millis();
+  } else if (isVillageConfigured() && !g_needRepair) {
     now = millis();
     bool rateOrAuthErr = (g_lastVillageHttpCode == 401 || g_lastVillageHttpCode == 403 || g_lastVillageHttpCode == 429);
     uint32_t interval = rateOrAuthErr ? AUTH_BACKOFF_MS : (g_villageLastFailed ? villageRetryMs() : villageHeartbeatMs());
-    if (!g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
+    if (!g_cfg.cap && !g_villageLastFailed && !g_mainsState && g_mainsOffSinceMs != 0 &&
         (uint32_t)(now - g_mainsOffSinceMs) < OFF_BURST_DURATION_MS) {
       interval = OFF_BURST_INTERVAL_MS;
     }
-    if (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval) {
+    // 5 V has just gone and is not confirmed lost yet: a routine "power on" now would only delay the last report.
+    const bool confirmingLoss = g_cfg.cap && g_mainsState && !g_candidateState;
+    if (!confirmingLoss && (g_villagePendingSend || (uint32_t)(now - g_lastVillageAttemptMs) >= interval)) {
       if (g_cfg.bare && g_villageLastFailed) setLed(false);  // a send can block for seconds: never show a stale "link up"
       bool ok = sendToVillageBot(g_mainsState);
       g_villageLastFailed = !ok;
