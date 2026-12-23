@@ -24,6 +24,7 @@ static const uint8_t PIN_PZEM_RX = 20;            // board RX <- PZEM TX (direct
 static const uint8_t PIN_PZEM_TX = 21;            // board TX -> PZEM RX (direct at 3.3V)
 static const int8_t PIN_RESET_CFG = 7;            // optional external button to GND; PIN_NONE = BOOT button only
 static const uint8_t PIN_BOOT_BTN = 9;
+static const int8_t PIN_SUPPLY_SENSE = 3;         // supercapacitor mode: charger 5 V through 10k/15k, HIGH = power; GPIO0-5 wake deep sleep
 
 static const uint8_t PIN_LED = 8;                 // plain blue LED; LED_BUILTIN of the generic esp32c3 is an RGB pin
 static const bool LED_ACTIVE_LOW = true;          // polarity not confirmed on hardware
@@ -48,6 +49,7 @@ static const uint8_t PIN_PZEM_RX = 17;            // D7, board RX <- PZEM TX (di
 static const uint8_t PIN_PZEM_TX = 16;            // D6, board TX -> PZEM RX (direct at 3.3V)
 static const int8_t PIN_RESET_CFG = 22;           // D4, optional external button to GND; PIN_NONE = BOOT button only
 static const uint8_t PIN_BOOT_BTN = 9;
+static const int8_t PIN_SUPPLY_SENSE = PIN_NONE;  // no supercapacitor mode on this board
 
 static const uint8_t PIN_LED = 15;                // user LED
 static const bool LED_ACTIVE_LOW = true;          // polarity not confirmed on hardware
